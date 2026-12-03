@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gt_csm_shadow.comp -- port of gt_csm_shadow(wpos, eye, quality)
+//   stages/50_lighting_csm.py:441-583, with gt_pcf (stages/72_scope.py:1488)
+//   and _gt_shadow_tap (stages/72_scope.py:1480) inlined via
+//   common/sun_csm.glsl, and the passes/lighting.py terms cascade_project
+//   (:352), cascade_inside (:387), cascade_fade (:92), cascade_atlas_uv
+//   (:112, identity sub-rect 0.5/0.5 => p*0.5+0.5), shadow_compare_ref (:144).
+// Production call site: stages/40_post_chain.py:583 `gsh = gt_csm_shadow(
+//   gt["wpos"], gt.get("eye"), q)` with q = args.shader_quality = 1.
+//   The min() with the screen-space shadow (:592) is NOT here -- it is in
+//   gt_compose.comp's prologue, matching the torch split.
+//
+// One invocation per pixel; dispatch (ceil(N/256), 1, 1), N = B*H*W.
+//
+// Bindings (std430, set 0):
+//   0  wpos   float32 (B,H,W,3) contiguous   gt["wpos"] (render_window wp)
+//   1  eye    float32 (B,3)                  eye[c0:c1]; ignored if !has_eye
+//   2  mats   float32 (C,4,4) row-major       torch.stack([GT_CSM[i][0]])
+//   3  depth  float32 (C,res,res)             GT_CSM_DEPTH (1e9 = no caster)
+//   4  out    float32 (B,H,W)                 the shadow term `out`
+// Push constants (std430, 96 B):
+//   extent      vec4   GT_CSM[i][1] for i<C (all 1.0 from gt_build_csm)
+//   pcf_w       vec4   xyz = args.gt_pcf_weights (wc, we, wk), w unused
+//   fade        vec4   x = m17 = args.gt_csm_fade[0], y = m18 = args.gt_csm_fade[1],
+//                      z = args.gt_csm_bias, w = sx = sy = float32(1/max(res-1,1))
+//   dist        vec4   x = args.gt_csm_distance_fade[0], y = [1] (set by
+//                      gt_build_csm to (-19, 0.008219/S) when unset)
+//   n, hw, C, res, quality, early_out (= args.gt_pcf_early_out), has_eye
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WPos  { float wpos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Eye   { float eye[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Mats  { float mats[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Depth { float depth[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Out  { float outs[]; };
+
+layout(push_constant, std430) uniform PC {
+    vec4 extent;
+    vec4 pcf_w;
+    vec4 fade;
+    vec4 dist;
+    uint n;
+    uint hw;
+    int  C;
+    int  res;
+    int  quality;
+    int  early_out;
+    int  has_eye;
+} pc;
+
+float csm_depth_fetch(int c, int y, int x) {
+    return depth[(uint(c) * uint(pc.res) + uint(y)) * uint(pc.res) + uint(x)];
+}
+#include "common/sun_csm.glsl"
+
+mat4 load_mat(int c) {
+    // torch row-major M[r][col] -> GLSL column `col`, row `r`
+    uint b = uint(c) * 16u;
+    mat4 m;
+    for (int col = 0; col < 4; ++col)
+        for (int r = 0; r < 4; ++r)
+            m[col][r] = mats[b + uint(r) * 4u + uint(col)];
+    return m;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    vec3 wp = vec3(wpos[3u * i], wpos[3u * i + 1u], wpos[3u * i + 2u]);
+    float sx = pc.fade.w, sy = pc.fade.w;
+    bool eo = pc.early_out != 0;
+
+    // cascade loop -- first (lowest-index) cascade whose extent test passes
+    int found = -1;
+    vec3 uvz = vec3(0.0);
+    float fade = 1.0;
+    for (int c = 0; c < pc.C; ++c) {
+        vec4 p = cascade_project_t(wp, load_mat(c));
+        if (cascade_inside_t(p.x, p.y, pc.extent[c])) {
+            found = c;
+            precise float u = p.x * 0.5 + 0.5;
+            precise float v = p.y * 0.5 + 0.5;
+            uvz = vec3(u, v, p.z);
+            fade = cascade_fade_t(p.x, p.y, pc.fade.x, pc.fade.y);
+            break;
+        }
+    }
+    bool hit = found >= 0;
+    float s = 1.0;
+    if (hit) {
+        precise float ref = clip01_t(uvz.z + pc.fade.z);
+        s = gt_pcf_t(found, pc.res, uvz.x, uvz.y, ref, pc.quality,
+                     sx, sy, pc.pcf_w.xyz, eo);
+        // :573-590 blend into the NEXT cascade across the fade band.
+        // torch uses einsum("ij,...j->...i") here (not cascade_project);
+        // its summation order is cuBLAS/TensorIterator's -- see KERNELS.md.
+        if (fade < 1.0 && found < pc.C - 1) {
+            vec4 p2 = cascade_project_t(wp, load_mat(found + 1));
+            precise float r2 = clip01_t(p2.z + pc.fade.z);
+            precise float u2 = p2.x * 0.5 + 0.5;
+            precise float v2 = p2.y * 0.5 + 0.5;
+            float s2 = gt_pcf_t(found + 1, pc.res, u2, v2, r2, pc.quality,
+                                sx, sy, pc.pcf_w.xyz, eo);
+            precise float sb = s2 + (s - s2) * fade;
+            s = sb;
+        }
+    }
+    // :602 distance fade to fully lit
+    precise float d = 0.0;
+    if (pc.has_eye != 0) {
+        uint b = i / pc.hw;
+        vec3 e = vec3(eye[3u * b], eye[3u * b + 1u], eye[3u * b + 2u]);
+        precise vec3 dd = wp - e;
+        precise float ss = (dd.x * dd.x + dd.y * dd.y) + dd.z * dd.z;
+        d = sqrt(ss);
+    }
+    precise float k = clamp(d * pc.dist.y + pc.dist.x, 0.0, 1.0);
+    precise float o = s + (1.0 - s) * k;
+    outs[i] = o;
+}

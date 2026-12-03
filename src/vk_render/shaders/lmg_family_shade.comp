@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// lmg_family_shade.comp -- port of lmg_family_shade(rgb, alpha, linear, fam,
+//   mid, x, uv, n_geo, tan4, vcol, direct, baked, ssao, ao, fg, lm_u, lm_v,
+//   quality) stages/52_lightmap_shading.py:152-240, inlining:
+//     lmg_albedo                    52_lightmap_shading.py:36
+//     lmg_compose                   52_lightmap_shading.py:51
+//     generic_normal                52_lightmap_shading.py:75
+//     generic_directional_lightmap  52_lightmap_shading.py:97
+//     generic_compose               52_lightmap_shading.py:134
+//     gen_lm_direction              72_scope.py:1281 -- production has no
+//         GEN_LMDIR (--lmg-lm-direction unset) so dirtex is the constant
+//         (0.5, 0.5, 0) the torch substitutes at :205-209.
+//     sample_fam (no-mip branch)    30_samplers.py:52-84 (common/tex.glsl)
+//   and the call-site prologue at stages/40_post_chain.py:626-707:
+//     :643  ndl = sun_wrap_scatter(ndl, ..., t = 0)  == ndl exactly (t is 0)
+//     :657  direct = sun_diffuse(SUN_AMBIENT, ndl, SUN_COLOR, ones)
+//     :669-694 --lmg-baked auto in the gt_on branch: _lm = b_irr and
+//           _sh = ambient = b_irr (set at :610), so `baked` == b_irr.
+//   alights is None (args.lights None).  LMG_FADE_ON (--lmg-opaque-fade off)
+//   is not ported; the alpha output is what the torch returns as _a2.
+//
+// Runs AFTER gt_compose.comp, rewriting rgb/alpha in place for the three
+// families' pixels only; other pixels are left untouched.
+// Dispatch (ceil(N/256), 1, 1), N = B*H*W.
+// Bindings (std430, set 0):
+//   0  rgb       float32 (N,3)  in/out  gt_compose output
+//   1  alpha     float32 (N)    out     albedo[...,3] (or 1), replaced on LMG px
+//   2  albedo    float32 (N, alb_c)     post_chain `albedo`; linear = clamp^2.2
+//   3  mid       int32   (N)            mid_op (fam_pack["mid"])
+//   4  mat_fam   int32   (M)            MAT_FAM (fam_pack["fam"] = MAT_FAM[mid])
+//   5  ctint     float32 (M,3)          MAT_CTINT2
+//   6  mat_lmg   float32 (M,4)          MAT_EXT2[:, EXT2[k]] for k in
+//                                       (lmg_metalness, lmg_vcol_opacity_scale,
+//                                        has_l1ao, lmg_normalmap_strength)
+//   7  t_l1ao    int32   (M)            T_L1AO (FAMTEX layer)
+//   8  t_l1nr    int32   (M)            T_L1NR (FAMTEX layer)
+//   9  famtex    uint8   (L,TF,TF,4)    FAMTEX, read as one uint32 per texel
+//   10 uv        float32 (N,2)          uv_o (fam_pack["uv"])
+//   11 vcol      float32 (N,4)          vc_o; read iff flags & 1 (else ones)
+//   12 ndl       float32 (N)            post_chain `ndl` as it stands at :626
+//                                       (clamp(n.sun) -> two_sided -> wet
+//                                        scatter -> *sunvis), see KERNELS.md
+//   13 baked     float32 (N,3)          b_irr
+//   14 ssao      float32 (N)            post_chain `ssao`; iff flags & 2
+//   15 ao        float32 (N)            post_chain `ao` (ao_o); iff flags & 4
+//   16 fg        uint8   (N)            torch.bool coverage, read bytewise
+// Push constants (64 B):
+//   sun_color vec4, sun_ambient vec4,
+//   n, alb_c, TF, fam_lmg (FAM_LIGHTMAPPEDGENERIC), fam_imp (FAM_IMPORTED),
+//   fam_gen (FAM_GENERIC), flags (bit0 vcol, bit1 ssao, bit2 ao,
+//   bit3 T_L1AO present, bit4 T_L1NR present)
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0)  buffer B0 { float rgbb[]; };
+layout(std430, set = 0, binding = 1)  writeonly buffer B1 { float alphab[]; };
+layout(std430, set = 0, binding = 2)  readonly buffer B2 { float albedo[]; };
+layout(std430, set = 0, binding = 3)  readonly buffer B3 { int midb[]; };
+layout(std430, set = 0, binding = 4)  readonly buffer B4 { int matfam[]; };
+layout(std430, set = 0, binding = 5)  readonly buffer B5 { float ctint[]; };
+layout(std430, set = 0, binding = 6)  readonly buffer B6 { float matlmg[]; };
+layout(std430, set = 0, binding = 7)  readonly buffer B7 { int tl1ao[]; };
+layout(std430, set = 0, binding = 8)  readonly buffer B8 { int tl1nr[]; };
+layout(std430, set = 0, binding = 9)  readonly buffer B9 { uint famtex[]; };
+layout(std430, set = 0, binding = 10) readonly buffer B10 { float uvb[]; };
+layout(std430, set = 0, binding = 11) readonly buffer B11 { float vcolb[]; };
+layout(std430, set = 0, binding = 12) readonly buffer B12 { float ndlb[]; };
+layout(std430, set = 0, binding = 13) readonly buffer B13 { float baked[]; };
+layout(std430, set = 0, binding = 14) readonly buffer B14 { float ssaob[]; };
+layout(std430, set = 0, binding = 15) readonly buffer B15 { float aob[]; };
+layout(std430, set = 0, binding = 16) readonly buffer B16 { uint fgw[]; };
+
+layout(push_constant, std430) uniform PC {
+    vec4 sun_color;
+    vec4 sun_ambient;
+    uint n;
+    uint alb_c;
+    int  TF;
+    int  fam_lmg;
+    int  fam_imp;
+    int  fam_gen;
+    uint flags;
+} pc;
+
+#include "common/tex.glsl"
+#include "common/color.glsl"
+#include "common/ggx.glsl"
+
+// sample_fam(uv, layer) without FAM_MIP (mip off): wrap bilinear, (T-1) scale.
+vec4 sample_fam_t(vec2 uv, int layer) {
+    BilinWrap b = bilin_wrap_setup(uv, pc.TF);
+    vec4 c00 = rgba8_to_float255(famtex[tex_index(layer, b.v0, b.u0, pc.TF)]);
+    vec4 c01 = rgba8_to_float255(famtex[tex_index(layer, b.v0, b.u1, pc.TF)]);
+    vec4 c10 = rgba8_to_float255(famtex[tex_index(layer, b.v1, b.u0, pc.TF)]);
+    vec4 c11 = rgba8_to_float255(famtex[tex_index(layer, b.v1, b.u1, pc.TF)]);
+    return bilin_combine255(c00, c01, c10, c11, b.fu, b.fv);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint ab = i * pc.alb_c;
+    float alpha = (pc.alb_c > 3u) ? albedo[ab + 3u] : 1.0;
+    bool fg = ((fgw[i >> 2] >> (8u * (i & 3u))) & 0xffu) != 0u;
+    int mid = midb[i];
+    int fam = matfam[mid];
+    bool sel_l = (fam == pc.fam_lmg) && fg;
+    bool sel_i = (fam == pc.fam_imp) && fg;
+    bool sel_g = (fam == pc.fam_gen) && fg;
+    if (!(sel_l || sel_i || sel_g)) {
+        alphab[i] = alpha;
+        return;
+    }
+    vec3 alb = vec3(albedo[ab], albedo[ab + 1u], albedo[ab + 2u]);
+    vec3 linear = pow22(max(alb, vec3(0.0)));
+    vec3 ct = vec3(ctint[3*mid], ctint[3*mid + 1], ctint[3*mid + 2]);
+    float metal = matlmg[4*mid];
+    vec3 vc = vec3(1.0);
+    float va = 1.0;
+    if ((pc.flags & 1u) != 0u) {
+        vc = vec3(vcolb[4u*i], vcolb[4u*i+1u], vcolb[4u*i+2u]);
+        va = vcolb[4u*i+3u];
+    }
+    precise float va2 = va * matlmg[4*mid + 1];
+    float ao_t = ((pc.flags & 4u) != 0u) ? aob[i] : 1.0;
+    float ss = ((pc.flags & 2u) != 0u) ? ssaob[i] : 1.0;
+    vec2 uv = vec2(uvb[2u*i], uvb[2u*i+1u]);
+    if ((pc.flags & 8u) != 0u) {
+        float t = sample_fam_t(uv, tl1ao[mid]).x;
+        if (matlmg[4*mid + 2] > 0.5) ao_t = t;
+    }
+    // direct = sun_diffuse(SUN_AMBIENT, ndl, SUN_COLOR, ones)
+    precise vec3 direct = pc.sun_ambient.xyz + ndlb[i] * (pc.sun_color.xyz * 1.0);
+    vec3 bk = vec3(baked[3u*i], baked[3u*i+1u], baked[3u*i+2u]);
+    precise vec3 r2;
+    if (sel_l || sel_i) {
+        // lmg_albedo: color * ctint * vcol * (1 - metal)
+        precise vec3 a = ((linear * ct) * vc) * (1.0 - metal);
+        // lmg_compose: (direct + baked * (ssao * ao_tex)) * albedo
+        precise float occ = ss * ao_t;
+        r2 = (direct + bk * occ) * a;
+    } else {
+        // generic.vfx
+        vec3 nts = vec3(0.0, 0.0, 1.0);
+        if ((pc.flags & 16u) != 0u) {
+            vec4 nm = sample_fam_t(uv, tl1nr[mid]);
+            // generic_normal(nm, strength)
+            precise vec2 t = vec2(nm.w, nm.y) * 2.0 - 1.0;
+            precise float z = sqrt(clamp(1.0 - (t.x * t.x + t.y * t.y), 0.0, 1.0));
+            precise vec2 xy = vec2(t.x, -t.y) * matlmg[4*mid + 3];
+            nts = nrm_t(vec3(xy, z));
+        }
+        // generic_directional_lightmap(baked, dirtex=(0.5,0.5,0), nts, ao_bias=0)
+        const float K = 0.996190845966339111328125;
+        vec3 dirtex = vec3(0.5, 0.5, 0.0);
+        precise vec2 d = dirtex.xy * 2.0 - 1.0;
+        precise float ln = sqrt(d.x * d.x + d.y * d.y);
+        d = d * (K / max(K, ln));
+        precise float z = sqrt(max(1.0 - (d.x * d.x + d.y * d.y), 0.0));
+        vec3 L = nrm_t(vec3(d, z));
+        precise vec3 A = bk * clamp(dirtex.z + 0.0, 0.0, 1.0);
+        precise float nl = max(dot3_t(L, nts), 0.0);
+        precise vec3 b = A + ((bk - A) / max(L.z, 1e-4)) * nl;
+        precise vec3 a = (linear * ct) * vc;
+        // generic_compose: (direct + baked * occ) * albedo, occ = ss * ao_t
+        precise float occ = ss * ao_t;
+        r2 = (direct + b * occ) * a;
+    }
+    rgbb[3u*i] = r2.x; rgbb[3u*i+1u] = r2.y; rgbb[3u*i+2u] = r2.z;
+    alphab[i] = va2;
+}

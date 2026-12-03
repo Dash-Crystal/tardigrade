@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gt_direct.comp -- port of gt_direct(quality, n, l, v, f0, rough,
+//   light_rgb, atten, mat_ao) stages/50_lighting_csm.py:588-731, incl.
+//   passes/lighting.py:165 sun_diffuse.  --gt-soft-terminator off
+//   (production default), so mat_ao is not read.
+// Standalone kernel for parity against the `diff`/`spec` pair; the
+// production path runs the same function inlined in gt_compose.comp.
+// Call site: stages/17_part.py:51 with l = sun_dir, light_rgb = SUN_COLOR,
+//   f0 = 0.04*(1-metal) + clamp(linear,0,1)*metal, atten from :33.
+//
+// Dispatch (ceil(N/256), 1, 1), N = number of pixels (B*H*W).
+// Bindings (std430, set 0):
+//   0 normal  float32 (N,3)
+//   1 view    float32 (N,3)   points TOWARD the eye
+//   2 f0      float32 (N,3)
+//   3 rough   float32 (N)
+//   4 atten   float32 (N)
+//   5 diff    float32 (N,3)  out  -- SUN_AMBIENT + ndl * (SUN_COLOR * atten)
+//   6 spec    float32 (N,3)  out  -- spec * (SUN_COLOR * atten)
+// Push constants (56 B):
+//   sun_dir vec4 (xyz = sun_dir global, stages/07_part.py:107)
+//   sun_color vec4 (xyz = SUN_COLOR, stages/07_part.py:125-231)
+//   sun_ambient vec4 (xyz = SUN_AMBIENT, stages/07_part.py:133-150)
+//   n uint, quality int (args.shader_quality)
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer B0 { float nrm[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { float vw[]; };
+layout(std430, set = 0, binding = 2) readonly buffer B2 { float f0b[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float rough[]; };
+layout(std430, set = 0, binding = 4) readonly buffer B4 { float atten[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer B5 { float diff[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer B6 { float spec[]; };
+
+layout(push_constant, std430) uniform PC {
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 sun_ambient;
+    uint n;
+    int  quality;
+} pc;
+
+#include "common/ggx.glsl"
+
+vec3 ld3(uint i, int which) {
+    if (which == 0) return vec3(nrm[3u*i], nrm[3u*i+1u], nrm[3u*i+2u]);
+    if (which == 1) return vec3(vw[3u*i], vw[3u*i+1u], vw[3u*i+2u]);
+    return vec3(f0b[3u*i], f0b[3u*i+1u], f0b[3u*i+2u]);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    vec3 d, s;
+    gt_direct_t(pc.quality, ld3(i, 0), pc.sun_dir.xyz, ld3(i, 1), ld3(i, 2),
+                rough[i], pc.sun_color.xyz, atten[i], pc.sun_ambient.xyz, d, s);
+    diff[3u*i] = d.x; diff[3u*i+1u] = d.y; diff[3u*i+2u] = d.z;
+    spec[3u*i] = s.x; spec[3u*i+1u] = s.y; spec[3u*i+2u] = s.z;
+}

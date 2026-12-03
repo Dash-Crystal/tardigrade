@@ -1,0 +1,52 @@
+#version 460
+// irr_mip_downsample -- ONE level of the baked-irradiance 2x2 box mip.
+//
+// Ports: src/counter_strike_render/stages/03_part.py:1327-1329 (IRRMAP load,
+// executed once at startup, `--irr-mip` times; production --irr-mip 2 ->
+// dispatch this kernel twice, ping-ponging buffers):
+//     IRRMAP = 0.25 * (IRRMAP[0::2, 0::2] + IRRMAP[1::2, 0::2]
+//                      + IRRMAP[0::2, 1::2] + IRRMAP[1::2, 1::2])
+// Addition order is left-to-right: ((a + b) + c) + d, then * 0.25, with
+//   a = src[2y,   2x]   b = src[2y+1, 2x]   c = src[2y, 2x+1]   d = src[2y+1, 2x+1]
+// (row index first: `[1::2, 0::2]` is the ODD ROW, EVEN COLUMN).
+// torch requires H and W even here (odd sizes would raise on the shape
+// mismatch), so this kernel assumes even H, W.  Preceded at :1324-1326 by
+// `IRRMAP * irr_scale` (production irr_scale = 1.0 -> skipped).
+// One-time preprocessing: Python may equally keep doing it in torch and
+// upload the result; this kernel exists so parity can check either.
+//
+// Buffers (std430, set 0):
+//   binding 0  src   float32 (H, W, C) contiguous  -- IRRMAP (after .float())
+//   binding 1  dst   float32 (H/2, W/2, C) contiguous (output)
+// Push constants: H, W, C (ints) -- source dims.
+// Dispatch: ceil((H/2)*(W/2)*C / 256) x 1 x 1; one invocation per output scalar.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform PC {
+    int H;
+    int W;
+    int C;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int Ho = pc.H / 2, Wo = pc.W / 2;
+    uint n = uint(Ho) * uint(Wo) * uint(pc.C);
+    if (gid >= n) return;
+    int c = int(gid % uint(pc.C));
+    uint pix = gid / uint(pc.C);
+    int x = int(pix % uint(Wo));
+    int y = int(pix / uint(Wo));
+    uint rs = uint(pc.W) * uint(pc.C);         // source row stride
+    uint e = uint(2 * y) * rs + uint(2 * x) * uint(pc.C) + uint(c);
+    float a = src[e];                          // [2y,   2x]
+    float b = src[e + rs];                     // [2y+1, 2x]
+    float cc = src[e + uint(pc.C)];            // [2y,   2x+1]
+    float d = src[e + rs + uint(pc.C)];        // [2y+1, 2x+1]
+    precise float s = ((a + b) + cc) + d;
+    precise float r = 0.25 * s;
+    dst[gid] = r;
+}

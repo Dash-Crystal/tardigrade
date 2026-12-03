@@ -1,0 +1,129 @@
+#version 460
+// dirocc_resolve.comp -- port of `dirocc_resolve(occ_rt, dep_rt, zfc, nrm, fg)`
+// (stages/13_part.py:381-437): CONSUMER of offsets 76 + 80, i.e.
+// csgo_environment_blend_ps.glsl:1206-1244.  Called at
+// stages/80_render_window.py:2568 with nrm = n_ref (the GEOMETRIC normal
+// n_geo_o, else nrm_o), followed in render_window by the family exclusion
+// (:2571-2590):
+//   _no76 = fam_pix == FAM_OVERLAY | fam_pix == index("csgo_glass.vfx")
+//   dirocc_o = where(_no76, 1, dirocc_o)
+// which this kernel applies when pc.fam_on != 0 (fam_pix is not None in
+// production since --fam-side gives FAMILY & PBR).  With fam_on = 0 the
+// output equals the torch function exactly.
+//
+// Per full-res pixel (x, y):
+//   ti = floor((x+0.5)*M15), tj = floor((y+0.5)*M15)        M15 = float32(1/S)
+//   ti0 = clamp(ti,0,DW-1)  tj0 = clamp(tj,0,DH-1)
+//   ti1 = clamp(ti+1,..)    tj1 = clamp(tj+1,..)
+//   g_x = dep[tj1,ti0] g_y = dep[tj1,ti1] g_z = dep[tj0,ti1] g_w = dep[tj0,ti0]
+//   d_* = g_* - zfc
+//   c1 = |d_z| < d_w; best1 = c1?d_z:d_w; c2 = |d_x| < best1; best2 = c2?d_x:best1
+//   c3 = |d_y| < best2
+//   di = c3 ? 1 : (c2 ? 0 : c1);  dj = c3 ? 1 : c2
+//   occ4 = occ[clamp(tj0+dj), clamp(ti0+di)]
+//   a_k  = VW_k * (dot(-n, BT_k) * 0.5 + 0.5);  a = a / max(|a|, 1e-9)
+//   sel  = clamp(((a - max(a)) + 0.2) * 5, 0, 1); sel = sel / max(|sel|, 1e-9)
+//   w_k  = max(dot(n, B_k), 0) * sel_k
+//   out  = (1 / (sum(w) + eps)) * (eps + sum(w * occ4));  fg ? out : 1
+//
+// Inputs
+//   b0 occ     float32 (B,DH,DW,4) -- aoproxy_splat output (offset 76)
+//   b1 dep     float32 (B,DH,DW)   -- dirocc_depth_target output (offset 80)
+//   b2 zfc     float32 (B,H,W)
+//   b3 nrm     float32 (B,H,W,3)   -- n_ref
+//   b4 fg      bool (B,H,W) as uint words (byte count padded to 4)
+//   b5 consts  float32 (28) = [DIROCC_VW(4), DIROCC_BT(4x3), DIROCC_B(4x3)]
+//              (stages/45_sky.py:76-91, float32 as built there)
+//   b6 fam_pix int32 (B,H,W) -- render_window `fam_pix` (int64 in torch,
+//              cast to int32 by Python); bind any 4-byte buffer if fam_on=0
+// Outputs
+//   b7 dirocc  float32 (B,H,W)
+// Push: see PC.  eps = args.dirocc_eps (0.05).
+// Dispatch: ceil(B*H*W / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Occ { vec4 occ[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Dep { float dep[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Zfc { float zfc[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Fg { uint fg_w[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Consts { float cst[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Fam { int fam_pix[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer Out { float dirocc[]; };
+
+layout(push_constant) uniform PC {
+    uint B, H, W;
+    uint DH, DW;
+    float m15;        // RTV_M15 = float32(1.0 / DIROCC_S)
+    float eps;        // args.dirocc_eps
+    uint fam_on;      // 1: apply the _no76 family exclusion
+    int fam_overlay;  // FAM_OVERLAY, or -1
+    int fam_glass;    // FAM_NAMES.index("csgo_glass.vfx"), or -1 if absent
+} pc;
+
+float norm4(vec4 v) {
+    precise float s = ((v.x * v.x + v.y * v.y) + v.z * v.z) + v.w * v.w;
+    return sqrt(s);
+}
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.B * pc.H * pc.W) return;
+    uint xx = t % pc.W;
+    uint yy = (t / pc.W) % pc.H;
+    uint b = t / (pc.W * pc.H);
+
+    if (VKR_U8_AT(fg_w, t) == 0u) { dirocc[t] = 1.0; return; }
+
+    int ti = int(floor((float(xx) + 0.5) * pc.m15));
+    int tj = int(floor((float(yy) + 0.5) * pc.m15));
+    int DWm = int(pc.DW) - 1, DHm = int(pc.DH) - 1;
+    int ti0 = clamp(ti, 0, DWm), tj0 = clamp(tj, 0, DHm);
+    int ti1 = clamp(ti + 1, 0, DWm), tj1 = clamp(tj + 1, 0, DHm);
+    uint rb = b * pc.DH;
+    float z = zfc[t];
+    float d_x = dep[(rb + uint(tj1)) * pc.DW + uint(ti0)] - z;
+    float d_y = dep[(rb + uint(tj1)) * pc.DW + uint(ti1)] - z;
+    float d_z = dep[(rb + uint(tj0)) * pc.DW + uint(ti1)] - z;
+    float d_w = dep[(rb + uint(tj0)) * pc.DW + uint(ti0)] - z;
+    bool c1 = abs(d_z) < d_w;
+    float best1 = c1 ? d_z : d_w;
+    bool c2 = abs(d_x) < best1;
+    float best2 = c2 ? d_x : best1;
+    bool c3 = abs(d_y) < best2;
+    int di = c3 ? 1 : (c2 ? 0 : (c1 ? 1 : 0));
+    int dj = c3 ? 1 : (c2 ? 1 : 0);
+    vec4 o4 = occ[(rb + uint(clamp(tj0 + dj, 0, DHm))) * pc.DW
+                  + uint(clamp(ti0 + di, 0, DWm))];
+
+    vec3 n = vec3(nrm[t * 3u], nrm[t * 3u + 1u], nrm[t * 3u + 2u]);
+    vec3 v = -n;
+    vec4 VW = vec4(cst[0], cst[1], cst[2], cst[3]);
+    vec4 a, w;
+    for (int k = 0; k < 4; ++k) {
+        vec3 bt = vec3(cst[4 + 3 * k], cst[5 + 3 * k], cst[6 + 3 * k]);
+        vec3 bb = vec3(cst[16 + 3 * k], cst[17 + 3 * k], cst[18 + 3 * k]);
+        // einsum("bhwc,kc->bhwk") -- assumed sequential c-order, no FMA
+        precise float e = ss_dot3(v, bt) * 0.5 + 0.5;
+        a[k] = VW[k] * e;
+        w[k] = ss_dot3(n, bb);   // clamped below, multiplied by sel
+    }
+    a = a / max(norm4(a), 1e-9);
+    float amax = max(max(a.x, a.y), max(a.z, a.w));
+    precise vec4 sel = clamp(((a - amax) + 0.2) * 5.0, 0.0, 1.0);
+    sel = sel / max(norm4(sel), 1e-9);
+    precise vec4 ww = max(w, vec4(0.0)) * sel;
+    precise float wsum = ((ww.x + ww.y) + ww.z) + ww.w;
+    precise vec4 wo = ww * o4;
+    precise float osum = ((wo.x + wo.y) + wo.z) + wo.w;
+    precise float out_v = (1.0 / (wsum + pc.eps)) * (pc.eps + osum);
+
+    if (pc.fam_on != 0u) {
+        int f = fam_pix[t];
+        if (f == pc.fam_overlay || (pc.fam_glass >= 0 && f == pc.fam_glass))
+            out_v = 1.0;
+    }
+    dirocc[t] = out_v;
+}

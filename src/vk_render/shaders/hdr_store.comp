@@ -1,0 +1,53 @@
+#version 460
+// hdr_store.comp -- videocfg_hdr_detail scene-colour store, in place.
+//
+// Ports stages/40_post_chain.py:936-953 `_hdr_store` with
+// args.hdr_scene_format = 'VK_FORMAT_R16G16B16A16_SFLOAT' (set by
+// --preset 3), i.e. post/scene_format.py:142 `quantize_to_format`:
+//   post/msaa_resolve.py:212 store_to_attachment: clamp(rgb, 0, 65504)
+//     (lower bound is ZERO: lo = zeros_like, not -65504)
+//   post/scene_format.py:~95 quantize_channel(x, 10 bits, signed, 65504)
+//     per channel: a = min(|x|, 65504);
+//       normal  (a >= 2^-14): mantissa rounded to 10 bits, ties-to-even
+//       denormal(a <  2^-14): round_half_even(a / 2^-24) * 2^-24
+//     out = min(out, 65504) * sign
+// i.e. float32 -> float16 (RNE) -> float32.  torch derives the exponent
+// with floor(log2(clamp(a,1e-45)))+1 and pow(2,-exp); this kernel takes the
+// exponent from the float's bits, which is what that expression computes
+// whenever log2 is exact at the octave boundaries (KERNELS.md note).
+// Runs on the flipped (top-down) rgb right before _tone_encode (:911).
+//
+// Buffers (set 0):
+//   b0 rgb  float32 (N*3,)  (B,H,W,3) contiguous, IN/OUT
+// Push: n = number of floats (B*H*W*3).
+// Dispatch: ceil(n/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) buffer Rgb { float rgb[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+} pc;
+
+const float HALF_MAX = 65504.0;
+const float MIN_NORMAL = 6.103515625e-05;     // 2^-14
+const float DSTEP = 5.9604644775390625e-08;   // 2^-24 = 2^-14 / 2^10
+
+float quantize_half(float a) {              // a in [0, 65504]
+    float o;
+    if (a < MIN_NORMAL) {
+        o = roundEven(a / DSTEP) * DSTEP;     // both steps exact (pow-2 scale)
+    } else {
+        int e = int((floatBitsToUint(a) >> 23) & 0xffu) - 127;   // floor(log2 a)
+        // (1 + round((a*2^-e - 1) * 1024) / 1024) * 2^e, carry included
+        o = ldexp(roundEven(ldexp(a, 10 - e)), e - 10);
+    }
+    return min(o, HALF_MAX);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float x = clamp(rgb[i], 0.0, HALF_MAX);   // store_to_attachment
+    rgb[i] = quantize_half(x);                 // sign is +1 after the clamp
+}

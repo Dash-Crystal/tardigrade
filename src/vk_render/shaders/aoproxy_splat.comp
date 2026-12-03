@@ -1,0 +1,135 @@
+#version 460
+// aoproxy_splat.comp -- port of `aoproxy_splat(zfc, ray_dir, eye, fwd,
+// proxies, reverse_depth)` (stages/85_class_matrix.py:1079-1176), the
+// PRODUCER of the offset-76 4-channel directional-occlusion target in
+// production (args.aoproxy_splat=1, aoproxy_reverse_depth=0), called at
+// stages/80_render_window.py:2553-2561 with
+//   zfc     = zfc_o[:, ::S, ::S][:, :DIROCC_H, :DIROCC_W]
+//   ray_dir = (wpos - eye)[:, ::S, ::S][:, :DIROCC_H, :DIROCC_W]
+// Despite the name it is a per-pixel GATHER over the proxy list (no
+// scatter, no atomics).  The stride-S subsample is done here: with
+// S=1, SH=DH, SW=DW and ray_is_wpos=0 the kernel is exactly the torch
+// function on (zfc, ray_dir).
+//
+// Per pixel (forward-depth branch, reverse_depth == 0):
+//   dn   = clamp((zfc - 0)/(1 - 0), 0, 1)
+//   axis = normalize(ray, eps=1e-12)          (F.normalize: v / max(|v|,eps))
+//   fw   = normalize(fwd[b], eps=1e-12)
+//   cosr = max(sum(fw*axis), 1e-6)
+//   t    = 1.0 / min((dn*1.0 + hb) * cosr, -1e-9)     hb = float32((p22-1)/2)
+//   Pw   = eye + axis * t
+//   acc  = 1 (x4)
+//   spheres (r0m0:64-79): d = c - Pw; L = max(|d|,1e-6); dirv = d / L;
+//     inv = 1/L; sa = (rad2 * inv) * inv;
+//     acc_j *= 1 - clamp(sa,0,1) * clamp(sum(dirv*Bas_j),0,1)
+//   boxes (r0m0:86-102): rel = Pw - c; d = clamp(rel,-ext,ext)*0.9f - rel;
+//     ad = |d|; s = max(sum(ad),1e-6); k_i = pi / max(ext_{i+1}*ext_{i+2},1e-6)
+//     invd = 1 / (1 + sum((ad/s)*k) * |d|); dirv = normalize(d, 1e-12)
+//     acc_j *= 1 - clamp(invd,0,1) * clamp(sum(dirv*Bas_j),0,1)
+//   out = clamp(acc, 0, 1)
+// Spheres are applied before boxes, each list in order (product order
+// matters for float rounding).
+//
+// Inputs
+//   b0 zfc_src  float32 (B,Hs,Ws) -- zfc_o full res (or the low-res zfc)
+//   b1 ray_src  float32 (B,Hs,Ws,3) -- wpos full res (ray_is_wpos=1) or ray_dir
+//   b2 eye      float32 (B,3)
+//   b3 fwd      float32 (B,3)
+//   b4 spheres  float32 (NS,4) = (cx,cy,cz, rad2) with rad2 =
+//               float32(rad*rad) squared in DOUBLE by Python (torch does
+//               `(rad * rad) * inv` with rad a Python float)
+//   b5 boxes    float32 (NB,8) = (cx,cy,cz,0, ex,ey,ez,0)
+//   b6 basis    float32 (4,3) -- proxies["basis"] if present else DIROCC_B
+//               (stages/45_sky.py:84)
+// Outputs
+//   b7 occ      float32 (B,DH,DW,4)
+// Push: see PC.  Proxy set = AOPROXY_SET (synthesised ONCE per run by
+// `_aoproxy_set_for` from min/max of the FIRST chunk's full wpos -- a CPU
+// reduction the Python side must reproduce and cache, then upload).
+// Dispatch: ceil(B*DH*DW / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Zfc { float zfc[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Ray { float ray[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Fwd { float fwd[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Sph { vec4 sph[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Box { vec4 box[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Bas { float bas[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer Occ { vec4 occ[]; };
+
+layout(push_constant) uniform PC {
+    uint B, Hs, Ws;   // source grid dims
+    uint S;           // stride (DIROCC_S); 1 when fed low-res inputs
+    uint DH, DW;      // output dims (DIROCC_H, DIROCC_W)
+    uint ns, nb;      // number of spheres / boxes
+    uint ray_is_wpos; // 1: ray = wpos - eye[b] (render_window call), 0: ray given
+    float hb;         // float32((p22 - 1) / 2), p22 = -(f+n)/(f-n), n=.05 f=800
+    float pi_f;       // float32(math.pi)
+} pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.B * pc.DH * pc.DW) return;
+    uint i = t % pc.DW;
+    uint j = (t / pc.DW) % pc.DH;
+    uint b = t / (pc.DW * pc.DH);
+    uint src = (b * pc.Hs + j * pc.S) * pc.Ws + i * pc.S;
+
+    vec3 E = vec3(eye[b * 3u], eye[b * 3u + 1u], eye[b * 3u + 2u]);
+    vec3 Fv = vec3(fwd[b * 3u], fwd[b * 3u + 1u], fwd[b * 3u + 2u]);
+    precise vec3 r = vec3(ray[src * 3u], ray[src * 3u + 1u], ray[src * 3u + 2u]);
+    if (pc.ray_is_wpos != 0u) r = r - E;
+
+    float dn = clamp(zfc[src], 0.0, 1.0);
+    vec3 axis = ss_normalize_eps(r, 1e-12);
+    vec3 fw = ss_normalize_eps(Fv, 1e-12);
+    float cosr = max(ss_dot3(fw, axis), 1e-6);
+    precise float den = (dn * 1.0 + pc.hb) * cosr;
+    float tt = 1.0 / min(den, -1e-9);
+    precise vec3 Pw = E + axis * tt;
+
+    vec3 B0 = vec3(bas[0], bas[1], bas[2]);
+    vec3 B1 = vec3(bas[3], bas[4], bas[5]);
+    vec3 B2 = vec3(bas[6], bas[7], bas[8]);
+    vec3 B3 = vec3(bas[9], bas[10], bas[11]);
+
+    precise vec4 acc = vec4(1.0);
+    for (uint s = 0u; s < pc.ns; ++s) {
+        vec4 c = sph[s];
+        precise vec3 d = c.xyz - Pw;
+        float L = max(ss_norm3(d), 1e-6);
+        vec3 dirv = d / L;
+        float inv = 1.0 / L;
+        precise float sa = (c.w * inv) * inv;
+        float sac = clamp(sa, 0.0, 1.0);
+        acc.x = acc.x * (1.0 - sac * clamp(ss_dot3(dirv, B0), 0.0, 1.0));
+        acc.y = acc.y * (1.0 - sac * clamp(ss_dot3(dirv, B1), 0.0, 1.0));
+        acc.z = acc.z * (1.0 - sac * clamp(ss_dot3(dirv, B2), 0.0, 1.0));
+        acc.w = acc.w * (1.0 - sac * clamp(ss_dot3(dirv, B3), 0.0, 1.0));
+    }
+    for (uint q = 0u; q < pc.nb; ++q) {
+        vec3 c = box[q * 2u].xyz;
+        vec3 ext = box[q * 2u + 1u].xyz;
+        precise vec3 rel = Pw - c;
+        precise vec3 d = clamp(rel, -ext, ext) * 0.89999997615814208984375 - rel;
+        vec3 ad = abs(d);
+        precise float s = max((ad.x + ad.y) + ad.z, 1e-6);
+        // ext.roll(-1)[i] = ext[(i+1)%3], ext.roll(-2)[i] = ext[(i+2)%3];
+        // math.pi / T  ==  reciprocal(T) * pi  (Tensor.__rtruediv__)
+        precise vec3 kp = max(ext.yzx * ext.zxy, vec3(1e-6));
+        precise vec3 k = (1.0 / kp) * pc.pi_f;
+        precise vec3 ws = (ad / s) * k;
+        precise float wsum = (ws.x + ws.y) + ws.z;
+        precise float invd = 1.0 / (1.0 + wsum * ss_norm3(d));
+        vec3 dirv = ss_normalize_eps(d, 1e-12);
+        float ic = clamp(invd, 0.0, 1.0);
+        acc.x = acc.x * (1.0 - ic * clamp(ss_dot3(dirv, B0), 0.0, 1.0));
+        acc.y = acc.y * (1.0 - ic * clamp(ss_dot3(dirv, B1), 0.0, 1.0));
+        acc.z = acc.z * (1.0 - ic * clamp(ss_dot3(dirv, B2), 0.0, 1.0));
+        acc.w = acc.w * (1.0 - ic * clamp(ss_dot3(dirv, B3), 0.0, 1.0));
+    }
+    occ[t] = clamp(acc, 0.0, 1.0);
+}

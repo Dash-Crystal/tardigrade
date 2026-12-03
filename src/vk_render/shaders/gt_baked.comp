@@ -1,0 +1,119 @@
+#version 460
+// gt_baked -- baked-lighting source selection + the two lightmap fetches.
+//
+// Ports (production: --gt-lighting 1, --baked-lighting auto, IRRMAP and
+// lm_ok present -> gt_select_baked returns "auto"; --shader-quality 1;
+// --gt-lm-bicubic on; no --gt-lm-direction):
+//   gt_select_baked     src/counter_strike_render/stages/50_lighting_csm.py:1189-1212
+//                       (evaluated on the HOST: it only reads args/globals; pass `mode`)
+//   gt_baked            50_lighting_csm.py:1312-1371 (modes auto / lightmap / probe)
+//   gt_baked_lightmap   stages/72_scope.py:1302-1394
+//       irr = _gt_tex2d(IRRMAP, u, v)                                   (:1373)
+//       occ = _gt_bicubic4(GT_LM_OCC, u, v) if q and gt_lm_bicubic=='on'
+//             else _gt_tex2d(GT_LM_OCC, u, v); zeros(...,4) if no page   (:1376-1394)
+//   _gt_lm_directional  50_lighting_csm.py:1215 -- returns irr UNCHANGED when
+//                       GT_LM_DIR is None (production); the GT_LM_DIR branch is
+//                       NOT ported (see KERNELS.md).
+//   LM_OK_T = 0.999     stages/85_class_matrix.py:354;  sel = lm_ok > LM_OK_T (:1361)
+//   call-site prep      stages/80_render_window.py:2435-2441, 2481:
+//       lm = interpolate(lmattr)  (lmattr = [lmuv * lm_uv_scale, lm_valid], 03_part.py:1165)
+//       lm_ok = lm[...,2]; u = clamp(lm[...,0],0,1); v = clamp(lm[...,1],0,1)
+//       if lm_flip_v: v = 1 - v      (production lm_flip_v = 0)
+//   caller              stages/40_post_chain.py:450-453
+// direct_light_shadows: GT_LM_OCC is the `<world>.direct_light_shadows.npy`
+// page (auto-resolved 72_scope.py:1187-1219, uint8 -> /255 at :1240) --
+// the host uploads it as float32 AFTER the /255.
+//
+// Buffers (std430, set 0):
+//   binding 0  lm         float32 (N, 3)   interpolated lmattr: (u*scale, v*scale, lm_valid)
+//   binding 1  irrmap     float32 (Hi, Wi, 3)  IRRMAP after --irr-mip box mips
+//   binding 2  occpage    float32 (Ho, Wo, 4)  GT_LM_OCC (already /255); dummy if has_occ=0
+//   binding 3  probe_irr  float32 (N, 3)   gt_baked_probe.comp out_irr (unused if mode=1)
+//   binding 4  out_irr    float32 (N, 3)   baked irradiance  (torch b_irr)
+//   binding 5  out_occ    float32 (N, 4)   baked per-light occlusion (torch b_occ)
+//   binding 6  out_lmuv   float32 (N, 2)   clamped (u, v) = gt_lm_u, gt_lm_v (for LMG kernels)
+// Push constants (48 B):
+//   N; mode (0 auto, 1 lightmap, 2 probe); Hi, Wi; Ho, Wo; has_occ; occ_bicubic
+//   (= shader_quality != 0 && gt_lm_bicubic == 'on'); texel_occ (vec2, float32 of
+//   the Python doubles 1.0/Wo, 1.0/Ho); lm_ok_t (0.999); flip_v.
+// Dispatch: ceil(N / 256) x 1 x 1.  N = B*H*W (every pixel, as torch: no fg mask).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Lm { float lm[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Irr { float irrmap[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Occ { float occpage[]; };
+layout(std430, set = 0, binding = 3) readonly buffer ProbeIrr { float probe_irr[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer OutIrr { float out_irr[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer OutOcc { float out_occ[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer OutLmuv { float out_lmuv[]; };
+
+layout(push_constant) uniform PC {
+    int N;
+    int mode;
+    int Hi;
+    int Wi;
+    int Ho;
+    int Wo;
+    int has_occ;
+    int occ_bicubic;
+    vec2 texel_occ;
+    float lm_ok_t;
+    int flip_v;
+} pc;
+
+#include "common/lm_bicubic.glsl"
+
+vec4 lm_fetch(int page, int x, int y) {
+    if (page == 0) {
+        uint e = (uint(y) * uint(pc.Wi) + uint(x)) * 3u;
+        return vec4(irrmap[e], irrmap[e + 1u], irrmap[e + 2u], 0.0);
+    }
+    uint e = (uint(y) * uint(pc.Wo) + uint(x)) * 4u;
+    return vec4(occpage[e], occpage[e + 1u], occpage[e + 2u], occpage[e + 3u]);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(pc.N)) return;
+    float lu = lm[gid * 3u], lv = lm[gid * 3u + 1u], lm_ok = lm[gid * 3u + 2u];
+    float u = clamp(lu, 0.0, 1.0);
+    float v = clamp(lv, 0.0, 1.0);
+    if (pc.flip_v != 0) v = 1.0 - v;
+    out_lmuv[gid * 2u] = u;
+    out_lmuv[gid * 2u + 1u] = v;
+
+    vec3 irr;
+    vec4 occ;
+    vec3 pirr = vec3(0.0);
+    if (pc.mode != 1)
+        pirr = vec3(probe_irr[gid * 3u], probe_irr[gid * 3u + 1u],
+                    probe_irr[gid * 3u + 2u]);
+    if (pc.mode == 2) {
+        irr = pirr;
+        occ = vec4(0.0);
+    } else {
+        vec3 li = lm_tex2d(0, u, v, pc.Wi, pc.Hi).xyz;
+        vec4 lo = vec4(0.0);
+        if (pc.has_occ != 0) {
+            lo = (pc.occ_bicubic != 0)
+                ? lm_bicubic4(1, vec2(u, v), pc.texel_occ, pc.Wo, pc.Ho)
+                : lm_tex2d(1, u, v, pc.Wo, pc.Ho);
+        }
+        if (pc.mode == 1) {
+            irr = li;
+            occ = lo;
+        } else {
+            bool sel = lm_ok > pc.lm_ok_t;
+            irr = sel ? li : pirr;
+            occ = sel ? lo : vec4(0.0);
+        }
+    }
+    out_irr[gid * 3u] = irr.x;
+    out_irr[gid * 3u + 1u] = irr.y;
+    out_irr[gid * 3u + 2u] = irr.z;
+    out_occ[gid * 4u] = occ.x;
+    out_occ[gid * 4u + 1u] = occ.y;
+    out_occ[gid * 4u + 2u] = occ.z;
+    out_occ[gid * 4u + 3u] = occ.w;
+}

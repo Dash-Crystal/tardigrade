@@ -1,0 +1,68 @@
+#version 460
+// weather_wet_fwidth.comp -- PASS 2 of 2 of `weather_wet`
+// (stages/13_part.py:530-756): the wet roughness, which needs
+// `_fwidth_len(n_wet)` (stages/13_part.py:779-787) over the WHOLE frame
+// buffer of the UNGATED n_wet written by pass 1 (weather_wet.comp b16):
+//   dx[:, :, :-1] = v[:, :, 1:] - v[:, :, :-1]   (0 in the last column)
+//   dy[:, :-1, :] = v[:, 1:, :] - v[:, :-1, :]   (0 in the last row)
+//   fwl = || |dx| + |dy| ||  over the 3 channels
+//   r_wet = clamp(((rough + (rough_wet - rough) * m9038) + flow_rough)
+//                 + fwl * 0.5, 0, 1)                         (:742-743)
+//   out = gate ? r_wet : rough                               (:752)
+// flow_rough = 0 (wind branch OFF in production, see weather_wet.comp).
+// When fam_on, render_window's `_r = where(_h116, _r, _rgh_in)` (:2622).
+// The Python side writes `rough = out_rough` only when render_window's
+// `rough` is not None (:2667-2668).
+//
+// Inputs
+//   b0 n_wet   float32 (B,H,W,3)  pass-1 scratch
+//   b1 rough   float32 (B,H,W)    _rgh_in (same buffer as pass-1 b5)
+//   b2 wscr    float32 (B,H,W,2)  pass-1 scratch (m9038, gate)
+//   b3 fam_pix int32 (B,H,W)
+// Outputs
+//   b4 out_rough float32 (B,H,W)
+// Push: see PC.  Dispatch: ceil(B*H*W / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer NWet { float n_wet[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Rgh { float rough_in[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WScr { vec2 wscr[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Fam { int fam_pix[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer ORgh { float out_rough[]; };
+
+layout(push_constant) uniform PC {
+    uint B, H, W;
+    uint flags;         // bit1 fam_on (same bit layout as weather_wet.comp)
+    float rough_wet;    // args.weather_rough_wet
+    int fam_env_blend;  // or -1
+    int fam_env;        // or -1
+} pc;
+
+vec3 nw(uint i) { return vec3(n_wet[i * 3u], n_wet[i * 3u + 1u], n_wet[i * 3u + 2u]); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.B * pc.H * pc.W) return;
+    uint x = i % pc.W;
+    uint y = (i / pc.W) % pc.H;
+    vec3 c = nw(i);
+    precise vec3 dx = (x + 1u < pc.W) ? nw(i + 1u) - c : vec3(0.0);
+    precise vec3 dy = (y + 1u < pc.H) ? nw(i + pc.W) - c : vec3(0.0);
+    float fwl = ss_norm3(abs(dx) + abs(dy));
+
+    float rough = rough_in[i];
+    vec2 ms = wscr[i];
+    const float flow_rough = 0.0;
+    precise float r_wet = clamp(((rough + (pc.rough_wet - rough) * ms.x)
+                                 + flow_rough) + fwl * 0.5, 0.0, 1.0);
+    float r = (ms.y != 0.0) ? r_wet : rough;
+    if ((pc.flags & 2u) != 0u) {
+        int f = fam_pix[i];
+        bool h = (pc.fam_env_blend >= 0 && f == pc.fam_env_blend)
+                 || (pc.fam_env >= 0 && f == pc.fam_env);
+        if (!h) r = rough;
+    }
+    out_rough[i] = r;
+}

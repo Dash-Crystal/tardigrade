@@ -1,0 +1,252 @@
+#version 460
+// weather_wet.comp -- PASS 1 of 2 of `weather_wet(wpos, nrm, vcz, vcw, height,
+// ao, rough, albedo, fg, tsec)` (stages/13_part.py:530-756), the consumer of
+// the offset-116 weather target (csgo_environment_blend_ps.glsl:1004-1195).
+// Pass 2 (weather_wet_fwidth.comp) does the roughness, which needs
+// length(fwidth(n_wet)) over NEIGHBOUR pixels' n_wet.
+// Call site: stages/80_render_window.py:2597-2678 (args.weather=1, RIPPLE
+// always built since --weather-ripple is unset -> procedural stand-in).
+//
+// PRODUCTION SCOPE: only the branches reachable at the production args are
+// ported.  The wind/flow branch (:612-665, needs weather_wind > 0 AND
+// weather_flow_strength > 0) and the rain-ring loop (:668-720, needs
+// weather_ripple_strength * weather_rain**2 > 0) are Python-level `if`s
+// that are OFF (weather_wind = 0, weather_rain = 0).  With both off:
+//   wet_n = flow0 = (0,0,1,0), ripple_z = 0, flow_rough = 0,
+//   wet_n3 = normalize((0,0,1)) = (0,0,1), from_src(wet_n3) = (0,1,0).
+// The Python side MUST refuse (not silently run this kernel) if either
+// branch would be taken.  The `cover > 0.5` outer select (:725-728) is then
+// a no-op because both of its operands are identical.
+//
+// Ported expressions (all float32, torch operation order):
+//   P   = to_src(wpos) * invS          to_src(v) = (v.z, v.x, v.y)
+//          (`/ S` with S a Python float runs as `* (1.0f/0.0254f)` on CUDA)
+//   N   = normalize(to_src(nrm), eps=1e-9)  (`_nrm`: v / max(|v|, 1e-9))
+//   gate = gate_on && fg && vcz > 0
+//   t1w = _ripple(P.xy * 0.006f).w           (bilinear REPEAT, x = u*n - 0.5)
+//   up = N.z; pw = max(up,0) ** 32
+//   base = min(vcz, base_max)                base_max = min(wet, snowcut) (CPU)
+//   o = clamp(base - .75, 0, 1); amt = base + 4*o*o  ((4*o)*o)
+//   amt_h = amt - h_off; k20 = clamp(amt*20, 0, 1); edge = max(.001, w_edge)
+//   depth_ref = max(amt*pw - h_off, 0)
+//   puddle = ssab(depth_ref + edge, depth_ref - (vcw + edge2), height) * k20
+//            edge2 = float32(edge * 2.0) (Python double product)
+//   damp = max(ssab(base, amt_h - 0.2*amt, height) * damp_s * k20, puddle) * wet_s
+//   drip_h = (base - 1) - height
+//   drip = clamp(drip_h + drip_off, 0, 1) * drip_s * puddle
+//   cover = clamp(clamp(((amt*2 - (0.5 + (t1w-0.5)*clamp(pw*20,0,1))*0.5)
+//                       - height*0.5) + 0.25, 0, 1) * cover_s * k20 + puddle, 0, 1)
+//   strength = puddle * wet_s; tint_w = damp*drip
+//   n_wet = normalize(nrm + (from_src(wet_n3) - nrm) * clamp(strength*4,0,1), 1e-9)
+//   m9038 = max(cover * snow_k, damp)        snow_k = 1 - min(1, max(0, snow*2))
+//   lin = max(albedo,0) ** 2.2
+//   dark = lin + (lin**1.29999995f * 0.8f - lin) * clamp(((lin**0.25) * (m9038*rough)) * 8, 0, 1)
+//   a = dark + (dark*0.5 - dark) * clamp(puddle*1.5, 0, 1)
+//   a = a * (1 + (ao-1)*damp); a = a * (1 + (-drip_h)*drip)
+//   a = a + (TINT - a) * tint_w; a = a*(1+ripple_z) + ripple_z*0.1
+//   a = max(a,0) ** (1/2.2)
+//   f0 = f0_w + f0_delta * m9038             f0_delta = float32(0.035f_as_double - f0_w)
+//   ao_w = ao + (1-ao)*damp; scatter = strength * (0.2 + 0.15 * wet_n.w**3)
+//   outputs = gate ? wet : dry  (dry f0 = f0_w, dry scatter = 0)
+// then, when pc.fam_on != 0, render_window's _h116 masking (:2611-2632):
+//   h116 = fam_pix in {fam_env_blend, fam_env} (ids, -1 if absent)
+//   alb = h ? a : albedo; nrm_out = h ? n : nrm_shade; ao = h ? ao : ao_in
+//   f0 = h ? f0 : f0_w; scatter = h ? scatter : 0   (rough: pass 2)
+// and, when pc.dirocc_mul != 0, :2673  dirocc_o = dirocc_o * _ao  (in place).
+//
+// Inputs
+//   b0  wpos     float32 (B,H,W,3)
+//   b1  nrm      float32 (B,H,W,3)  n_ref (geometric normal; weather_wet's `nrm`)
+//   b2  vc       float32 (B,H,W,C)  vc_o; vcz = [...,2], vcw = [...,3] if C>3 else 0
+//   b3  height   float32 (B,H,W)    hgt_o, or 0.5-filled (Python)
+//   b4  ao       float32 (B,H,W)    ao_o, or 1-filled (Python)
+//   b5  rough    float32 (B,H,W)    rough, or args.roughness-filled (Python)
+//   b6  albedo   float32 (B,H,W,4)  alb (sRGB-ish 0..1); [...,:3] used
+//   b7  fg       bool (B,H,W) as uint words (byte count padded to 4)
+//   b8  ripple   float32 (n,n,4)    RIPPLE (stages/45_sky.py:109-143)
+//   b9  fam_pix  int32 (B,H,W)      (int64 in torch; Python casts)
+//   b10 nrm_shade float32 (B,H,W,3) render_window `nrm` (for the h116 select)
+// Outputs
+//   b11 out_alb   float32 (B,H,W,4)  = cat(_a, alb[...,3:])
+//   b12 out_nrm   float32 (B,H,W,3)  = _n (after h116 select if fam_on)
+//   b13 out_ao    float32 (B,H,W)    = _ao
+//   b14 out_f0    float32 (B,H,W)    = wet_f0_o
+//   b15 out_sc    float32 (B,H,W)    = wet_sc_o
+//   b16 n_wet     float32 (B,H,W,3)  scratch for pass 2 (UNGATED n_wet)
+//   b17 dirocc    float32 (B,H,W)    read-modify-write when dirocc_mul
+//   b18 wscr      float32 (B,H,W,2)  scratch for pass 2: (m9038, gate ? 1 : 0)
+// Push: see PC (<= 128 B).  TINT = WEATHER_TINT (args.weather_tint).
+// Dispatch: ceil(B*H*W / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Wpos { float wpos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Vc { float vc[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Hgt { float hgt[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Ao { float ao_in[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Rgh { float rough_in[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Alb { vec4 alb[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Fg { uint fg_w[]; };
+layout(std430, set = 0, binding = 8) readonly buffer Rip { vec4 ripple[]; };
+layout(std430, set = 0, binding = 9) readonly buffer Fam { int fam_pix[]; };
+layout(std430, set = 0, binding = 10) readonly buffer NrmS { float nrm_shade[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer OAlb { vec4 out_alb[]; };
+layout(std430, set = 0, binding = 12) writeonly buffer ONrm { float out_nrm[]; };
+layout(std430, set = 0, binding = 13) writeonly buffer OAo { float out_ao[]; };
+layout(std430, set = 0, binding = 14) writeonly buffer OF0 { float out_f0[]; };
+layout(std430, set = 0, binding = 15) writeonly buffer OSc { float out_sc[]; };
+layout(std430, set = 0, binding = 16) writeonly buffer NWet { float n_wet[]; };
+layout(std430, set = 0, binding = 17) buffer Dir { float dirocc[]; };
+layout(std430, set = 0, binding = 18) writeonly buffer WScr { vec2 wscr[]; };
+
+layout(push_constant) uniform PC {
+    vec4 tint;          // xyz = WEATHER_TINT, w unused                  16
+    uint n;             // B*H*W                                          20
+    uint vc_ch;         // channels of vc_o (3 or 4)                      24
+    uint rip_n;         // RIPPLE.shape[0]                                28
+    uint flags;         // bit0 gate_on, bit1 fam_on, bit2 dirocc_mul     32
+    float invS;         // float32(1.0f / float32(0.0254))                36
+    float base_max;     // min(clamp(wetness,0,1), 1 - clamp(snow-.5,0,1)*2)
+    float h_off;        // args.weather_height_offset
+    float edge;         // max(0.001, args.weather_edge)
+    float edge2;        // float32(edge * 2.0)                             52
+    float damp_s;       // args.weather_damp_strength
+    float wet_s;        // args.weather_wet_strength
+    float drip_off;     // args.weather_drip_offset
+    float drip_s;       // args.weather_drip_strength                      68
+    float cover_s;      // args.weather_cover_strength
+    float snow_k;       // 1 - min(1, max(0, snow*2))
+    float f0_w;         // args.weather_f0
+    float f0_delta;     // float32(0.0350000001490116119384765625 - f0_w)  84
+    int fam_env_blend;  // FAM_NAMES.index("csgo_environment_blend.vfx") or -1
+    int fam_env;        // FAM_NAMES.index("csgo_environment.vfx") or -1   92
+} pc;
+
+float ripple_w(vec2 uv) {
+    int n = int(pc.rip_n);
+    precise float x = uv.x * float(n) - 0.5;
+    precise float y = uv.y * float(n) - 0.5;
+    float x0f = floor(x), y0f = floor(y);
+    precise float fx = x - x0f;
+    precise float fy = y - y0f;
+    int x0 = ((int(x0f) % n) + n) % n;   // torch long % n is floor-mod
+    int y0 = ((int(y0f) % n) + n) % n;
+    int x1 = (x0 + 1) % n, y1 = (y0 + 1) % n;
+    float a = ripple[y0 * n + x0].w, b = ripple[y0 * n + x1].w;
+    float c = ripple[y1 * n + x0].w, d = ripple[y1 * n + x1].w;
+    precise float r = (a * (1.0 - fx) + b * fx) * (1.0 - fy)
+                      + (c * (1.0 - fx) + d * fx) * fy;
+    return r;
+}
+
+vec3 load3(uint i, uint which) {
+    if (which == 0u) return vec3(wpos[i * 3u], wpos[i * 3u + 1u], wpos[i * 3u + 2u]);
+    if (which == 1u) return vec3(nrm[i * 3u], nrm[i * 3u + 1u], nrm[i * 3u + 2u]);
+    return vec3(nrm_shade[i * 3u], nrm_shade[i * 3u + 1u], nrm_shade[i * 3u + 2u]);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    bool gate_on = (pc.flags & 1u) != 0u;
+    bool fam_on = (pc.flags & 2u) != 0u;
+    bool dir_mul = (pc.flags & 4u) != 0u;
+
+    vec3 wp = load3(i, 0u);
+    vec3 nr = load3(i, 1u);
+    float vcz = vc[i * pc.vc_ch + 2u];
+    float vcw = pc.vc_ch > 3u ? vc[i * pc.vc_ch + 3u] : 0.0;
+    float height = hgt[i];
+    float ao = ao_in[i];
+    float rough = rough_in[i];
+    vec4 al4 = alb[i];
+    vec3 albedo = al4.xyz;
+    bool fg = VKR_U8_AT(fg_w, i) != 0u;
+
+    precise vec3 P = vec3(wp.z, wp.x, wp.y) * pc.invS;
+    vec3 N = ss_normalize_eps(vec3(nr.z, nr.x, nr.y), 1e-9);
+    bool gate = gate_on && fg && (vcz > 0.0);
+
+    precise vec2 uvr = P.xy * 0.006000000052154064178466796875;
+    float t1w = ripple_w(uvr);
+
+    float up = N.z;
+    float pw = ss_pow32(max(up, 0.0));
+    float base = min(vcz, pc.base_max);
+    float o = clamp(base - 0.75, 0.0, 1.0);
+    precise float amt = base + (4.0 * o) * o;
+    precise float amt_h = amt - pc.h_off;
+    float k20 = clamp(amt * 20.0, 0.0, 1.0);
+    precise float depth_ref = max(amt * pw - pc.h_off, 0.0);
+    precise float pud_b = depth_ref - (vcw + pc.edge2);
+    float puddle = ss_smoothstep_ab(depth_ref + pc.edge, pud_b, height) * k20;
+    precise float dm_b = amt_h - 0.2 * amt;
+    precise float damp = max(ss_smoothstep_ab(base, dm_b, height) * pc.damp_s * k20,
+                             puddle) * pc.wet_s;
+    precise float drip_h = (base - 1.0) - height;
+    precise float drip = clamp(drip_h + pc.drip_off, 0.0, 1.0) * pc.drip_s * puddle;
+    precise float cv_in = ((amt * 2.0
+                            - (0.5 + (t1w - 0.5) * clamp(pw * 20.0, 0.0, 1.0)) * 0.5)
+                           - height * 0.5) + 0.25;
+    precise float cover = clamp(clamp(cv_in, 0.0, 1.0) * pc.cover_s * k20 + puddle,
+                                0.0, 1.0);
+
+    // wind/flow + rain branches OFF (see header): constants
+    const vec4 wet_n = vec4(0.0, 0.0, 1.0, 0.0);
+    const float ripple_z = 0.0;
+    vec3 wet_n3 = ss_normalize_eps(wet_n.xyz, 1e-9);
+    vec3 wet_from = vec3(wet_n3.y, wet_n3.z, wet_n3.x);   // from_src
+
+    precise float strength = puddle * pc.wet_s;
+    precise float tint_w = damp * drip;
+    precise vec3 n_mix = nr + (wet_from - nr) * clamp(strength * 4.0, 0.0, 1.0);
+    vec3 nw = ss_normalize_eps(n_mix, 1e-9);
+    precise float m9038 = max(cover * pc.snow_k, damp);
+
+    vec3 lin = pow(max(albedo, vec3(0.0)), vec3(2.2));
+    vec3 l13 = pow(lin, vec3(1.2999999523162841796875));
+    vec3 l25 = pow(lin, vec3(0.25));
+    precise vec3 dark = lin + (l13 * 0.800000011920928955078125 - lin)
+                        * clamp((l25 * (m9038 * rough)) * 8.0, 0.0, 1.0);
+    precise vec3 a = dark + (dark * 0.5 - dark) * clamp(puddle * 1.5, 0.0, 1.0);
+    a = a * (1.0 + (ao - 1.0) * damp);
+    a = a * (1.0 + (-drip_h) * drip);
+    a = a + (pc.tint.xyz - a) * tint_w;
+    a = a * (1.0 + ripple_z) + ripple_z * 0.1;
+    vec3 a_wet = pow(max(a, vec3(0.0)), vec3(0.45454545454545453));
+
+    precise float f0_wet = pc.f0_w + pc.f0_delta * m9038;
+    precise float ao_wet = ao + (1.0 - ao) * damp;
+    float w3 = wet_n.w * wet_n.w * wet_n.w;
+    precise float scatter = strength * (0.2 + 0.15 * w3);
+
+    vec3 r_alb = gate ? a_wet : albedo;
+    vec3 r_n = gate ? nw : nr;
+    float r_ao = gate ? ao_wet : ao;
+    float r_f0 = gate ? f0_wet : pc.f0_w;
+    float r_sc = gate ? scatter : 0.0;
+
+    if (fam_on) {
+        int f = fam_pix[i];
+        bool h = (pc.fam_env_blend >= 0 && f == pc.fam_env_blend)
+                 || (pc.fam_env >= 0 && f == pc.fam_env);
+        if (!h) {
+            r_alb = albedo;
+            r_n = load3(i, 2u);
+            r_ao = ao;
+            r_f0 = pc.f0_w;
+            r_sc = 0.0;
+        }
+    }
+
+    out_alb[i] = vec4(r_alb, al4.w);
+    out_nrm[i * 3u] = r_n.x; out_nrm[i * 3u + 1u] = r_n.y; out_nrm[i * 3u + 2u] = r_n.z;
+    out_ao[i] = r_ao;
+    out_f0[i] = r_f0;
+    out_sc[i] = r_sc;
+    n_wet[i * 3u] = nw.x; n_wet[i * 3u + 1u] = nw.y; n_wet[i * 3u + 2u] = nw.z;
+    wscr[i] = vec2(m9038, gate ? 1.0 : 0.0);
+    if (dir_mul) dirocc[i] = dirocc[i] * r_ao;
+}
