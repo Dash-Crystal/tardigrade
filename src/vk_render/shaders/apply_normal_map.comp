@@ -67,7 +67,7 @@ void main() {
     vec3 n = nrm_t(ld3(p));
     vec4 t4 = tan4[p];
     vec3 t_raw = t4.xyz;
-    bool have = sqrt(dot3_t(t_raw, t_raw)) > 0.5;
+    bool have = sqrt_rn(dot3_t(t_raw, t_raw)) > 0.5;
     precise vec3 tt = t_raw - n * dot3_t(n, t_raw);
     vec3 t = nrm_t(tt);
     precise vec3 bt = cross_t(n, t) * sign_t(t4.w);

@@ -126,7 +126,17 @@ def _aov_globals():
              "SS_S", "SS_W", "SS_H", "WEATHER_TINT", "FAM_UNATTRIBUTED",
              "FAM_OVERLAY", "FAM_EFFECTS", "FAM_WATER_FANCY",
              "FAM_BLACK_UNLIT", "FAM_VERTEXLIT", "FAM_LIGHTMAPPEDGENERIC",
-             "FAM_IMPORTED", "FAM_GENERIC", "level_cut", "lod_dist")
+             "FAM_IMPORTED", "FAM_GENERIC", "level_cut", "lod_dist",
+             # surface / family tables (passes_surf.py, tests/test_val_surf.py)
+             "MAT_NRM1", "MAT_NRM2", "NRM_PAGES", "AO_PAGES", "NRM_EDGE",
+             "AO_EDGE", "FAMTEX", "MAT_UVSCALE", "MAT_L1EM", "MAT_L2EM",
+             "T_SIMPAO", "T_L1COL", "T_L2COL", "T_L0MASK", "T_S3TINT",
+             "T_L2CUBE", "T_SF_FXM1", "T_SF_FXM2", "T_SF_FXM3",
+             "T_SF_FXTINT", "T_SF_VLTINT", "T_SF_VLAO", "T_SF_VLMETAL",
+             "T_SF_VLDETMASK", "T_DETAIL", "T_WWAVES", "T_WFOAM",
+             "T_WDEBRIS", "T_WDEBRISN", "T_WEFFECT", "WEFFECT",
+             "_WATER_NOISE", "FOG_COLOR", "SKY_TOP", "FAM_SIMPLE",
+             "FAM_SIMPLE_3LP", "SIMPLE_ON", "S3LP_ON", "proj")
     G = globals()
     for n in names:
         v = G.get(n)
@@ -155,6 +165,8 @@ def _aov_globals():
         g["EXT2_COLS"] = np.array([int(v) for v in EXT2.values()],
                                   dtype=np.int32)
     g["args_json"] = np.array(json.dumps(vars(args), default=str))
+    if isinstance(G.get("SF_COMBO"), dict):
+        g["SF_COMBO_json"] = np.array(json.dumps(SF_COMBO, default=str))
     return g
 
 
@@ -288,6 +300,7 @@ if args.backend == "vulkan":
             f"src/vk_render/BUILD.md and put its build/python first on "
             f"PYTHONPATH (searched {_vk_src} last).")
     __import__("passes_light").register(VK_PASSES, globals())  # lighting passes
+    __import__("passes_surf").register(VK_PASSES, globals())   # surface + families
     __import__("passes_players").register(VK_PASSES, globals())  # playermodels
     __import__("passes_geom").register(VK_PASSES, globals())  # raster..blend, sky..b3
     __import__("passes_frame").register(VK_PASSES, globals())  # culling + LOD

@@ -85,3 +85,34 @@ Findings that change what "parity" means (measured on that dump):
 - CUDA/Vulkan device: use only the GPU index you were assigned.
 - CUDA 13.3 at `/usr/local/cuda`; NVIDIA Vulkan ICD at `/etc/vulkan/icd.d/nvidia_icd.json`;
   cmake, g++, ninja present; no root.
+
+## Native driver (`vkr_render`, C++): no Python per frame
+Decision (user, 2026-12-03): the per-frame loop moves from Python to C++ (not Rust).
+Python keeps one-time setup AND every per-frame *decision* (so parity with torch
+stays by construction); C++ does all per-frame GPU work and encoding.
+
+### Scene bundle (written by `src/vk_render/export_bundle.py`, read by `vkr_render`)
+A directory:
+- `manifest.json` — schema `vkr/scene-bundle/v1`; width, height, fps, frame count,
+  output spec (single `out` mp4 or session agents `[{id, path, frames:[a,b)}]`), encoder
+  argv, resolved flag values the passes read (`args.*`), the ordered pass list with
+  each kernel's push-constant values (or the formula inputs) exactly as the Python pass
+  modules compute them, and a table of every array file below (name, dtype, shape).
+- `static/*.npy` — arrays uploaded once (world vertex attrs, LOD index buffers per
+  level, cluster tables, texture pages, material/family tables, lightmaps, probes, CSM
+  depth + matrices, DFG LUT, sky cube, player bundles' unique skinned poses, ...).
+  Plain `.npy` (little-endian, C-contiguous) so C++ can mmap them; int64 → int32.
+- `frames/*.npy` — per-frame records stacked over frames: mvp, inv(mvp) for the sky
+  (incl. the torch `SKY_MVP[:B]` quirk), eye, fwd, tsec, visible-cluster/LOD selection
+  as index ranges into the static LOD buffers, player instances (pose id, transform,
+  team bundle, weapon), HUD state.
+Rule: anything the Python pass modules compute per frame on the CPU is either exported
+here or ported to C++ with a parity test against the Python value.
+
+### `vkr_render` CLI
+`vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR] [--png-dir DIR]`
+Writes the mp4(s) named in the manifest. `--aov-dump` writes the same AOV names as the
+torch dump (`AOVS.md`) so `parity.py` compares C++ ↔ torch directly. Records many frames
+per command buffer, keeps >= 2 batches in flight, pipes frames to ffmpeg from a
+background thread. Shares shaders and `core/` with the Python module (one library, two
+front ends: `_vkr` for Python, `vkr_render` executable).
