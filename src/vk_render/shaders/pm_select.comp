@@ -1,0 +1,27 @@
+#version 460
+// pm_select.comp -- passes_players.gpu_players' host decision on the device
+// (vkr_render, no per-batch download):
+//   any_pm = sum(counts of every draw) > 0           (75_playermodel.py:296)
+//   out = any_pm ? composite(any_pm=1) : composite(any_pm=0)
+// The driver records pm_composite twice (any_pm 0 and 1, same flash) and this
+// kernel copies the one torch would have produced. Pure selection: exact.
+//
+// Buffers: b0 out0 uint words (any_pm = 0), b1 out1 uint words (any_pm = 1),
+//          b2 cnt uint32[ncnt] (per (frame, slot) kept px of all draws), b3 dst words
+// Push: nwords, ncnt.   Dispatch: ceil(nwords/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Bq { uint b[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Cnt { uint cnt[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PC { uint nwords; uint ncnt; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.nwords) return;
+    bool any_pm = false;
+    for (uint k = 0u; k < pc.ncnt; k++) any_pm = any_pm || (cnt[k] != 0u);
+    dst[i] = any_pm ? b[i] : a[i];
+}

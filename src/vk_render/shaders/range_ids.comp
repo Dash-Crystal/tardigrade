@@ -1,0 +1,29 @@
+#version 460
+// range_ids.comp -- expand [begin, count] runs into a flat id list:
+//   ids = concat(arange(b, b + c) for (b, c) in runs)
+// vkr_render's lod_select: the chunk's visible face runs (sched/vis_ranges),
+// pre-split on the host by alpha class using a run-length index of LOD_MODE,
+// become the per-class face lists without a per-face host loop. Exact.
+//
+// Buffers: b0 runs int32 (R, 2) [begin, count], b1 off int32 (R) exclusive
+//          prefix of counts, b2 ids int32 (n) out
+// Push: n, R.   Dispatch: ceil(n/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Runs { ivec2 runs[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Off { int off[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Ids { int ids[]; };
+
+layout(push_constant) uniform PC { uint n; uint R; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    // last run with off <= i
+    uint lo = 0u, hi = pc.R - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1;
+        if (uint(off[mid]) <= i) lo = mid; else hi = mid - 1u;
+    }
+    ids[i] = runs[lo].x + int(i - uint(off[lo]));
+}

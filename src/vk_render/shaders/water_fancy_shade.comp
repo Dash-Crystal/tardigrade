@@ -126,7 +126,9 @@ layout(push_constant) uniform PC {
     int fam_water;     // FAM_WATER_FANCY
     int n_iter;        // 55_water.py:153-156, computed by Python (see KERNELS.md)
     int ssr_n;         // :635-637, computed by Python
-    uint pass_id;      // 0 = cx pre-pass, 1 = shade + composite
+    uint pass_id;      // bit0: 0 = cx pre-pass, 1 = shade + composite;
+                       // bit1 (vkr_render): n_iter / ssr_n / inv_ssr_n come from
+                       // frame[B*7 + 0..2] (water_counts_fin.comp) instead of push
     float inv_W;       // float32(1)/float32(W)   ((xx+0.5)/Ww, :90)
     float inv_H;       // float32(1)/float32(H)
     float inv_ssr_n;   // float32(1)/float32(ssr_n)  (:675)
@@ -377,10 +379,25 @@ vec2 wuv_at(uint q, vec3 eye) {
     return r;
 }
 
+// loop counts: push constants (Python) or the device-side reduction
+// (vkr_render, no host round trip): same values either way
+int g_n_iter, g_ssr_n;
+float g_inv_ssr_n;
+
 void main() {
     uint p = gl_GlobalInvocationID.x;
     if (p >= pc.npix) return;
     uint HW = uint(pc.H) * uint(pc.W);
+    if ((pc.pass_id & 2u) != 0u) {
+        uint t = (pc.npix / HW) * 7u;
+        g_n_iter = floatBitsToInt(frame[t]);
+        g_ssr_n = floatBitsToInt(frame[t + 1u]);
+        g_inv_ssr_n = frame[t + 2u];
+    } else {
+        g_n_iter = pc.n_iter;
+        g_ssr_n = pc.ssr_n;
+        g_inv_ssr_n = pc.inv_ssr_n;
+    }
     uint b = p / HW;
     uint rem = p - b * HW;
     int y = int(rem / uint(pc.W));
@@ -390,7 +407,7 @@ void main() {
     int mid = f_mid[fi];
     bool on = mat_fam[mid] == pc.fam_water;
 
-    if (pc.pass_id == 0u) {
+    if ((pc.pass_id & 1u) == 0u) {
         bool need = on;
         if (x > 0) need = need || (mat_fam[mid_at(p - 1u)] == pc.fam_water);
         if (y > 0) need = need || (mat_fam[mid_at(p - uint(pc.W))] == pc.fam_water);
@@ -496,8 +513,8 @@ void main() {
     float acc_h = 0.0;
     vec2 sc = sc0;
     float ph = ph0;
-    float kden = max(float(pc.n_iter) - 1.0, 1.0);
-    for (int i = 0; i < pc.n_iter; ++i) {
+    float kden = max(float(g_n_iter) - 1.0, 1.0);
+    for (int i = 0; i < g_n_iter; ++i) {
         float k = (float(i) / kden) * 2.0;           // Python double; see KERNELS.md
         float k0 = min(max(k, 0.0), 1.0);
         float k1 = min(max(k - 1.0, 0.0), 1.0);
@@ -771,7 +788,7 @@ void main() {
         precise float ph2 = c_ph + div_rn(3.5, float(i + 1));
         c_ph = ph2;
     }
-    if (pc.pass_id == 0u) { cx_buf[p] = cau.x; return; }
+    if ((pc.pass_id & 1u) == 0u) { cx_buf[p] = cau.x; return; }
 
     // _fwidth_scalar(cx) from the pre-pass (:519-520)
     float cx0 = cx_buf[p];
@@ -853,7 +870,7 @@ void main() {
     vec3 pos = wp;
     float dz_prev = 0.0, frac = 0.0, used_n = 0.0;
     bool done = false;
-    for (int i = 0; i < pc.ssr_n; ++i) {
+    for (int i = 0; i < g_ssr_n; ++i) {
         // once `done`, torch freezes pos/hit/prev/frac/used_n/dz_prev and
         // only stepv keeps scaling (unused afterwards) -> breaking is exact
         if (done) break;
@@ -877,7 +894,7 @@ void main() {
     }
     float ssr_u = clamp(lerp_t(hit_u, prev_u, frac), 0.0, 1.0);
     float ssr_v = clamp(lerp_t(hit_v, prev_v, frac), 0.0, 1.0);
-    precise float ratio = (used_n - frac) * pc.inv_ssr_n;
+    precise float ratio = (used_n - frac) * g_inv_ssr_n;
     precise float o = ratio * 0.00390625;
     const float e = 0.001953125;
     precise float um = ssr_u - o, vm = ssr_v - o, up_ = ssr_u + e, vp = ssr_v + e;

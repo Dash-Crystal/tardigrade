@@ -1,0 +1,38 @@
+#version 460
+// water_counts.comp -- passes_surf.water_counts (host numpy) on the device:
+//   mids = unique(f_mid[clip(int(rast_b.w) - 1, 0)])          over ALL pixels
+//   max over mids of MAT_EXT2[:, wf_wave_iter], [:, wf_ssr_steps], [:, wf_rain_strength]
+// The max over the unique set equals the max over pixels, so each pixel does
+// an atomicMax of the order-preserving uint encoding of its three values into
+// red[2..4] (zeroed by the caller = below every encoded float). The C++
+// driver decodes and finishes n_iter / ssr_n / rain on the host exactly as
+// Python does (they are push constants of water_fancy_shade).
+//
+// Buffers: b0 rast_b vec4 (B,H,W), b1 f_mid int32 (T_b), b2 MAT_EXT2 f32 (M,ncol),
+//          b3 red uint[>=5]
+// Push: n, ncol, c_iter, c_ssr, c_rain, ntri.   Dispatch: ceil(n/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Fm { int fm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Ext { float ext[]; };
+layout(std430, set = 0, binding = 3) buffer Red { uint red[]; };
+
+layout(push_constant) uniform PC { uint n; uint ncol; uint c_iter; uint c_ssr; uint c_rain; uint ntri; } pc;
+
+uint enc(float x) {
+    uint b = floatBitsToUint(x);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    // numpy: r[..., 3].astype(int64) - 1, clipped at 0 (trunc toward zero)
+    int id = int(rast[i].w) - 1;
+    if (id < 0) id = 0;
+    int m = fm[id];
+    atomicMax(red[2], enc(ext[uint(m) * pc.ncol + pc.c_iter]));
+    atomicMax(red[3], enc(ext[uint(m) * pc.ncol + pc.c_ssr]));
+    atomicMax(red[4], enc(ext[uint(m) * pc.ncol + pc.c_rain]));
+}

@@ -33,17 +33,34 @@ static constexpr VkBufferUsageFlags kBufUsage =
     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
-Buffer::Buffer(std::shared_ptr<Device> d, size_t n) : dev(std::move(d)), nbytes(n) {
+Buffer::Buffer(std::shared_ptr<Device> d, size_t n, Mem m) : dev(std::move(d)), nbytes(n), mem(m) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = std::max<size_t>((n + 3) & ~size_t(3), 4);
     bi.usage = kBufUsage;
     VmaAllocationCreateInfo ai{};
-    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    VK_CHECK(vmaCreateBuffer(dev->allocator, &bi, &ai, &buf, &alloc, nullptr));
+    if (m == Mem::Device) {
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    } else {
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        ai.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                   (m == Mem::Upload ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+                                     : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+    }
+    VmaAllocationInfo info{};
+    VK_CHECK(vmaCreateBuffer(dev->allocator, &bi, &ai, &buf, &alloc, &info));
+    if (m != Mem::Device) mapped = info.pMappedData;
 }
 
 Buffer::~Buffer() {
     if (buf) vmaDestroyBuffer(dev->allocator, buf, alloc);
+}
+
+void Buffer::flush_host(size_t off, size_t n) {
+    if (mapped) vmaFlushAllocation(dev->allocator, alloc, off, n);
+}
+
+void Buffer::invalidate_host(size_t off, size_t n) {
+    if (mapped) vmaInvalidateAllocation(dev->allocator, alloc, off, n);
 }
 
 // ------------------------------------------------------------------ Kernel
@@ -308,7 +325,7 @@ VkCommandBuffer Context::cmd() {
     return cmdbuf_;
 }
 
-void Context::barrier_all(VkCommandBuffer c) {
+void Context::barrier_all(VkCommandBuffer c) {  // static
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -320,7 +337,7 @@ void Context::barrier_all(VkCommandBuffer c) {
     vkCmdPipelineBarrier2(c, &di);
 }
 
-uint32_t Context::ts_begin(VkCommandBuffer c) {
+uint32_t Context::ts_begin(VkCommandBuffer& c) {
     if (qused_ + 2 > qcap_) {
         // query pool full: submit what we have (also in batch mode) and recycle.
         flush();
@@ -382,8 +399,8 @@ std::vector<std::pair<std::string, double>> Context::timings(bool reset) {
 }
 
 // ------------------------------------------------------------------ buffers
-std::shared_ptr<Buffer> Context::create_buffer(size_t nbytes) {
-    return std::make_shared<Buffer>(dev_, nbytes);
+std::shared_ptr<Buffer> Context::create_buffer(size_t nbytes, Mem mem) {
+    return std::make_shared<Buffer>(dev_, nbytes, mem);
 }
 
 void Context::ensure_staging(size_t n) {
@@ -524,71 +541,82 @@ std::shared_ptr<Kernel> Context::load_kernel(const std::string& name) {
     return k;
 }
 
-static constexpr uint32_t kPushBytes = 128;
-
-void Context::dispatch(const std::shared_ptr<Kernel>& k, uint32_t gx, uint32_t gy, uint32_t gz,
-                       const std::vector<std::shared_ptr<Buffer>>& bufs, const std::string& push) {
-    if (push.size() > kPushBytes)
-        throw std::runtime_error("vkr: push constants > 128 bytes for kernel " + k->name);
-    uint32_t nbuf = (uint32_t)bufs.size();
-    auto pit = k->pipelines.find(nbuf);
-    if (pit == k->pipelines.end()) {
-        VkDescriptorSetLayout sl = set_layout(nbuf, VK_SHADER_STAGE_COMPUTE_BIT);
-        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes};
-        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        li.setLayoutCount = 1;
-        li.pSetLayouts = &sl;
-        li.pushConstantRangeCount = 1;
-        li.pPushConstantRanges = &pr;
-        VkPipelineLayout pl;
-        VK_CHECK(vkCreatePipelineLayout(dev_->device, &li, nullptr, &pl));
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = k->module;
-        ci.stage.pName = "main";
-        ci.layout = pl;
-        VkPipeline p;
-        VkResult r = vkCreateComputePipelines(dev_->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p);
-        if (r != VK_SUCCESS) {
-            vkDestroyPipelineLayout(dev_->device, pl, nullptr);
-            throw std::runtime_error("vkr: compute pipeline creation failed for " + k->name +
-                                     " with " + std::to_string(nbuf) + " buffers: VkResult " +
-                                     std::to_string((int)r));
-        }
-        pit = k->pipelines.emplace(nbuf, std::make_pair(pl, p)).first;
+std::pair<VkPipelineLayout, VkPipeline> Context::compute_pipeline(Kernel& k, uint32_t nbuf) {
+    auto pit = k.pipelines.find(nbuf);
+    if (pit != k.pipelines.end()) return pit->second;
+    VkDescriptorSetLayout sl = set_layout(nbuf, VK_SHADER_STAGE_COMPUTE_BIT);
+    VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.setLayoutCount = 1;
+    li.pSetLayouts = &sl;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &pr;
+    VkPipelineLayout pl;
+    VK_CHECK(vkCreatePipelineLayout(dev_->device, &li, nullptr, &pl));
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = k.module;
+    ci.stage.pName = "main";
+    ci.layout = pl;
+    VkPipeline p;
+    VkResult r = vkCreateComputePipelines(dev_->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p);
+    if (r != VK_SUCCESS) {
+        vkDestroyPipelineLayout(dev_->device, pl, nullptr);
+        throw std::runtime_error("vkr: compute pipeline creation failed for " + k.name +
+                                 " with " + std::to_string(nbuf) + " buffers: VkResult " +
+                                 std::to_string((int)r));
     }
-    VkPipelineLayout pl = pit->second.first;
-    VkCommandBuffer c = cmd();
+    return k.pipelines.emplace(nbuf, std::make_pair(pl, p)).first->second;
+}
+
+void Context::record_dispatch(VkCommandBuffer& c, TsSink& ts, Kernel& k, uint32_t gx,
+                              uint32_t gy, uint32_t gz, Buffer* const* bufs, uint32_t nbuf,
+                              const void* push, size_t npush, const std::string& label) {
+    if (npush > kPushBytes)
+        throw std::runtime_error("vkr: push constants > 128 bytes for kernel " + k.name);
+    if (nbuf > 64) throw std::runtime_error("vkr: more than 64 buffers for " + k.name);
+    for (uint32_t i = 0; i < nbuf; i++) {
+        if (!bufs[i])
+            throw std::runtime_error("vkr: " + k.name + ": null buffer at binding " + std::to_string(i));
+        if (bufs[i]->dev != dev_) throw std::runtime_error("vkr: buffer belongs to another Context");
+    }
+    auto [pl, pipe] = compute_pipeline(k, nbuf);
     barrier_all(c);
-    uint32_t q = ts_begin(c);
-    c = cmd();
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pit->second.second);
+    uint32_t q = ts.ts_begin(c);
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     if (nbuf) {
-        std::vector<VkDescriptorBufferInfo> infos(nbuf);
-        std::vector<VkWriteDescriptorSet> w(nbuf);
+        VkDescriptorBufferInfo infos[64];
+        VkWriteDescriptorSet w[64];
         for (uint32_t i = 0; i < nbuf; i++) {
-            if (!bufs[i]) throw std::runtime_error("vkr: null buffer at binding " + std::to_string(i));
-            if (bufs[i]->dev != dev_) throw std::runtime_error("vkr: buffer belongs to another Context");
             infos[i] = {bufs[i]->buf, 0, VK_WHOLE_SIZE};
             w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w[i].dstBinding = i;
             w[i].descriptorCount = 1;
             w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             w[i].pBufferInfo = &infos[i];
-            keepalive_.push_back(bufs[i]);
         }
-        vkCmdPushDescriptorSetKHR(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, nbuf, w.data());
+        vkCmdPushDescriptorSetKHR(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, nbuf, w);
     }
-    if (!push.empty()) {
+    if (npush) {
         uint8_t pc[kPushBytes] = {};
-        std::memcpy(pc, push.data(), push.size());
-        uint32_t sz = (uint32_t)((push.size() + 3) & ~size_t(3));
+        std::memcpy(pc, push, npush);
+        uint32_t sz = (uint32_t)((npush + 3) & ~size_t(3));
         vkCmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sz, pc);
     }
-    keepalive_.push_back(k);
     vkCmdDispatch(c, gx, gy, gz);
-    ts_end(c, q, k->name);
+    ts.ts_end(c, q, label);
+}
+
+void Context::dispatch(const std::shared_ptr<Kernel>& k, uint32_t gx, uint32_t gy, uint32_t gz,
+                       const std::vector<std::shared_ptr<Buffer>>& bufs, const std::string& push) {
+    std::vector<Buffer*> raw(bufs.size());
+    for (size_t i = 0; i < bufs.size(); i++) raw[i] = bufs[i].get();
+    VkCommandBuffer c = cmd();
+    record_dispatch(c, *this, *k, gx, gy, gz, raw.data(), (uint32_t)raw.size(), push.data(),
+                    push.size(), k->name);
+    for (auto& b : bufs) keepalive_.push_back(b);
+    keepalive_.push_back(k);
     maybe_flush();
 }
 
@@ -668,51 +696,19 @@ void Context::init_raster() {
     raster_ready_ = true;
 }
 
-void Context::record_resolve(VkCommandBuffer c, const std::shared_ptr<Buffer>& src,
-                             const std::shared_ptr<Buffer>& pos, const std::shared_ptr<Buffer>& tri,
-                             const std::shared_ptr<Buffer>& out, uint32_t B, uint32_t V,
-                             uint32_t T, uint32_t H, uint32_t W, uint32_t mode) {
-    VkPipelineLayout pl;
-    auto pit = resolve_->pipelines.find(4);
-    if (pit == resolve_->pipelines.end()) {
-        VkDescriptorSetLayout sl = set_layout(4, VK_SHADER_STAGE_COMPUTE_BIT);
-        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes};
-        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        li.setLayoutCount = 1; li.pSetLayouts = &sl;
-        li.pushConstantRangeCount = 1; li.pPushConstantRanges = &pr;
-        VK_CHECK(vkCreatePipelineLayout(dev_->device, &li, nullptr, &pl));
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = resolve_->module;
-        ci.stage.pName = "main";
-        ci.layout = pl;
-        VkPipeline p;
-        VK_CHECK(vkCreateComputePipelines(dev_->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p));
-        pit = resolve_->pipelines.emplace(4, std::make_pair(pl, p)).first;
-    }
-    pl = pit->second.first;
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pit->second.second);
-    std::shared_ptr<Buffer> bs[4] = {src, pos, tri, out};
-    VkDescriptorBufferInfo infos[4];
-    VkWriteDescriptorSet w[4];
-    for (int i = 0; i < 4; i++) {
-        infos[i] = {bs[i]->buf, 0, VK_WHOLE_SIZE};
-        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[i].dstBinding = i;
-        w[i].descriptorCount = 1;
-        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w[i].pBufferInfo = &infos[i];
-        keepalive_.push_back(bs[i]);
-    }
-    vkCmdPushDescriptorSetKHR(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 4, w);
+// resolve: per-pixel barycentrics / depth with nvdiffrast's exact formula.
+// mode 0: `src` = triangle-id image (hardware raster); mode 1: `src` = 64-bit keys.
+void Context::record_resolve(VkCommandBuffer& c, TsSink& ts, Buffer& src, Buffer& pos, Buffer& tri,
+                             Buffer& out, uint32_t B, uint32_t V, uint32_t T, uint32_t H,
+                             uint32_t W, uint32_t mode) {
+    Buffer* bs[4] = {&src, &pos, &tri, &out};
     // identical float expressions to torch_rasterize.cpp: xs = 2/W, xo = 1/W - 1
     struct { uint32_t B, H, W, V, T; float xs, xo, ys, yo; uint32_t mode; } pc{
         B, H, W, V, T, 2.f / float(W), 1.f / float(W) - 1.f, 2.f / float(H), 1.f / float(H) - 1.f,
         mode};
-    vkCmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     uint64_t npix = uint64_t(B) * H * W;
-    vkCmdDispatch(c, uint32_t((npix + 255) / 256), 1, 1);
+    record_dispatch(c, ts, *resolve_, uint32_t((npix + 255) / 256), 1, 1, bs, 4, &pc, sizeof pc,
+                    "raster_resolve");
 }
 
 // ------------------------------------------------------------- cudaraster-exact raster
@@ -792,8 +788,13 @@ void Context::init_cr() {
     VK_CHECK(r2);
     clip_ = std::make_shared<Kernel>(dev_, "raster_clip", read_spv(spv_dir_ + "/raster_clip.comp.spv"));
     cr_args_ = create_buffer(32);
-    fill_zero(cr_args_);              // word 4 = dropped sub-triangles, never reset
+    uint32_t zero[8] = {};
+    upload(*cr_args_, zero, 32);      // word 4 = dropped sub-triangles, never reset
     cr_ready_ = true;
+}
+
+void Context::prepare_raster(uint32_t snap) {
+    if (snap) init_cr(); else init_raster();
 }
 
 uint64_t Context::raster_overflow() {
@@ -803,9 +804,14 @@ uint64_t Context::raster_overflow() {
     return a[4];
 }
 
-std::shared_ptr<Buffer> Context::rasterize_cr(const std::shared_ptr<Buffer>& pos,
-                                              const std::shared_ptr<Buffer>& tri, uint32_t B,
-                                              uint32_t V, uint32_t T, uint32_t H, uint32_t W) {
+// Records the cudaraster-exact raster into `c` (no submit, no allocation of the
+// output). The key / sub-triangle scratch is shared by every recording of this
+// Context; command buffers on the one queue execute in order with a full barrier
+// at each step, so sharing is safe; a buffer that must grow is replaced and the old
+// one kept alive by `ts` (it may still be referenced by commands recorded earlier).
+void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri,
+                               uint32_t B, uint32_t V, uint32_t T, uint32_t H, uint32_t W,
+                               Buffer& out, const std::string& label) {
     // nvdiffrast splits viewports above CR_MAXVIEWPORT_SIZE into tiles with their own
     // viewport adjust; only the single-tile case (xs = 1, xo = 0) is reproduced.
     if (W > 8192 || H > 8192)
@@ -816,37 +822,32 @@ std::shared_ptr<Buffer> Context::rasterize_cr(const std::shared_ptr<Buffer>& pos
     init_cr();
     size_t npix = size_t(B) * H * W;
     if (!cr_keys_ || cr_keys_px_ < npix) {
-        flush();
+        if (cr_keys_) ts.keep(cr_keys_);
         cr_keys_ = create_buffer(npix * 8);
         cr_keys_px_ = npix;
     }
     // Sub-triangle capacity (<= 7 per clipped triangle); sized for the call, bounded.
     uint64_t want = std::min<uint64_t>(std::max<uint64_t>(uint64_t(B) * T, 65536), 4u << 20);
     if (!cr_sub_ || cr_sub_cap_ < want) {
-        flush();
+        if (cr_sub_) ts.keep(cr_sub_);
         cr_sub_ = create_buffer(size_t(want) * 48);
         cr_sub_cap_ = uint32_t(want);
     }
     auto keys = cr_keys_, args = cr_args_, sub = cr_sub_;
-    auto out = create_buffer(npix * 16);
+    ts.keep(keys); ts.keep(args); ts.keep(sub);
 
-    VkCommandBuffer c = cmd();
     barrier_all(c);
-    uint32_t q = ts_begin(c);
-    c = cmd();
+    uint32_t q = ts.ts_begin(c);
     vkCmdFillBuffer(c, keys->buf, 0, npix * 8, 0xFFFFFFFFu);
     uint32_t init_args[4] = {0, 1, 0, 0};          // vertexCount, instanceCount, first, first
     vkCmdUpdateBuffer(c, args->buf, 0, sizeof init_args, init_args);
     barrier_all(c);
 
     auto push_set = [&](VkPipelineBindPoint bp, VkPipelineLayout pl,
-                        std::initializer_list<std::shared_ptr<Buffer>> bl) {
+                        std::initializer_list<Buffer*> bl) {
         std::vector<VkDescriptorBufferInfo> infos;
         infos.reserve(bl.size());
-        for (auto& b : bl) {
-            infos.push_back({b->buf, 0, VK_WHOLE_SIZE});
-            keepalive_.push_back(b);
-        }
+        for (auto* b : bl) infos.push_back({b->buf, 0, VK_WHOLE_SIZE});
         std::vector<VkWriteDescriptorSet> w(infos.size());
         for (size_t k = 0; k < w.size(); k++) {
             w[k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -859,31 +860,15 @@ std::shared_ptr<Buffer> Context::rasterize_cr(const std::shared_ptr<Buffer>& pos
     };
 
     // clip pass: frustum-crossing triangles -> snapped sub-triangles with their own planes
-    auto cit = clip_->pipelines.find(4);
-    if (cit == clip_->pipelines.end()) {
-        VkDescriptorSetLayout sl = set_layout(4, VK_SHADER_STAGE_COMPUTE_BIT);
-        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes};
-        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        li.setLayoutCount = 1; li.pSetLayouts = &sl;
-        li.pushConstantRangeCount = 1; li.pPushConstantRanges = &pr;
-        VkPipelineLayout pl;
-        VK_CHECK(vkCreatePipelineLayout(dev_->device, &li, nullptr, &pl));
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = clip_->module;
-        ci.stage.pName = "main";
-        ci.layout = pl;
-        VkPipeline p;
-        VK_CHECK(vkCreateComputePipelines(dev_->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p));
-        cit = clip_->pipelines.emplace(4, std::make_pair(pl, p)).first;
-    }
+    auto [cpl, cpipe] = compute_pipeline(*clip_, 4);
     uint64_t BT = uint64_t(B) * T;
     if (BT > 0) {
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, cit->second.second);
-        push_set(VK_PIPELINE_BIND_POINT_COMPUTE, cit->second.first, {pos, tri, args, sub});
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
+        push_set(VK_PIPELINE_BIND_POINT_COMPUTE, cpl, {&pos, &tri, args.get(), sub.get()});
         struct { uint32_t B, V, T, W, H, cap; } pcc{B, V, T, W, H, cr_sub_cap_};
-        vkCmdPushConstants(c, cit->second.first, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcc, &pcc);
+        uint8_t pcb[kPushBytes] = {};
+        std::memcpy(pcb, &pcc, sizeof pcc);
+        vkCmdPushConstants(c, cpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcc, pcb);
         vkCmdDispatch(c, uint32_t((BT + 63) / 64), 1, 1);
     }
     barrier_all(c);
@@ -900,46 +885,43 @@ std::shared_ptr<Buffer> Context::rasterize_cr(const std::shared_ptr<Buffer>& pos
         struct { uint32_t V, T, W, H, cap; } pc{V, T, W, H, cr_sub_cap_};
         VkShaderStageFlags st_vf = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, cr_pipe_);
-        push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {pos, tri, keys, sub});
+        push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {&pos, &tri, keys.get(), sub.get()});
         vkCmdPushConstants(c, cr_layout_, st_vf, 0, sizeof pc, &pc);
         vkCmdDraw(c, T * 3, B, 0, 0);
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, cr_sub_pipe_);
-        push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {pos, tri, keys, sub});
+        push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {&pos, &tri, keys.get(), sub.get()});
         vkCmdPushConstants(c, cr_layout_, st_vf, 0, sizeof pc, &pc);
         vkCmdDrawIndirect(c, args->buf, 0, 1, 16);
     }
     vkCmdEndRendering(c);
-    ts_end(c, q, "raster");
+    ts.ts_end(c, q, label.empty() ? std::string("raster") : label);
 
-    barrier_all(c);
-    q = ts_begin(c);
-    c = cmd();
-    record_resolve(c, keys, pos, tri, out, B, V, T, H, W, 1u);
-    ts_end(c, q, "raster_resolve");
-    maybe_flush();
-    return out;
+    record_resolve(c, ts, *keys, pos, tri, out, B, V, T, H, W, 1u);
 }
 
 void Context::destroy_targets() {
-    if (!rt_) return;
+    if (rts_.empty()) return;
     flush();
     VkDevice d = dev_->device;
     vkDeviceWaitIdle(d);
-    if (rt_->color_view) vkDestroyImageView(d, rt_->color_view, nullptr);
-    if (rt_->depth_view) vkDestroyImageView(d, rt_->depth_view, nullptr);
-    if (rt_->color) vmaDestroyImage(dev_->allocator, rt_->color, rt_->color_alloc);
-    if (rt_->depth) vmaDestroyImage(dev_->allocator, rt_->depth, rt_->depth_alloc);
-    rt_.reset();
+    for (auto& [key, rt] : rts_) {
+        if (rt->color_view) vkDestroyImageView(d, rt->color_view, nullptr);
+        if (rt->depth_view) vkDestroyImageView(d, rt->depth_view, nullptr);
+        if (rt->color) vmaDestroyImage(dev_->allocator, rt->color, rt->color_alloc);
+        if (rt->depth) vmaDestroyImage(dev_->allocator, rt->depth, rt->depth_alloc);
+    }
+    rts_.clear();
 }
 
 Context::RasterTargets& Context::raster_targets(uint32_t B, uint32_t H, uint32_t W) {
-    if (rt_ && rt_->B == B && rt_->H == H && rt_->W == W) return *rt_;
-    destroy_targets();
+    auto key = std::make_tuple(B, H, W);
+    auto it = rts_.find(key);
+    if (it != rts_.end()) return *it->second;
     if (B > dev_->props.limits.maxFramebufferLayers || W > dev_->props.limits.maxFramebufferWidth ||
         H > dev_->props.limits.maxFramebufferHeight)
         throw std::runtime_error("vkr: rasterize size exceeds framebuffer limits");
-    rt_ = std::make_unique<RasterTargets>();
-    rt_->B = B; rt_->H = H; rt_->W = W;
+    auto rt = std::make_unique<RasterTargets>();
+    rt->B = B; rt->H = H; rt->W = W;
     auto make = [&](VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
                     VkImage& img, VmaAllocation& al, VkImageView& view) {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -964,29 +946,35 @@ Context::RasterTargets& Context::raster_targets(uint32_t B, uint32_t H, uint32_t
         VK_CHECK(vkCreateImageView(dev_->device, &vi, nullptr, &view));
     };
     make(VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-         VK_IMAGE_ASPECT_COLOR_BIT, rt_->color, rt_->color_alloc, rt_->color_view);
+         VK_IMAGE_ASPECT_COLOR_BIT, rt->color, rt->color_alloc, rt->color_view);
     make(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
-         rt_->depth, rt_->depth_alloc, rt_->depth_view);
-    rt_->ids = create_buffer(size_t(B) * H * W * 4);
-    return *rt_;
+         rt->depth, rt->depth_alloc, rt->depth_view);
+    rt->ids = create_buffer(size_t(B) * H * W * 4);
+    auto& ref = *rt;
+    rts_.emplace(key, std::move(rt));
+    return ref;
 }
 
-std::shared_ptr<Buffer> Context::rasterize(const std::shared_ptr<Buffer>& pos,
-                                           const std::shared_ptr<Buffer>& tri, uint32_t B,
-                                           uint32_t V, uint32_t T, uint32_t H, uint32_t W,
-                                           uint32_t snap) {
-    if (pos->nbytes < size_t(B) * V * 16) throw std::runtime_error("vkr: pos buffer too small");
-    if (tri->nbytes < size_t(T) * 12) throw std::runtime_error("vkr: tri buffer too small");
-    if (pos->dev != dev_ || tri->dev != dev_) throw std::runtime_error("vkr: buffer belongs to another Context");
-    if (snap) return rasterize_cr(pos, tri, B, V, T, H, W);
+// snap = 1: cudaraster-exact (record_raster_cr); snap = 0: the hardware raster
+// (unsnapped, depth-tested id image, experiments only).
+void Context::record_raster(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri, uint32_t B,
+                            uint32_t V, uint32_t T, uint32_t H, uint32_t W, Buffer& out,
+                            uint32_t snap, const std::string& label) {
+    if (pos.nbytes < size_t(B) * V * 16) throw std::runtime_error("vkr: pos buffer too small");
+    if (tri.nbytes < size_t(T) * 12) throw std::runtime_error("vkr: tri buffer too small");
+    if (out.nbytes < size_t(B) * H * W * 16) throw std::runtime_error("vkr: raster out buffer too small");
+    if (pos.dev != dev_ || tri.dev != dev_ || out.dev != dev_)
+        throw std::runtime_error("vkr: buffer belongs to another Context");
+    if (snap) {
+        record_raster_cr(c, ts, pos, tri, B, V, T, H, W, out, label);
+        return;
+    }
     init_raster();
     RasterTargets& rt = raster_targets(B, H, W);
-    auto out = create_buffer(size_t(B) * H * W * 16);
+    ts.keep(rt.ids);
 
-    VkCommandBuffer c = cmd();
     barrier_all(c);
-    uint32_t q = ts_begin(c);
-    c = cmd();
+    uint32_t q = ts.ts_begin(c);
 
     VkImageMemoryBarrier2 ib[2] = {{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2},
                                    {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2}};
@@ -1031,7 +1019,7 @@ std::shared_ptr<Buffer> Context::rasterize(const std::shared_ptr<Buffer>& pos,
     vkCmdBeginRendering(c, &ri);
     if (T > 0) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, raster_pipe_);
-        VkDescriptorBufferInfo bi{pos->buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bi{pos.buf, 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = 0;
         w.descriptorCount = 1;
@@ -1046,7 +1034,7 @@ std::shared_ptr<Buffer> Context::rasterize(const std::shared_ptr<Buffer>& pos,
         VkRect2D sc{{0, 0}, {W, H}};
         vkCmdSetViewport(c, 0, 1, &vpt);
         vkCmdSetScissor(c, 0, 1, &sc);
-        vkCmdBindIndexBuffer(c, tri->buf, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdBindIndexBuffer(c, tri.buf, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(c, T * 3, B, 0, 0, 0);
     }
     vkCmdEndRendering(c);
@@ -1065,16 +1053,155 @@ std::shared_ptr<Buffer> Context::rasterize(const std::shared_ptr<Buffer>& pos,
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, B};
     reg.imageExtent = {W, H, 1};
     vkCmdCopyImageToBuffer(c, rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rt.ids->buf, 1, &reg);
-    ts_end(c, q, "raster");
+    ts.ts_end(c, q, label.empty() ? std::string("raster") : label);
 
-    // resolve: per-pixel barycentrics / depth with nvdiffrast's exact formula
-    barrier_all(c);
-    q = ts_begin(c);
-    c = cmd();
-    record_resolve(c, rt.ids, pos, tri, out, B, V, T, H, W, 0u);
-    ts_end(c, q, "raster_resolve");
+    record_resolve(c, ts, *rt.ids, pos, tri, out, B, V, T, H, W, 0u);
+}
+
+std::shared_ptr<Buffer> Context::rasterize(const std::shared_ptr<Buffer>& pos,
+                                           const std::shared_ptr<Buffer>& tri, uint32_t B,
+                                           uint32_t V, uint32_t T, uint32_t H, uint32_t W,
+                                           uint32_t snap) {
+    if (snap) init_cr();              // synchronous setup BEFORE recording starts
+    else init_raster();
+    auto out = create_buffer(size_t(B) * H * W * 16);
+    VkCommandBuffer c = cmd();
+    record_raster(c, *this, *pos, *tri, B, V, T, H, W, *out, snap, "raster");
+    keepalive_.push_back(pos);
+    keepalive_.push_back(tri);
+    keepalive_.push_back(out);
     maybe_flush();
     return out;
+}
+
+// ------------------------------------------------------------------ CmdList
+CmdList::CmdList(Context& ctx, uint32_t max_queries)
+    : ctx_(ctx), dev_(ctx.device()->device), qcap_(max_queries) {
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = ctx.device()->queue_family;
+    VK_CHECK(vkCreateCommandPool(dev_, &pci, nullptr, &pool_));
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool_;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VK_CHECK(vkAllocateCommandBuffers(dev_, &cai, &cb_));
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK_CHECK(vkCreateFence(dev_, &fci, nullptr, &fence_));
+    VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = qcap_;
+    VK_CHECK(vkCreateQueryPool(dev_, &qpi, nullptr, &qpool_));
+    vkResetQueryPool(dev_, qpool_, 0, qcap_);
+}
+
+CmdList::~CmdList() {
+    try { if (in_flight_) wait(); } catch (...) {}
+    if (recording_) vkEndCommandBuffer(cb_);
+    keepalive_.clear();
+    if (qpool_) vkDestroyQueryPool(dev_, qpool_, nullptr);
+    if (fence_) vkDestroyFence(dev_, fence_, nullptr);
+    if (pool_) vkDestroyCommandPool(dev_, pool_, nullptr);
+}
+
+void CmdList::begin() {
+    if (in_flight_) wait();
+    if (recording_) throw std::runtime_error("vkr: CmdList::begin while recording");
+    VK_CHECK(vkResetCommandBuffer(cb_, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cb_, &bi));
+    recording_ = true;
+    timings_.clear();
+    Context::barrier_all(cb_);   // order after every earlier submission on the queue
+}
+
+uint32_t CmdList::ts_begin(VkCommandBuffer& c) {
+    if (qused_ + 2 > qcap_) return UINT32_MAX;     // pool full: stop timing, keep recording
+    uint32_t q = qused_;
+    qused_ += 2;
+    vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qpool_, q);
+    return q;
+}
+
+void CmdList::ts_end(VkCommandBuffer c, uint32_t q, const std::string& name) {
+    if (q == UINT32_MAX) return;
+    vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qpool_, q + 1);
+    pending_.emplace_back(label, name, q);
+}
+
+void CmdList::dispatch(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz,
+                       const std::vector<Buffer*>& bufs, const void* push, size_t npush) {
+    if (!recording_) throw std::runtime_error("vkr: CmdList::dispatch outside begin/submit");
+    ctx_.record_dispatch(cb_, *this, k, gx, gy, gz, bufs.data(), (uint32_t)bufs.size(), push,
+                         npush, k.name);
+}
+
+void CmdList::rasterize(Buffer& pos, Buffer& tri, uint32_t B, uint32_t V, uint32_t T,
+                        uint32_t H, uint32_t W, Buffer& out, uint32_t snap) {
+    if (!recording_) throw std::runtime_error("vkr: CmdList::rasterize outside begin/submit");
+    ctx_.prepare_raster(snap);
+    ctx_.record_raster(cb_, *this, pos, tri, B, V, T, H, W, out, snap, "raster");
+}
+
+void CmdList::copy(Buffer& src, size_t so, Buffer& dst, size_t dof, size_t n) {
+    if (!n) return;
+    if (so + n > src.nbytes || dof + n > dst.nbytes)
+        throw std::runtime_error("vkr: CmdList::copy out of range");
+    Context::barrier_all(cb_);
+    VkBufferCopy r{so, dof, n};
+    vkCmdCopyBuffer(cb_, src.buf, dst.buf, 1, &r);
+}
+
+void CmdList::fill(Buffer& b, uint32_t value, size_t off, size_t n) {
+    Context::barrier_all(cb_);
+    if (n != VK_WHOLE_SIZE) n = (n + 3) & ~size_t(3);
+    vkCmdFillBuffer(cb_, b.buf, off, n, value);
+}
+
+void CmdList::submit() {
+    if (!recording_) throw std::runtime_error("vkr: CmdList::submit without begin");
+    // make every device write visible to the host after the fence
+    VkMemoryBarrier2 hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    hb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    hb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    hb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    hb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &hb;
+    vkCmdPipelineBarrier2(cb_, &di);
+    VK_CHECK(vkEndCommandBuffer(cb_));
+    recording_ = false;
+    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbi.commandBuffer = cb_;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbi;
+    VK_CHECK(vkQueueSubmit2(ctx_.device()->queue, 1, &si, fence_));
+    in_flight_ = true;
+}
+
+void CmdList::wait() {
+    if (!in_flight_) return;
+    VkResult wr = vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    vkResetFences(dev_, 1, &fence_);
+    in_flight_ = false;
+    keepalive_.clear();
+    if (wr != VK_SUCCESS)
+        throw std::runtime_error("vkr: CmdList vkWaitForFences failed: " + std::to_string((int)wr));
+    if (qused_) {
+        std::vector<uint64_t> v(qused_);
+        VK_CHECK(vkGetQueryPoolResults(dev_, qpool_, 0, qused_, v.size() * 8, v.data(), 8,
+                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        for (auto& [pass, name, q] : pending_) {
+            uint64_t dt = (v[q + 1] - v[q]) & ctx_.ts_mask();
+            timings_.push_back({pass, name, double(dt) * ctx_.ts_period_ns() * 1e-6});
+        }
+        vkResetQueryPool(dev_, qpool_, 0, qused_);
+        qused_ = 0;
+        pending_.clear();
+    }
 }
 
 }  // namespace vkr

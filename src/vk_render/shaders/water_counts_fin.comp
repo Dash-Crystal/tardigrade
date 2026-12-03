@@ -1,0 +1,35 @@
+#version 460
+// water_counts_fin.comp -- finish passes_surf.water_counts on the device
+// (one invocation), from water_counts.comp's order-preserving maxima red[2..4]:
+//   n_iter = max(1, min(int(float(max(wave_iter_max, 1.0))), 16))
+//   ssr_n  = max(1, min(int(float(max(ssr_steps_max, 1.0))), 64))
+//   inv_ssr_n = float32(1) / float32(ssr_n)        (IEEE division, div_rn)
+// written as frame[B*7 + 0..2] (int bits, int bits, float) for
+// water_fancy_shade.comp's pass_id bit1 path. red[5] = wf_rain_strength max
+// > 0 (the driver refuses --water-rain > 0 up front, so this is a record).
+//
+// Buffers: b0 red uint[8], b1 frame float (B*7 + 3)
+// Push: B.   Dispatch: 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/fmath.glsl"
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Red { uint red[]; };
+layout(std430, set = 0, binding = 1) buffer Frame { float frame[]; };
+
+layout(push_constant) uniform PC { uint B; } pc;
+
+float dec(uint u) {
+    uint b = (u & 0x80000000u) != 0u ? (u & 0x7FFFFFFFu) : ~u;
+    return uintBitsToFloat(b);
+}
+
+void main() {
+    int n_iter = max(1, min(int(max(dec(red[2]), 1.0)), 16));
+    int ssr_n = max(1, min(int(max(dec(red[3]), 1.0)), 64));
+    uint t = pc.B * 7u;
+    frame[t] = intBitsToFloat(n_iter);
+    frame[t + 1u] = intBitsToFloat(ssr_n);
+    frame[t + 2u] = div_rn(1.0, float(ssr_n));
+    red[5] = dec(red[4]) > 0.0 ? 1u : 0u;
+}

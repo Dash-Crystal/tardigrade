@@ -200,7 +200,13 @@ def render_window(mvp, eye, fwd, tsec=None):
                              ("vpaint_attr", VPAINT[used]
                               if VPAINT is not None else None),
                              ("textures", textures),
-                             ("vpos_attr", VS_VPOS[used])):
+                             ("vpos_attr", VS_VPOS[used]),
+                             # vkr_render bundle fixtures (vk-native)
+                             ("used", used),
+                             ("lm_attr_used", lmattr[used]
+                              if lmattr is not None else None),
+                             ("vnrm_used", VS_VNRM[used]),
+                             ("vtan_used", VS_VTAN[used])):
                 _aov(_an, _av, geo=True)
             if args.sf_effects and FAM_EFFECTS >= 0 and FAMTEX is not None:
                 _cb = _sf_fog_cb()
