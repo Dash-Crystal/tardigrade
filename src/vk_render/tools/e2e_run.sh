@@ -25,5 +25,5 @@ echo "${ARGV[*]}" > "$od/argv.txt"
 CUDA_VISIBLE_DEVICES=${GPU:-0} VKR_DEVICE=${VKR_DEVICE:-${GPU:-0}} \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 PYTHONPATH=$ROOT/build/python \
-  $ROOT/.venv/bin/python "${ARGV[@]}" > "$od/run.log" 2>&1
+  $ROOT/.venv/bin/python ${PYPROF:-} "${ARGV[@]}" > "$od/run.log" 2>&1
 rc=$?; echo "RC=$rc" >> "$od/run.log"; echo "RC=$rc $v $od"

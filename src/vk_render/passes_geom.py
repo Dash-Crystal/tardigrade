@@ -173,7 +173,26 @@ def _mat_fam(st, mids):
     fam = _g(st, "MAT_FAM", None)
     if fam is None:
         return None
-    return _np(fam, np.int32)[_np(mids, np.int64)]
+    c = _STATE["cache"].setdefault("mat_fam_np", {})
+    if id(fam) not in c:                  # static table: one D2H per run
+        c.clear()
+        c[id(fam)] = (fam, _np(fam, np.int32))
+    m = mids if isinstance(mids, np.ndarray) else _np(mids, np.int32)
+    return c[id(fam)][1][m]
+
+
+def _face_fam_dev(st, c, mids):
+    """(f_fam, f_mid) device buffers for class c: the per-face tables
+    passes_frame gathered on the device (tri_fam_<c>_dev / tri_mid_<c>_dev,
+    = MAT_FAM[sub_mid] / sub_mid), else built here from the host mids."""
+    ctx = st["ctx"]
+    fd, md = st.get(f"tri_fam_{c}_dev"), st.get(f"tri_mid_{c}_dev")
+    if fd is not None and md is not None and \
+            _g(st, "MAT_FAM", None) is not None:
+        return fd, md
+    f_fam = _mat_fam(st, mids)
+    md = _buf(ctx, mids, np.int32)
+    return (ctx.buffer(f_fam) if f_fam is not None else None), md
 
 
 def _interp(ctx, rast, attr, tri, npix, dims):
@@ -311,16 +330,15 @@ def pass_albedo(st):
             vp_o=st["vp_o"], w_eff=weff, alb_shade=alb)
     # opaque state (80_render_window.py:208-214, 583-640)
     mids = _g(st, "tri_mid_o")
-    f_fam = _mat_fam(st, mids)
+    f_fam_b, f_mid = _face_fam_dev(st, "o", mids)
     outs = {"fg": ctx.empty(dims, "uint8"), "depth": ctx.empty(dims, "float32"),
             "nrm": ctx.empty(dims + (3,), "float32"),
             "fam_pix": ctx.empty(dims, "int32"),
             "own_o": ctx.empty(dims, "uint8"), "mid_o": ctx.empty(dims, "int32"),
             "i_o": ctx.empty(dims, "int32")}
-    f_mid = _buf(ctx, mids, np.int32)
     ctx.kernel("opaque_init")(groups=_groups(npix), buffers=[
         rast, _buf(ctx, _g(st, "tri_norm_o"), np.float32),
-        ctx.buffer(f_fam) if f_fam is not None else f_mid, f_mid,
+        f_fam_b if f_fam_b is not None else f_mid, f_mid,
         outs["fg"], outs["depth"], outs["nrm"], outs["fam_pix"],
         outs["own_o"], outs["mid_o"], outs["i_o"]],
         push=struct.pack("<IiI", npix, fam_unattr, 1 if has_fam else 0))
@@ -351,7 +369,7 @@ def pass_mask_class(st):
     if st.get("tri_k") is None:
         return
     texb, T = _textures(st)
-    f_fam = _mat_fam(st, _g(st, "tri_mid_k"))
+    f_fam, _ = _face_fam_dev(st, "k", _g(st, "tri_mid_k"))
     fam_pix = st.get("fam_pix")
     has_fam = f_fam is not None and fam_pix is not None
     f_mat = _buf(ctx, _g(st, "tri_mat_k"), np.int32)
@@ -359,7 +377,7 @@ def pass_mask_class(st):
         st["rast_k"], st["uv_k"], f_mat,
         _buf(ctx, _g(st, "tri_cut_k"), np.float32),
         _buf(ctx, _g(st, "tri_norm_k"), np.float32),
-        ctx.buffer(f_fam) if has_fam else f_mat, texb,
+        f_fam if has_fam else f_mat, texb,
         st["alb"], st["nrm"], st["depth"], st["fg"],
         fam_pix if has_fam else st["depth"], st["own_o"]],
         push=struct.pack("<IiI", npix, T, 1 if has_fam else 0))

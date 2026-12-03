@@ -306,6 +306,35 @@ if args.backend == "vulkan":
             print(f"VK FALLBACK: {_p} is ported; --vk-torch-fallback "
                   f"REPLACES it with torch's AOVs (debug)", flush=True)
 
+    # DEBUG/SPEED ONLY (env VKR_DEBUG_STUB=surface_pbr,sfam): stand-ins for
+    # unported passes so the rest of the pipeline can be TIMED without
+    # --vk-check. The frames are WRONG (flat normals, constant PBR terms).
+    _VK_STUB = [p.strip() for p in os.environ.get("VKR_DEBUG_STUB", "")
+                .split(",") if p.strip()]
+
+    def _vk_stub_surface(st):
+        ctx = st["ctx"]
+        B, Hh, Ww = (int(x) for x in st["fg"].shape[:3])
+        npix = B * Hh * Ww
+        if st.get("tri_o") is not None and st.get("vnrm_attr") is not None:
+            n = ctx.empty((B, Hh, Ww, 3), "float32")
+            ctx.kernel("interpolate")(groups=((npix + 255) // 256, 1, 1),
+                                      buffers=[st["rast_o"], st["vnrm_attr"],
+                                               st["tri_o"], n],
+                                      push=_vk_struct.pack("<II", npix, 3))
+            st["n_geo"] = n
+        st["view"] = ctx.zeros((B, Hh, Ww, 3), "float32")
+        st["rough"] = ctx.buffer(np.full((B, Hh, Ww), 0.5, np.float32))
+        st["metal"] = ctx.zeros((B, Hh, Ww), "float32")
+        st["ao"] = ctx.buffer(np.ones((B, Hh, Ww), np.float32))
+
+    for _p in _VK_STUB:
+        if VK_PASSES.get(_p) is None:
+            VK_PASSES[_p] = _vk_stub_surface if _p == "surface_pbr" \
+                else (lambda st: None)
+            print(f"VK DEBUG STUB: {_p} is a stand-in (VKR_DEBUG_STUB); "
+                  f"frames are NOT valid, timing only", flush=True)
+
     def _vk_missing():
         return [k for k, v in VK_PASSES.items()
                 if v is None and k not in _VK_FALLBACK]
@@ -420,12 +449,20 @@ if args.backend == "vulkan":
             if v is not None:
                 aov[k] = _vk_np(v)
 
+    # VKR_PASS_SYNC=1 (profiling): flush after every pass so its wall time
+    # includes its own GPU work and nothing recorded by earlier passes.
+    _VK_PASS_SYNC = bool(os.environ.get("VKR_PASS_SYNC"))
+
     def _vk_run(name, fn, st):
+        if _VK_PASS_SYNC:
+            st["ctx"].sync()
         t0 = time.perf_counter()
         if name in _VK_FALLBACK:
             _vk_fallback(name, st)
         else:
             fn(st)
+        if _VK_PASS_SYNC:
+            st["ctx"].sync()
         w = VK_STATE["wall"]
         w[name] = w.get(name, 0.0) + time.perf_counter() - t0
 
@@ -483,45 +520,50 @@ if args.backend == "vulkan":
         enc_all = ctx.empty((B, args.height, args.width, 3), "uint8")
         zfc_all = ctx.empty((B, Hh, Ww), "float32")
         chunk_aov, rows_done = [], []
-        for c0 in range(0, B, _ck):
-            c1 = min(c0 + _ck, B)
-            st = {"ctx": ctx, "mvp": mvp[c0:c1], "eye": eye[c0:c1],
-                  "fwd": fwd[c0:c1],
-                  "tsec": tsec[c0:c1] if tsec is not None else None,
-                  "sky_mvp": mvp, "batch_mvp": mvp, "batch_eye": eye,
-                  "per_frame_visible": bst["per_frame_visible"],
-                  "c0": c0, "c1": c1, "aov": {}, "check": check,
-                  "aov_on": check}
-            empty = False
-            for _name in chunk_passes:
-                if _name == "lightmap_uv":
-                    _vk_ensure_wpos(st)
-                if _name == "dirocc":
-                    _vk_aoproxy(st)
-                if _name == VK_FIRST_POSTCHAIN:
-                    _vk_snapshot(st, VK_POSTCHAIN_IN)
-                _vk_run(_name, VK_PASSES[_name], st)
-                if _name == "lod_select" and st.get("empty_view"):
-                    empty = True
-                    break
-            nb = c1 - c0
-            if empty:
-                # 80:95-140: zero background, +inf depth for this chunk
-                print("occupancy: frames %d..%d see ZERO world faces "
-                      "(valid empty view, background only)" % (c0, c1 - 1),
-                      flush=True)
-                z = ctx.buffer(np.full((nb, Hh, Ww), np.inf, np.float32))
-                e = ctx.zeros((nb, args.height, args.width, 3), "uint8")
-            else:
-                z, e = st["zfc"], st["post_encode_u8"]
-                chunk_aov.append(st["aov"])
-                rows_done.append((c0, c1))
-            _vk_copy(ctx, e, enc_all, c0 * (e.nbytes // nb))
-            _vk_copy(ctx, z, zfc_all, c0 * (z.nbytes // nb))
-            del st
-        bst["post_encode_u8"], bst["zfc"] = enc_all, zfc_all
-        for _name in VK_BATCH_POST:
-            _vk_run(_name, VK_PASSES[_name], bst)
+        # ONE command-buffer recording per call: kernels/rasters are
+        # recorded back to back (vkr inserts a full barrier between
+        # them); an upload/download inside flushes it, so semantics are
+        # those of the unbatched calls, minus a submit+wait per kernel.
+        with ctx.batch():
+            for c0 in range(0, B, _ck):
+                c1 = min(c0 + _ck, B)
+                st = {"ctx": ctx, "mvp": mvp[c0:c1], "eye": eye[c0:c1],
+                      "fwd": fwd[c0:c1],
+                      "tsec": tsec[c0:c1] if tsec is not None else None,
+                      "sky_mvp": mvp, "batch_mvp": mvp, "batch_eye": eye,
+                      "per_frame_visible": bst["per_frame_visible"],
+                      "c0": c0, "c1": c1, "aov": {}, "check": check,
+                      "aov_on": check}
+                empty = False
+                for _name in chunk_passes:
+                    if _name == "lightmap_uv":
+                        _vk_ensure_wpos(st)
+                    if _name == "dirocc":
+                        _vk_aoproxy(st)
+                    if _name == VK_FIRST_POSTCHAIN:
+                        _vk_snapshot(st, VK_POSTCHAIN_IN)
+                    _vk_run(_name, VK_PASSES[_name], st)
+                    if _name == "lod_select" and st.get("empty_view"):
+                        empty = True
+                        break
+                nb = c1 - c0
+                if empty:
+                    # 80:95-140: zero background, +inf depth for this chunk
+                    print("occupancy: frames %d..%d see ZERO world faces "
+                          "(valid empty view, background only)" % (c0, c1 - 1),
+                          flush=True)
+                    z = ctx.buffer(np.full((nb, Hh, Ww), np.inf, np.float32))
+                    e = ctx.zeros((nb, args.height, args.width, 3), "uint8")
+                else:
+                    z, e = st["zfc"], st["post_encode_u8"]
+                    chunk_aov.append(st["aov"])
+                    rows_done.append((c0, c1))
+                _vk_copy(ctx, e, enc_all, c0 * (e.nbytes // nb))
+                _vk_copy(ctx, z, zfc_all, c0 * (z.nbytes // nb))
+                del st
+            bst["post_encode_u8"], bst["zfc"] = enc_all, zfc_all
+            for _name in VK_BATCH_POST:
+                _vk_run(_name, VK_PASSES[_name], bst)
         frame = bst["frame"]
         if not torch.is_tensor(frame):
             frame = torch.from_numpy(np.ascontiguousarray(frame))

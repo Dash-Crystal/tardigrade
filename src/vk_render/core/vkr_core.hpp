@@ -67,8 +67,13 @@ public:
 
     std::shared_ptr<Buffer> create_buffer(size_t nbytes);
     void upload(Buffer& b, const void* src, size_t n, size_t offset = 0);
+    // Inside a batch: copy `src` into a per-batch host arena and RECORD the
+    // copy (no flush, keeps `b` alive until the submit). Returns false when
+    // not batching or too large; the caller then uses upload().
+    bool upload_batched(const std::shared_ptr<Buffer>& b, const void* src, size_t n,
+                        size_t offset = 0);
     void download(Buffer& b, void* dst, size_t n, size_t offset = 0);
-    void fill_zero(Buffer& b);
+    void fill_zero(const std::shared_ptr<Buffer>& b);
 
     std::shared_ptr<Kernel> load_kernel(const std::string& name);
     void dispatch(const std::shared_ptr<Kernel>& k, uint32_t gx, uint32_t gy, uint32_t gz,
@@ -121,6 +126,12 @@ private:
     VmaAllocation staging_alloc_ = VK_NULL_HANDLE;
     void* staging_ptr_ = nullptr;
     size_t staging_size_ = 0;
+
+    // per-batch upload arena (upload_batched); reset at every flush
+    VkBuffer arena_ = VK_NULL_HANDLE;
+    VmaAllocation arena_alloc_ = VK_NULL_HANDLE;
+    void* arena_ptr_ = nullptr;
+    size_t arena_size_ = 0, arena_used_ = 0;
 
     std::unordered_map<std::string, std::shared_ptr<Kernel>> kernels_;
     std::map<std::pair<uint32_t, VkShaderStageFlags>, VkDescriptorSetLayout> set_layouts_;
