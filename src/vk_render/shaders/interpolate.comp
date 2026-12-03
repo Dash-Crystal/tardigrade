@@ -1,0 +1,62 @@
+#version 460
+// interpolate.comp -- nvdiffrast.torch.interpolate(attr[None], rast, tri)[0]
+//
+// Ports: the attribute interpolation every raster pass of render_window
+// performs (stages/57_simple3lp.py:1062-1064 `_raster`, :1069 `_interp`,
+// and the ~20 direct dr.interpolate calls in stages/80_render_window.py,
+// e.g. :216 uv2_o, :230 vc_o, :234 vp_o, :531 n_geo).  It is not a torch
+// function of this repo; it is the library call every shading kernel's
+// per-pixel inputs come from, so it gets its own kernel.
+//
+// Semantics (nvdiffrast interpolate fwd, no attribute derivatives):
+//   tid = int(rast.w)            (triangle id + 1; 0 = no coverage)
+//   tid == 0           -> out = 0
+//   else (b0,b1)=(rast.x, rast.y), b2 = 1 - b0 - b1,
+//        out = b0*attr[tri[t,0]] + b1*attr[tri[t,1]] + b2*attr[tri[t,2]]
+// CONTRACT.md: "verify empirically against nvdiffrast, do not assume" --
+// the vertex<->barycentric pairing and nvcc's FMA contraction of the
+// weighted sum (written below as fma(b2,a2,fma(b1,a1,b0*a0))) are the two
+// things parity must confirm.
+//
+// Buffers (set 0):
+//   b0 rast  float32 (B, H, W, 4) contiguous    -- ctx.rasterize output
+//   b1 attr  float32 (V, C) contiguous          -- e.g. uv_attr, VS_VNRM[used]
+//   b2 tri   int32   (T, 3) contiguous          -- `local[m_*]` of the pass
+//   b3 out   float32 (B, H, W, C) contiguous
+// Push: npix = B*H*W, C = attribute channels.
+// Dispatch: ceil(npix / 256) x 1 x 1, one invocation per pixel.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Attr { float attr[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tri { int tri[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint C;
+} pc;
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    vec4 r = rast[p];
+    int tid = int(r.w);
+    uint ob = p * pc.C;
+    if (tid <= 0) {
+        for (uint c = 0u; c < pc.C; ++c) outv[ob + c] = 0.0;
+        return;
+    }
+    int t = tid - 1;
+    uint i0 = uint(tri[3 * t + 0]) * pc.C;
+    uint i1 = uint(tri[3 * t + 1]) * pc.C;
+    uint i2 = uint(tri[3 * t + 2]) * pc.C;
+    precise float b0 = r.x;
+    precise float b1 = r.y;
+    precise float b2 = 1.0 - b0 - b1;
+    for (uint c = 0u; c < pc.C; ++c) {
+        precise float v = fma(b2, attr[i2 + c],
+                              fma(b1, attr[i1 + c], b0 * attr[i0 + c]));
+        outv[ob + c] = v;
+    }
+}

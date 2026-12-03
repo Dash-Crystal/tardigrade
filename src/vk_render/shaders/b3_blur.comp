@@ -1,0 +1,163 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+// b3_blur.comp -- the batch-3 separable Gaussian on the FINAL frame.
+//
+// Ports src/counter_strike_render/sf_batch3_filters.py:183-204 `b3_blur`
+// (defaults taps=5 -> record r1m0, axis='x') with b3_tex2d (:80-103,
+// lod=None: F.grid_sample bilinear, align_corners=False,
+// padding_mode='border') inlined, and its only call site,
+// stages/80_render_window.py:3359-3394 (--b3-filters 1, on in
+// production), which runs at the very end of render_window, after the
+// player-model / viewmodel passes:
+//   img  = frame.float() / 255.0                         (frame uint8)
+//   uv   = ((x + 0.5) / W, (y + 0.5) / H)                (02_part.py:346)
+//   step = float32([1/W, 1/H])
+//   acc  = 0; for (o, w) in taps: acc = acc + tex2d(img, uv + (o*step.x, 0)) * w
+//   frame = (acc * 255).round().clamp(0, 255).to(uint8)  -- round half-even
+// grid_sample internals (ATen GridSampler.cu, bilinear, border):
+//   g  = uv*2 - 1;  ix = ((g + 1) * W - 1) / 2;  ix = clamp(ix, 0, W-1)
+//   ix_nw = floor(ix) ... weights nw=(ix_se-ix)*(iy_se-iy), ne, sw, se
+//   out = 0; out += v_nw*nw; += v_ne*ne; += v_sw*sw; += v_se*se
+//   (out-of-range corners skipped; their weight is 0 after the clamp)
+// nvcc's default FMA contraction inside the grid_sample kernel is
+// reproduced with explicit fma() (assumption -- KERNELS.md).
+//
+// Buffers (set 0):
+//   b0 src  uint8 (B,H,W,3)   frame in (top-down)
+//   b1 dst  uint8 (B,H,W,3)   frame out (must not alias src)
+// Push: B, H, W, taps_key (5 | 55 | 7 | 13, 0 = passthrough r0m0),
+//       axis (0 = x / mK=0, 1 = y / mK=1),
+//       step_x = float32(1/W), step_y = float32(1/H)  (torch.tensor of the
+//       Python doubles 1.0/W, 1.0/H),
+//       inv_w = np.float32(1)/np.float32(W), inv_h likewise (the reciprocal
+//       ATen uses for `(gx + 0.5) / w`; usually equal to step_x/step_y).
+// Dispatch: ceil(B*H*W/256), one pixel (3 channels) per invocation.
+#include "common/fmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint8_t src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint8_t dst[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint H;
+    uint W;
+    uint taps_key;
+    uint axis;
+    float step_x;
+    float step_y;
+    float inv_w;
+    float inv_h;
+} pc;
+
+// B3_BLUR_KERNELS (sf_batch3_filters.py:150-180), float32-exact literals.
+const float OFF5[5] = float[](-3.0, -1.1824250221252441, 0.0, 1.1824250221252441, 3.0);
+const float WT5[5]  = float[](0.00443299999460578, 0.29604199528694153,
+                              0.3990499973297119, 0.29604199528694153,
+                              0.00443299999460578);
+const float OFF55[5] = float[](-3.096215009689331, -1.276877999305725, 0.0,
+                               1.276877999305725, 3.096215009689331);
+const float WT55[5]  = float[](0.01982700079679489, 0.3205609917640686,
+                               0.3192239999771118, 0.3205609917640686,
+                               0.01982700079679489);
+const float OFF7[7] = float[](-5.142348766326904, -3.2417960166931152,
+                              -1.3799420595169067, 0.0, 1.3799420595169067,
+                              3.2417960166931152, 5.142348766326904);
+const float WT7[7]  = float[](0.004486999940127134, 0.06918500363826752,
+                              0.31232500076293945, 0.22800500690937042,
+                              0.31232500076293945, 0.06918500363826752,
+                              0.004486999940127134);
+const float OFF13[13] = float[](-11.251852035522461, -9.289172172546387,
+    -7.329586029052734, -5.37268590927124, -3.417910099029541,
+    -1.4645570516586304, 0.0, 1.4645570516586304, 3.417910099029541,
+    5.37268590927124, 7.329586029052734, 9.289172172546387,
+    11.251852035522461);
+const float WT13[13] = float[](0.0005339999916031957, 0.0037330000195652246,
+    0.018004000186920166, 0.05992799997329712, 0.13774000108242035,
+    0.21867699921131134, 0.12276499718427658, 0.21867699921131134,
+    0.13774000108242035, 0.05992799997329712, 0.018004000186920166,
+    0.0037330000195652246, 0.0005339999916031957);
+
+vec3 load(uint b, int y, int x) {
+    uint o = ((b * pc.H + uint(y)) * pc.W + uint(x)) * 3u;
+    // frame.float() / 255.0  -> ATen CPU-scalar path: * float32(1/255)
+    return vec3(float(uint(src[o])), float(uint(src[o + 1u])),
+                float(uint(src[o + 2u]))) * INV255;
+}
+
+// b3_tex2d(img, uv) for one pixel; uv in [0,1], v down the image.
+vec3 tex2d(uint b, vec2 uv) {
+    int Wi = int(pc.W), Hi = int(pc.H);
+    precise vec2 g = uv * 2.0 - 1.0;              // torch: two kernels
+    // grid_sampler_unnormalize (align_corners=False) + clip (border)
+    precise float ix = fma(g.x + 1.0, float(Wi), -1.0) / 2.0;
+    precise float iy = fma(g.y + 1.0, float(Hi), -1.0) / 2.0;
+    ix = min(float(Wi - 1), max(ix, 0.0));
+    iy = min(float(Hi - 1), max(iy, 0.0));
+    int ix_nw = int(floor(ix)), iy_nw = int(floor(iy));
+    int ix_ne = ix_nw + 1, iy_ne = iy_nw;
+    int ix_sw = ix_nw, iy_sw = iy_nw + 1;
+    int ix_se = ix_nw + 1, iy_se = iy_nw + 1;
+    precise float nw = (float(ix_se) - ix) * (float(iy_se) - iy);
+    precise float ne = (ix - float(ix_sw)) * (float(iy_sw) - iy);
+    precise float sw = (float(ix_ne) - ix) * (iy - float(iy_ne));
+    precise float se = (ix - float(ix_nw)) * (iy - float(iy_nw));
+    precise vec3 acc = vec3(0.0);
+    if (ix_nw >= 0 && ix_nw < Wi && iy_nw >= 0 && iy_nw < Hi)
+        acc = fma(load(b, iy_nw, ix_nw), vec3(nw), acc);
+    if (ix_ne >= 0 && ix_ne < Wi && iy_ne >= 0 && iy_ne < Hi)
+        acc = fma(load(b, iy_ne, ix_ne), vec3(ne), acc);
+    if (ix_sw >= 0 && ix_sw < Wi && iy_sw >= 0 && iy_sw < Hi)
+        acc = fma(load(b, iy_sw, ix_sw), vec3(sw), acc);
+    if (ix_se >= 0 && ix_se < Wi && iy_se >= 0 && iy_se < Hi)
+        acc = fma(load(b, iy_se, ix_se), vec3(se), acc);
+    return acc;
+}
+
+void tap(uint b, vec2 uv, float o, float wt, inout vec3 acc) {
+    vec2 q = uv;
+    if (pc.axis == 0u) {
+        precise float d = o * pc.step_x;
+        q.x = uv.x + d;
+    } else {
+        precise float d = o * pc.step_y;
+        q.y = uv.y + d;
+    }
+    precise vec3 t = tex2d(b, q) * wt;
+    precise vec3 s = acc + t;
+    acc = s;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.B * pc.H * pc.W) return;
+    uint x = p % pc.W;
+    uint y = (p / pc.W) % pc.H;
+    uint b = p / (pc.W * pc.H);
+    // _screen_uv_like: (gx + 0.5) / w, (gy + 0.5) / h -- w, h are python
+    // ints, so ATen multiplies by the float32 reciprocal (push inv_w/inv_h)
+    precise float ux = (float(x) + 0.5) * pc.inv_w;
+    precise float uy = (float(y) + 0.5) * pc.inv_h;
+    vec2 uv = vec2(ux, uy);
+
+    vec3 acc = vec3(0.0);
+    if (pc.taps_key == 0u) {
+        acc = tex2d(b, uv);                           // r0m0 passthrough
+    } else if (pc.taps_key == 5u) {
+        for (int k = 0; k < 5; ++k) tap(b, uv, OFF5[k], WT5[k], acc);
+    } else if (pc.taps_key == 55u) {
+        for (int k = 0; k < 5; ++k) tap(b, uv, OFF55[k], WT55[k], acc);
+    } else if (pc.taps_key == 7u) {
+        for (int k = 0; k < 7; ++k) tap(b, uv, OFF7[k], WT7[k], acc);
+    } else {
+        for (int k = 0; k < 13; ++k) tap(b, uv, OFF13[k], WT13[k], acc);
+    }
+    precise vec3 v = acc * 255.0;
+    vec3 q = clamp(roundEven(v), 0.0, 255.0);
+    uint o = p * 3u;
+    dst[o + 0u] = uint8_t(uint(q.x));
+    dst[o + 1u] = uint8_t(uint(q.y));
+    dst[o + 2u] = uint8_t(uint(q.z));
+}

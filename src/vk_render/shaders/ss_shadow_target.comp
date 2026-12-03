@@ -1,0 +1,103 @@
+#version 460
+// ss_shadow_target.comp -- port of `ss_shadow_target(wpos, zfc, fg, mvp)`
+// (stages/13_part.py:440-486): PRODUCER of the offset-88 target, a
+// screen-space contact shadow marched toward the sun through the depth
+// target.  Called at stages/80_render_window.py:2595-2596 (args.ss_shadow=1).
+//
+// One invocation per LOW-RES texel (b, j, i) of the (B, SS_H, SS_W) grid:
+//   P = wpos[b, j*S, i*S], F = fg[b, j*S, i*S]          (:458-459, [::s,::s])
+//   occ = 1
+//   for k in 1..N:                                       (:463-484)
+//     Q = P + sun_dir * step[k]      step[k] = float32(ss_len * k / N)
+//     row(r) = ((Q.x*m[r,0] + Q.y*m[r,1]) + Q.z*m[r,2]) + m[r,3]
+//     wclip = row(3); iw = 1/max(wclip,1e-6); n{x,y,z} = row(.)*iw
+//     sx = (nx*0.5+0.5)*W; sy = (ny*0.5+0.5)*H
+//     inb = wclip>1e-6 & 0<=sx<W & 0<=sy<H
+//     si = clamp(long(sx),0,W-1); sj = clamp(long(sy),0,H-1)
+//     d_scene = lin_depth(zfc[b,sj,si]); d_ray = lin_depth(clamp(nz*.5+.5,0,1))
+//     blocked = inb & F & d_scene < d_ray - bias & (d_ray - d_scene) < thick
+//     occ = blocked ? 0 : occ
+//   out = (1, 1, F ? occ : 1, 1)
+// NOTE the loop never early-outs in torch; it does not need to here either
+// (once 0, occ stays 0), so `break` on blocked is result-identical.
+//
+// Inputs
+//   b0 wpos    float32 (B,H,W,3) contiguous -- interpolated world position
+//              (render_window `wpos`, 0 where uncovered)
+//   b1 zfc     float32 (B,H,W)  -- frag_depth output (full res)
+//   b2 fg      bool (B,H,W) as uint words (byte count padded to 4)
+//   b3 mvp     float32 (B,4,4) row-major (mvp[c0:c1]); clip = mvp @ (p,1)
+//   b4 steps   float32 (N) -- steps[k-1] = float32(args.ss_shadow_len*k/N),
+//              computed by Python in DOUBLE then cast (torch does that)
+// Outputs
+//   b5 rt      float32 (B,SS_H,SS_W,4) -- the torch return value
+// Push constants (std430): see PC.  sun_dir = global `sun_dir` (3,) f32.
+//   sc, bi = float32(2/p23), float32((p22-1)/p23) of
+//   _recip_depth_scale_bias() with PROJ_NEAR=0.05, PROJ_FAR=800.
+// Dispatch: ceil(B*SS_H*SS_W / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Wpos { float wpos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Zfc { float zfc[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Fg { uint fg_w[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Mvp { float mvp[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Steps { float steps[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Rt { vec4 rt[]; };
+
+layout(push_constant) uniform PC {
+    vec4 sun_dir;     // xyz = sun_dir, w unused
+    uint B, H, W;     // full-res dims
+    uint S;           // SS_S = max(1, args.ss_shadow_scale)
+    uint SH, SW;      // SS_H, SS_W
+    uint nsteps;      // N = max(1, args.ss_shadow_steps)
+    float sc, bi;     // lin-depth remap (float32)
+    float bias;       // args.ss_shadow_bias
+    float thickness;  // args.ss_shadow_thickness
+} pc;
+
+float row(uint b, uint r, vec3 q) {
+    uint o = b * 16u + r * 4u;
+    precise float v = ((q.x * mvp[o] + q.y * mvp[o + 1u])
+                       + q.z * mvp[o + 2u]) + mvp[o + 3u];
+    return v;
+}
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    uint n = pc.B * pc.SH * pc.SW;
+    if (t >= n) return;
+    uint i = t % pc.SW;
+    uint j = (t / pc.SW) % pc.SH;
+    uint b = t / (pc.SW * pc.SH);
+    uint src = (b * pc.H + j * pc.S) * pc.W + i * pc.S;
+    vec3 P = vec3(wpos[src * 3u], wpos[src * 3u + 1u], wpos[src * 3u + 2u]);
+    bool F = VKR_U8_AT(fg_w, src) != 0u;
+    float occ = 1.0;
+    float Wf = float(pc.W), Hf = float(pc.H);
+    for (uint k = 0u; k < pc.nsteps; ++k) {
+        precise vec3 Q = P + pc.sun_dir.xyz * steps[k];
+        float wclip = row(b, 3u, Q);
+        float iw = 1.0 / max(wclip, 1e-6);
+        precise float nx = row(b, 0u, Q) * iw;
+        precise float ny = row(b, 1u, Q) * iw;
+        precise float nz = row(b, 2u, Q) * iw;
+        precise float sx = (nx * 0.5 + 0.5) * Wf;
+        precise float sy = (ny * 0.5 + 0.5) * Hf;
+        bool inb = (wclip > 1e-6) && (sx >= 0.0) && (sx < Wf)
+                   && (sy >= 0.0) && (sy < Hf);
+        // torch: sx.long().clamp(0, W-1) -- truncation; clamping the float
+        // first is identical for finite values (NaN: see KERNELS.md).
+        int si = int(clamp(sx, 0.0, Wf - 1.0));
+        int sj = int(clamp(sy, 0.0, Hf - 1.0));
+        float d_scene = ss_lin_depth(zfc[(b * pc.H + uint(sj)) * pc.W + uint(si)],
+                                     pc.sc, pc.bi);
+        float d_ray = ss_lin_depth(clamp(nz * 0.5 + 0.5, 0.0, 1.0), pc.sc, pc.bi);
+        precise float lim = d_ray - pc.bias;
+        precise float gap = d_ray - d_scene;
+        bool blocked = inb && F && (d_scene < lim) && (gap < pc.thickness);
+        if (blocked) occ = 0.0;
+    }
+    rt[t] = vec4(1.0, 1.0, F ? occ : 1.0, 1.0);
+}

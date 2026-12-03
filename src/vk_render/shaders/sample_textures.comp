@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// sample_textures.comp -- stages/30_samplers.py:1-18 `sample_textures`
+// (no-mip branch; production runs with --mip off so TEX_MIP is None and
+// `taps` is ignored).  Standalone so the shared fetch can be parity-checked
+// on its own; shade_albedo.comp and mask_class.comp inline the same code
+// from common/tex.glsl.
+//
+//   u = (uv.x % 1) * (T-1); v = (uv.y % 1) * (T-1)
+//   u0 = floor(u); u1 = (u0+1) % T; fu = u - u0   (same for v)
+//   out = ((c00*(1-fu) + c01*fu)*(1-fv) + (c10*(1-fu) + c11*fu)*fv) / 255
+//   c00 = tex[layer, v0, u0], c01 = tex[layer, v0, u1],
+//   c10 = tex[layer, v1, u0], c11 = tex[layer, v1, u1]   (uint8 -> float)
+// The same body serves sample_aux (:20-41, array AUX, edge TA) and
+// sample_fam (:51-84, array FAMTEX, edge TF): bind that array and its edge.
+//
+// Buffers (set 0):
+//   b0 uv     float32 (N, 2)
+//   b1 layer  int32   (N,)        -- torch int64 layer index, cast
+//   b2 tex    uint32  (M, T, T)   -- uint8 (M,T,T,4) as RGBA words
+//   b3 out    float32 (N, 4)      -- [0,1] RGBA, still in texture space
+// Push: n, T.   Dispatch: ceil(n/256).
+#include "common/tex.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer UV { vec2 uv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Layer { int layer[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tex { uint tex[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Out { vec4 outv[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    int T;
+} pc;
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.n) return;
+    int l = layer[p];
+    BilinWrap b = bilin_wrap_setup(uv[p], pc.T);
+    vec4 c00 = rgba8_to_float255(tex[tex_index(l, b.v0, b.u0, pc.T)]);
+    vec4 c01 = rgba8_to_float255(tex[tex_index(l, b.v0, b.u1, pc.T)]);
+    vec4 c10 = rgba8_to_float255(tex[tex_index(l, b.v1, b.u0, pc.T)]);
+    vec4 c11 = rgba8_to_float255(tex[tex_index(l, b.v1, b.u1, pc.T)]);
+    outv[p] = bilin_combine255(c00, c01, c10, c11, b.fu, b.fv);
+}

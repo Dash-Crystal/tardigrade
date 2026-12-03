@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+// mask_class.comp -- the MASK (alpha-tested) class resolve of render_window.
+//
+// Ports stages/80_render_window.py:1329-1500 (the `if int(m_mk.sum()):`
+// block) under the production flags: --foliage, --char, --alpha-test-layer,
+// --alpha-test-prepass, --opaque-fade, --detail/--decal-texture,
+// --material-reference, --mask-normals, --paint-vertex-colors,
+// --complex-tint, --fam-only, VMAT transmissive/backfaces are ALL off, so
+// the block reduces to:
+//   i_k   = (rast_k.w.long() - 1).clamp(0)
+//   alb_k = sample_textures(uv_k, mat_k)          (ONE layer, raw texel,
+//                                                  no colour correction)
+//   a_k   = alb_k[..., 3];  cut = sub_cut[m_mk][i_k]
+//   keep  = fg_k & (a_k >= cut) & (rast_k.z < depth)          (:1415)
+//   alb   = where(keep, alb_k, alb)           (all 4 channels, :1480)
+//   nrm   = where(keep, nrm_k, nrm)           nrm_k = per-face normal from
+//                                             _raster (57_simple3lp:1067)
+//   depth = where(keep, rast_k.z, depth)
+//   fg    = fg | keep
+//   fam_pix = where(keep, MAT_FAM[mid_k], fam_pix)   (FAMILY and PBR on)
+//   own_o = own_o & ~keep                      (--mask-normals off, :1492)
+// `depth` coming in is depth_o = where(fg_o, rast_o.z, FAR=1e9) as left by
+// the opaque class (:191-192).  The GTSURF re-cat at :1430-1449 is a no-op
+// with every sub-axis off.  NOT ported: the census-enabled family paths
+// that can sit in this block (none exist here; see KERNELS.md).
+//
+// Buffers (set 0):
+//   b0 rast_k   float32 (B,H,W,4)   raster of the mask faces
+//   b1 uv_k     float32 (B,H,W,2)   dr.interpolate(uv_attr, rast_k)
+//   b2 f_mat    int32   (Fk,)       sub_mat[m_mk]
+//   b3 f_cut    float32 (Fk,)       sub_cut[m_mk]  (face_alpha_cutoff, final)
+//   b4 f_norm   float32 (Fk,3)      sub_norm[m_mk]
+//   b5 f_fam    int32   (Fk,)       MAT_FAM[sub_mid[m_mk]]  (int64 -> cast)
+//   b6 tex      uint32  (M,T,T)     `textures` RGBA8 words
+//   b7 alb      float32 (B,H,W,4)   IN/OUT
+//   b8 nrm      float32 (B,H,W,3)   IN/OUT (tightly packed, 3 floats/px)
+//   b9 depth    float32 (B,H,W)     IN/OUT
+//   b10 fg      uint8   (B,H,W)     IN/OUT (torch bool, 1 byte)
+//   b11 fam_pix int32   (B,H,W)     IN/OUT (torch int64 -> cast)
+//   b12 own_o   uint8   (B,H,W)     IN/OUT (torch bool)
+// Push: npix, T, has_fam (0 -> b5/b11 ignored; bind any buffer).
+// Dispatch: ceil(npix/256).  Requires storageBuffer8BitAccess.
+#include "common/tex.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UV { vec2 uv[]; };
+layout(std430, set = 0, binding = 2) readonly buffer FMat { int f_mat[]; };
+layout(std430, set = 0, binding = 3) readonly buffer FCut { float f_cut[]; };
+layout(std430, set = 0, binding = 4) readonly buffer FNorm { float f_norm[]; };
+layout(std430, set = 0, binding = 5) readonly buffer FFam { int f_fam[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Tex { uint tex[]; };
+layout(std430, set = 0, binding = 7) buffer Alb { vec4 alb[]; };
+layout(std430, set = 0, binding = 8) buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 9) buffer Depth { float depth[]; };
+layout(std430, set = 0, binding = 10) buffer Fg { uint8_t fg[]; };
+layout(std430, set = 0, binding = 11) buffer FamPix { int fam_pix[]; };
+layout(std430, set = 0, binding = 12) buffer OwnO { uint8_t own_o[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    int T;
+    uint has_fam;
+} pc;
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    vec4 r = rast[p];
+    bool fg_k = r.w > 0.0;                     // tri > 0
+    int i = max(int(r.w) - 1, 0);
+
+    int l = f_mat[i];
+    BilinWrap b = bilin_wrap_setup(uv[p], pc.T);
+    vec4 c00 = rgba8_to_float255(tex[tex_index(l, b.v0, b.u0, pc.T)]);
+    vec4 c01 = rgba8_to_float255(tex[tex_index(l, b.v0, b.u1, pc.T)]);
+    vec4 c10 = rgba8_to_float255(tex[tex_index(l, b.v1, b.u0, pc.T)]);
+    vec4 c11 = rgba8_to_float255(tex[tex_index(l, b.v1, b.u1, pc.T)]);
+    vec4 alb_k = bilin_combine255(c00, c01, c10, c11, b.fu, b.fv);
+
+    bool keep = fg_k && (alb_k.a >= f_cut[i]) && (r.z < depth[p]);
+    if (!keep) return;                          // every update is where(keep)
+
+    alb[p] = alb_k;
+    nrm[3u * p + 0u] = f_norm[3 * i + 0];
+    nrm[3u * p + 1u] = f_norm[3 * i + 1];
+    nrm[3u * p + 2u] = f_norm[3 * i + 2];
+    depth[p] = r.z;
+    fg[p] = uint8_t(1);
+    if (pc.has_fam != 0u) fam_pix[p] = f_fam[i];
+    own_o[p] = uint8_t(0);
+}

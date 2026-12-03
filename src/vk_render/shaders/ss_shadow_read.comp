@@ -1,0 +1,57 @@
+#version 460
+// ss_shadow_read.comp -- port of `ss_shadow_read(rt, fg)`
+// (stages/13_part.py:489-513): CONSUMER of the offset-88 target, a
+// clamped bilinear fetch of rt[...,2] at gl_FragCoord.xy * invViewport.
+// Result is `ss88_o` (stages/80_render_window.py:2595); the min() with the
+// cascade shadow is done by the consumer (gt_direct side), not here.
+//
+//   u = (x + 0.5) * INVVP.x * SS_W - 0.5     (left-to-right float32 ops)
+//   v = (y + 0.5) * INVVP.y * SS_H - 0.5
+//   x0 = floor(u), fx = u - x0, x0 = clamp(x0, 0, SS_W-1), x1 = clamp(x0+1,..)
+//   out = (z[y0,x0]*(1-fx) + z[y0,x1]*fx)*(1-fy) + (z[y1,x0]*(1-fx) + z[y1,x1]*fx)*fy
+// NOTE x1 = clamp(CLAMPED x0 + 1): at u < 0 torch uses x0=0, x1=1 with the
+// unclamped (negative) fraction fx -- reproduced as is.
+//
+// Inputs
+//   b0 rt   float32 (B,SS_H,SS_W,4) contiguous (ss_shadow_target output)
+// Outputs
+//   b1 ss88 float32 (B,H,W)
+// Push: B,H,W, SS_H,SS_W, invvp = RTV_INVVP = float32(1/W), float32(1/H)
+// (torch.tensor of the Python doubles -> float32).
+// Dispatch: ceil(B*H*W / 256) x 1 x 1.
+// (`fg` is only used by torch for the _rt_reach diagnostic: not bound.)
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rt { vec4 rt[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Out { float ss88[]; };
+
+layout(push_constant) uniform PC {
+    uint B, H, W;
+    uint SH, SW;
+    float invvp_x, invvp_y;
+} pc;
+
+float zat(uint b, int y, int x) {
+    return rt[(b * pc.SH + uint(y)) * pc.SW + uint(x)].z;
+}
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.B * pc.H * pc.W) return;
+    uint xx = t % pc.W;
+    uint yy = (t / pc.W) % pc.H;
+    uint b = t / (pc.W * pc.H);
+    precise float u = ((float(xx) + 0.5) * pc.invvp_x) * float(pc.SW) - 0.5;
+    precise float v = ((float(yy) + 0.5) * pc.invvp_y) * float(pc.SH) - 0.5;
+    float x0f = floor(u), y0f = floor(v);
+    precise float fx = u - x0f;
+    precise float fy = v - y0f;
+    int x0 = clamp(int(x0f), 0, int(pc.SW) - 1);
+    int y0 = clamp(int(y0f), 0, int(pc.SH) - 1);
+    int x1 = clamp(x0 + 1, 0, int(pc.SW) - 1);
+    int y1 = clamp(y0 + 1, 0, int(pc.SH) - 1);
+    precise float top = zat(b, y0, x0) * (1.0 - fx) + zat(b, y0, x1) * fx;
+    precise float bot = zat(b, y1, x0) * (1.0 - fx) + zat(b, y1, x1) * fx;
+    precise float o = top * (1.0 - fy) + bot * fy;
+    ss88[t] = o;
+}

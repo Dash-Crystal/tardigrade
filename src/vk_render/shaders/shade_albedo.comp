@@ -1,0 +1,117 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// shade_albedo.comp -- two-layer albedo for the OPAQUE and BLEND classes.
+//
+// Ports, in this order, per pixel:
+//  * the call-site prologue of the opaque class,
+//      stages/80_render_window.py:197-198  i_o = (rast.w.long()-1).clamp(0);
+//                                          mat_o = sub_mat[m_op][i_o]
+//                                          (stages/57_simple3lp.py:1059-1067)
+//      stages/80_render_window.py:250-262  w_src = vp_o ('vpaint');
+//          vpaint_remap: w_src = (w_src*1.10000002384185791 - 0.05).clamp(0,1)
+//          w_raw = (w_src * has2).clamp(0, 1)
+//    and the identical blend-class prologue in `_shade_blend`,
+//      stages/80_render_window.py:1550-1565;
+//  * shade_albedo, stages/57_simple3lp.py:856-898, with
+//      mgate = None          (production --model-tint 'always', :421-425)
+//      uv_l2 = None          (--secondary-uv off, :297 not taken)
+//      taps  = None          (--mip off: TEX_MIP is None)
+//    -> sample_textures (stages/30_samplers.py:1-18, no-mip branch:
+//       bilinear WRAP, u = (uv%1)*(T-1), uint8 -> float, lerp, /255)
+//    -> color_correct (stages/52_lightmap_shading.py:414, cc_mode 'tint'
+//       branch :446-467):  (c * tint).clamp(0, 1)
+//    -> w = (blend_w * has2).clamp(0,1)  -- NOTE has2 is applied TWICE
+//       (once at the call site, once inside shade_albedo); kept as torch.
+//    -> rgb = col1*(1-w) + col2*w ; alpha = layer-1 texel alpha.
+// Under the production flags the GT-surface post-steps that follow the
+// call (:427-461 layer3/detail/decal/material-reference) are all off and
+// VMAT is False (:462-505 skipped), so `alb` leaving this kernel IS the
+// opaque `alb` that the mask/blend classes then overwrite.
+// Albedo stays in the TEXTURE's (sRGB-ish, gamma 2.2) space: the
+// linearisation alb**2.2 happens later in the post chain.
+//
+// Buffers (set 0):
+//   b0 rast     float32 (B,H,W,4)  -- raster of THIS class (rast_o / rast_b)
+//   b1 uv       float32 (B,H,W,2)  -- uv_o / uv_b (dr.interpolate of uv_attr)
+//   b2 wsrc     float32 (B,H,W)    -- vp_o (VPAINT interpolated, [...,0]),
+//                                     or vc_o[..., blend_channel] when
+//                                     --blend-weight is not 'vpaint'
+//   b3 f_mat    int32   (F,)       -- sub_mat[m_cls]   (torch int64 -> cast)
+//   b4 f_mat2   int32   (F,)       -- sub_mat2[m_cls]  (torch int64 -> cast)
+//   b5 f_has2   float32 (F,)       -- sub_has2[m_cls]  (0.0 / 1.0)
+//   b6 f_params float32 (F,15)     -- sub_params[m_cls]: [0:3] baseColorFactor,
+//                                     [3:6] tint1, 6 b1, 7 c1, 8 s1,
+//                                     [9:12] tint2, 12 b2, 13 c2, 14 s2
+//                                     (only 0:3, 3:6, 9:12 are read in 'tint')
+//   b7 tex      uint32  (M,T,T)    -- `textures` uint8 (M,T,T,4) viewed as
+//                                     one little-endian RGBA word per texel
+//   b8 alb      float32 (B,H,W,4)  -- OUT: rgb + layer-1 alpha
+//   b9 w_eff    float32 (B,H,W)    -- OUT: w_raw (== w_eff in production;
+//                                     the normal blend reads it as w_o)
+// Push: npix = B*H*W, T = texture edge, vpaint_remap (0/1).
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/tex.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UV { vec2 uv[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WSrc { float wsrc[]; };
+layout(std430, set = 0, binding = 3) readonly buffer FMat { int f_mat[]; };
+layout(std430, set = 0, binding = 4) readonly buffer FMat2 { int f_mat2[]; };
+layout(std430, set = 0, binding = 5) readonly buffer FHas2 { float f_has2[]; };
+layout(std430, set = 0, binding = 6) readonly buffer FParams { float f_params[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Tex { uint tex[]; };
+layout(std430, set = 0, binding = 8) writeonly buffer Alb { vec4 alb[]; };
+layout(std430, set = 0, binding = 9) writeonly buffer WEff { float w_eff[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    int T;
+    uint vpaint_remap;
+} pc;
+
+vec4 sample_textures(vec2 uvp, int layer) {
+    BilinWrap b = bilin_wrap_setup(uvp, pc.T);
+    vec4 c00 = rgba8_to_float255(tex[tex_index(layer, b.v0, b.u0, pc.T)]);
+    vec4 c01 = rgba8_to_float255(tex[tex_index(layer, b.v0, b.u1, pc.T)]);
+    vec4 c10 = rgba8_to_float255(tex[tex_index(layer, b.v1, b.u0, pc.T)]);
+    vec4 c11 = rgba8_to_float255(tex[tex_index(layer, b.v1, b.u1, pc.T)]);
+    return bilin_combine255(c00, c01, c10, c11, b.fu, b.fv);
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+
+    // i = (rast[...,3].long() - 1).clamp(min=0): background pixels use face 0
+    int i = max(int(rast[p].w) - 1, 0);
+    int l1 = f_mat[i];
+    int l2 = f_mat2[i];
+    float has2 = f_has2[i];
+    uint pb = uint(i) * 15u;
+    vec3 factor = vec3(f_params[pb + 0u], f_params[pb + 1u], f_params[pb + 2u]);
+    vec3 t1 = vec3(f_params[pb + 3u], f_params[pb + 4u], f_params[pb + 5u]);
+    vec3 t2 = vec3(f_params[pb + 9u], f_params[pb + 10u], f_params[pb + 11u]);
+
+    // --- call-site blend weight (80_render_window.py:250-262) ---
+    precise float ws = wsrc[p];
+    if (pc.vpaint_remap != 0u) {
+        // 1.10000002384185791 is float32(1.1); 0.05 rounds to float32.
+        ws = clamp(ws * 1.10000002384185791 - 0.05, 0.0, 1.0);
+    }
+    precise float w_raw = clamp(ws * has2, 0.0, 1.0);
+    w_eff[p] = w_raw;
+
+    // --- shade_albedo body (57_simple3lp.py:877-898) ---
+    vec2 uvp = uv[p];
+    vec4 a1 = sample_textures(uvp, l1);
+    precise vec3 c1 = a1.rgb * factor;
+    vec3 col1 = clamp(c1 * t1, 0.0, 1.0);          // color_correct 'tint'
+    vec4 a2 = sample_textures(uvp, l2);
+    precise vec3 c2 = a2.rgb * factor;
+    vec3 col2 = clamp(c2 * t2, 0.0, 1.0);
+    float w = clamp(w_raw * has2, 0.0, 1.0);
+    precise vec3 rgb = col1 * (1.0 - w) + col2 * w;
+    alb[p] = vec4(rgb, a1.a);
+}

@@ -1,0 +1,31 @@
+#version 460
+// frag_depth.comp -- port of `_frag_depth` (stages/13_part.py:221-230),
+// called at stages/80_render_window.py:2524 as `zfc_o = _frag_depth(depth, fg)`.
+//
+//   z = ndc_z * 0.5 + 0.5
+//   zfc = where(covered, clamp(z, 0, 1), 1)
+//
+// Inputs
+//   b0 ndc_z   float32 (B,H,W) contiguous -- render_window's composited
+//              `depth` (OpenGL NDC z; FAR=1e9 where uncovered, masked anyway)
+//   b1 fg      bool    (B,H,W) -> bound as uint words (4 px per word),
+//              byte count padded to a multiple of 4
+// Outputs
+//   b2 zfc     float32 (B,H,W) -- gl_FragCoord.z convention depth target
+// Push: n = B*H*W.   Dispatch: ceil(n/256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer NdcZ { float ndc_z[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Fg { uint fg_w[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Zfc { float zfc[]; };
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    precise float z = ndc_z[i] * 0.5 + 0.5;
+    zfc[i] = (VKR_U8_AT(fg_w, i) != 0u) ? clamp(z, 0.0, 1.0) : 1.0;
+}

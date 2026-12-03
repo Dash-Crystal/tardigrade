@@ -1,0 +1,26 @@
+#version 460
+// dirocc_depth_target.comp -- port of `dirocc_depth_target(zfc)`
+// (stages/13_part.py:370-378): PRODUCER of the offset-80 low-res depth,
+// a point-sampled stride-S copy  zfc[:, ::S, ::S][:, :DIROCC_H, :DIROCC_W].
+// Called at stages/80_render_window.py:2567.
+//
+// Inputs   b0 zfc float32 (B,H,W) contiguous (frag_depth output)
+// Outputs  b1 dep float32 (B,DIROCC_H,DIROCC_W)
+// Push: B,H,W, S = DIROCC_S = max(1,args.dirocc_scale) (=2 in production),
+//       DH = ceil(H/S), DW = ceil(W/S).
+// Dispatch: ceil(B*DH*DW / 256) x 1 x 1.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Zfc { float zfc[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dep { float dep[]; };
+
+layout(push_constant) uniform PC { uint B, H, W, S, DH, DW; } pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.B * pc.DH * pc.DW) return;
+    uint i = t % pc.DW;
+    uint j = (t / pc.DW) % pc.DH;
+    uint b = t / (pc.DW * pc.DH);
+    dep[t] = zfc[(b * pc.H + j * pc.S) * pc.W + i * pc.S];
+}

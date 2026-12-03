@@ -1,0 +1,180 @@
+#version 460
+// gt_baked_probe -- D_BAKED_LIGHTING_FROM_PROBE: ambient-cube irradiance
+// volumes with the shader's soft volume blend.
+//
+// Ports: src/counter_strike_render/stages/72_scope.py:843-1066 (gt_baked_probe,
+// the PROBE_ATLAS/PROBE_T branch, --gt-probe-blend 1, --probe-filter
+// trilinear|nearest), with probe_volume_t (72_scope.py:424-470) and
+// gt_ambient_sh (72_scope.py:788-803) inlined.  Volumes are visited in
+// PROBE_T row order (already sorted on col 14 at load, 72_scope.py:386).
+// The no-probe fallbacks (sample_volume / pure gt_ambient_sh, :896-966)
+// are NOT ported: production passes --probe-npz.
+// occ is identically 0 in torch (:1064, no decoded asset) -> not written;
+// gt_baked.comp writes the zeros when it selects the probe.
+//
+// Per pixel (torch float32 throughout):
+//   p   = stack(w.z, w.x, w.y) / S         -> p * inv_S  (CPU-scalar division is
+//                                            a multiply by float32(1/float32(S))
+//                                            in torch's CUDA div kernel)
+//   ns  = (n.z, n.x, n.y); n2 = ns*ns
+//   for each volume i: t, local (probe_volume_t); live = t > 0 && W <= 0.99
+//     dw  = ((t*t) * ((-2)*t + 3)) * (1 - W)
+//     c   = clamp((local - bmin) / max(bmax - bmin, 1e-6), 0, 1) * size
+//     f   = max(c - 0.5, 0); i0 = floor(f); frac = f - i0; lim = max(size-1, 0)
+//     cube[d] = sum_k (((1*wx)*wy)*wz) * ATLAS[clamp(d*band + int(at.z+iz), 0, D-1),
+//                                            clamp(int(at.y+iy),0,Hh-1),
+//                                            clamp(int(at.x+ix),0,Ww-1)]
+//               with (ix,iy,iz) = min(i0 + off_k, lim), k = 0..7, off = (k&1, k>>1&1, k>>2&1)
+//     acc = sum_ax n2[ax] * (ns[ax] > 0 ? cube[ax] : cube[ax+3])
+//     irr += acc * dw ; W += dw
+//   irr += gt_ambient_sh(normal) * max(1 - W, 0)
+//
+// Buffers (std430, set 0):
+//   binding 0  wpos        float32 (N, 3)  world position, metres (gt["wpos"]; N = B*H*W)
+//   binding 1  normal      float32 (N, 3)  shading normal passed to gt_baked
+//   binding 2  probe_t     float32 (NV, 32) PROBE_T (cols: 6:9 size, 9:12 atlas
+//                          origin, 16:19 edge_fade_dists, 19:22 local bmin,
+//                          22:25 local bmax, 25:28 origin, 28 yaw degrees)
+//   binding 3  probe_rot   float32 (NV, 2)  host-computed per volume:
+//                          (float32(math.cos(a)), float32(math.sin(a))),
+//                          a = float(yaw) * math.pi / 180 (Python double, as torch)
+//   binding 4  atlas       float32 (D, Hh, Ww, 3) PROBE_ATLAS (D = 6 * band)
+//   binding 5  amb_sh      float32 (3, 4)  GT_AMB_SH (zeros on the production path)
+//   binding 6  out_irr     float32 (N, 3)  output irradiance
+//   binding 7  out_w       float32 (N)     output accumulated weight W
+// Push constants (32 B): N, NV, D, Hh, Ww, band (ints), inv_S (float32
+// 1/float32(0.0254)), nearest (int; 0 = trilinear = production).
+// Dispatch: ceil(N / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Wpos { float wpos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ProbeT { float pt[]; };
+layout(std430, set = 0, binding = 3) readonly buffer ProbeRot { float prot[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Atlas { float atlas[]; };
+layout(std430, set = 0, binding = 5) readonly buffer AmbSH { float amb_sh[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer OutIrr { float out_irr[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer OutW { float out_w[]; };
+
+layout(push_constant) uniform PC {
+    int N;
+    int NV;
+    int D;
+    int Hh;
+    int Ww;
+    int band;
+    float inv_S;
+    int nearest;
+} pc;
+
+vec3 atlas_at(int z, int y, int x) {
+    uint e = ((uint(z) * uint(pc.Hh) + uint(y)) * uint(pc.Ww) + uint(x)) * 3u;
+    return vec3(atlas[e], atlas[e + 1u], atlas[e + 2u]);
+}
+
+// _fetch(idx) for one integer corner: the six faces of the ambient cube.
+void fetch6(vec3 at, vec3 idx, out vec3 f[6]) {
+    // `.long()` truncates toward zero; operands are non-negative.
+    int ix = clamp(int(at.x + idx.x), 0, pc.Ww - 1);
+    int iy = clamp(int(at.y + idx.y), 0, pc.Hh - 1);
+    int iz = int(at.z + idx.z);
+    for (int d = 0; d < 6; ++d)
+        f[d] = atlas_at(clamp(d * pc.band + iz, 0, pc.D - 1), iy, ix);
+}
+
+float PT(int i, int c) { return pt[uint(i) * 32u + uint(c)]; }
+vec3 PT3(int i, int c) { return vec3(PT(i, c), PT(i, c + 1), PT(i, c + 2)); }
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(pc.N)) return;
+    vec3 w = vec3(wpos[gid * 3u], wpos[gid * 3u + 1u], wpos[gid * 3u + 2u]);
+    vec3 n = vec3(nrm[gid * 3u], nrm[gid * 3u + 1u], nrm[gid * 3u + 2u]);
+
+    precise vec3 p = vec3(w.z, w.x, w.y) * pc.inv_S;
+    vec3 ns = vec3(n.z, n.x, n.y);
+    precise vec3 n2 = ns * ns;
+
+    precise vec3 irr = vec3(0.0);
+    precise float W = 0.0;
+    for (int i = 0; i < pc.NV; ++i) {
+        // ---- probe_volume_t (72_scope.py:446-470) ----
+        vec3 org = PT3(i, 25);
+        float yaw = PT(i, 28);
+        precise vec3 d = p - org;
+        precise vec3 local = d;
+        if (abs(yaw) > 1e-6) {
+            float ca = prot[uint(i) * 2u], sa = prot[uint(i) * 2u + 1u];
+            precise float lx = d.x * ca + d.y * sa;
+            precise float ly = (-d.x) * sa + d.y * ca;
+            local = vec3(lx, ly, d.z);
+        }
+        vec3 bmin = PT3(i, 19), bmax = PT3(i, 22), fade = PT3(i, 16);
+        bvec3 hard = lessThanEqual(fade, vec3(1e-6));
+        // torch: `1.0 / fade.clamp(min=1e-6)` = reciprocal() * 1.0
+        precise vec3 inv = 1.0 / max(fade, vec3(1e-6));
+        precise vec3 a1s = clamp((local - bmin) * inv, 0.0, 1.0);
+        precise vec3 b1s = clamp((bmax - local) * inv, 0.0, 1.0);
+        vec3 a1h = vec3(greaterThanEqual(local, bmin));
+        vec3 b1h = vec3(lessThanEqual(local, bmax));
+        vec3 a1 = mix(a1s, a1h, hard);
+        vec3 b1 = mix(b1s, b1h, hard);
+        float t = min(min(min(a1.x, a1.y), a1.z), min(min(b1.x, b1.y), b1.z));
+
+        // ---- gt_baked_probe loop body (72_scope.py:997-1058) ----
+        bool live = (t > 0.0) && (W <= 0.99);
+        if (!live) continue;
+        precise float dw = ((t * t) * ((-2.0) * t + 3.0)) * (1.0 - W);
+
+        vec3 size = PT3(i, 6), at = PT3(i, 9);
+        precise vec3 c = clamp((local - bmin) / max(bmax - bmin, vec3(1e-6)),
+                               0.0, 1.0) * size;
+        vec3 cube[6];
+        if (pc.nearest != 0) {
+            // torch.round is half-to-even
+            fetch6(at, max(roundEven(c - 0.5), vec3(0.0)), cube);
+        } else {
+            precise vec3 f = max(c - 0.5, vec3(0.0));
+            vec3 i0 = floor(f);
+            vec3 lim = max(size - 1.0, vec3(0.0));
+            precise vec3 frac = f - i0;
+            for (int q = 0; q < 6; ++q) cube[q] = vec3(0.0);
+            for (int k = 0; k < 8; ++k) {
+                vec3 off = vec3(float(k & 1), float((k >> 1) & 1),
+                                float((k >> 2) & 1));
+                precise float wgt = (off.x > 0.0) ? frac.x : (1.0 - frac.x);
+                wgt = wgt * ((off.y > 0.0) ? frac.y : (1.0 - frac.y));
+                wgt = wgt * ((off.z > 0.0) ? frac.z : (1.0 - frac.z));
+                vec3 tap[6];
+                fetch6(at, min(i0 + off, lim), tap);
+                for (int q = 0; q < 6; ++q) {
+                    precise vec3 acc6 = cube[q] + wgt * tap[q];
+                    cube[q] = acc6;
+                }
+            }
+        }
+        precise vec3 acc = n2.x * (ns.x > 0.0 ? cube[0] : cube[3]);
+        acc = acc + n2.y * (ns.y > 0.0 ? cube[1] : cube[4]);
+        acc = acc + n2.z * (ns.z > 0.0 ? cube[2] : cube[5]);
+        irr = irr + acc * dw;
+        W = W + dw;
+    }
+    // ---- :1060-1063 remainder to the dyn-0 tail, gt_ambient_sh(normal) ----
+    precise float rem = max(1.0 - W, 0.0);
+    precise vec3 sh;
+    for (int ch = 0; ch < 3; ++ch) {
+        // (nh * GT_AMB_SH[c]).sum(-1), nh = (n.x, n.y, n.z, 1); summed
+        // left-to-right here -- see KERNELS.md uncertainty on reduce order.
+        uint b = uint(ch) * 4u;
+        precise float s = n.x * amb_sh[b] + n.y * amb_sh[b + 1u];
+        s = s + n.z * amb_sh[b + 2u];
+        s = s + 1.0 * amb_sh[b + 3u];
+        sh[ch] = s;
+    }
+    precise vec3 o = irr + sh * rem;
+    out_irr[gid * 3u] = o.x;
+    out_irr[gid * 3u + 1u] = o.y;
+    out_irr[gid * 3u + 2u] = o.z;
+    out_w[gid] = W;
+}

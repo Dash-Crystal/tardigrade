@@ -1,0 +1,56 @@
+#version 460
+// gt_bicubic4 -- standalone lightmap-page filter: `_gt_bicubic4` (q=1 B-spline,
+// the direct_light_shadows occlusion filter) or `_gt_tex2d` (single bilinear
+// tap), on any float32 (H, W, C<=4) page.
+//
+// Ports: src/counter_strike_render/stages/72_scope.py:1110-1163 (_gt_bicubic4)
+//        -> shading/environment.py:288-302 (bicubic4) + :196-253, :280-285;
+//        72_scope.py:1074-1107 (_gt_tex2d) + environment.py:131-152 (texel_coord).
+// Production use: GT_LM_OCC (the direct_light_shadows page, 72_scope.py:1186-
+// 1244) at q=1 with --gt-lm-bicubic on (72_scope.py:1376-1378); gt_baked.comp
+// inlines the same helpers.  Also the filter gen_lm_direction (72_scope.py:1281)
+// uses for --lmg-lm-direction at q=1 (inactive in production: no such page).
+// This kernel exists for unit parity of the filter alone.
+//
+// Buffers (std430, set 0):
+//   binding 0  page   float32 (H, W, C) contiguous, C in 1..4
+//   binding 1  uv     float32 (N, 2)    (u, v), already clamped by the caller
+//                     (render_window clamps lm uv to [0,1] at 80_render_window.py:2438-2439)
+//   binding 2  out    float32 (N, C)
+// Push constants (32 B): N, H, W, C, bicubic (1 = _gt_bicubic4, 0 = _gt_tex2d),
+//   pad, texel (vec2: float32 of Python 1.0/W, 1.0/H).
+// Dispatch: ceil(N / 256) x 1 x 1.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Page { float page[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UV { float uvs[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform PC {
+    int N;
+    int H;
+    int W;
+    int C;
+    int bicubic;
+    int pad0;
+    vec2 texel;
+} pc;
+
+#include "common/lm_bicubic.glsl"
+
+vec4 lm_fetch(int pg, int x, int y) {
+    uint e = (uint(y) * uint(pc.W) + uint(x)) * uint(pc.C);
+    vec4 r = vec4(0.0);
+    for (int c = 0; c < pc.C; ++c) r[c] = page[e + uint(c)];
+    return r;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(pc.N)) return;
+    vec2 uv = vec2(uvs[gid * 2u], uvs[gid * 2u + 1u]);
+    vec4 r = (pc.bicubic != 0) ? lm_bicubic4(0, uv, pc.texel, pc.W, pc.H)
+                               : lm_tex2d(0, uv.x, uv.y, pc.W, pc.H);
+    for (int c = 0; c < pc.C; ++c) outv[gid * uint(pc.C) + uint(c)] = r[c];
+}

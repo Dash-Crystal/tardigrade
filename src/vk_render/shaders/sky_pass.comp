@@ -1,0 +1,165 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+// sky_pass.comp -- the #48 far-plane sky draw and its composite.
+//
+// Ports stages/45_sky.py:6-48 `sky_pass` with its sub-functions inlined:
+//   passes/lighting.py:277 `sky_zrot`, :297 `cube_face_uv`,
+//   stages/07_part.py:427 `sky_cube_sample` (texel-centre bilinear, CLAMP
+//   per face, no cross-face filtering),
+// and its call site stages/40_post_chain.py:853-866:
+//   rgb = where(~fg_f, sky_pass(SKY_MVP, H, W), rgb)
+// which runs AFTER `rgb.flip(1)` (:851), i.e. in TOP-DOWN row order.
+// SKY_CUBE is non-None in production (args.sky_cube 'auto' finds the
+// <pack>.sky_cube.npz sidecar); --fog is off so :867 is skipped.
+// SKY_LEVEL: stages/07_part.py:261 (1.6, de_inferno read value).
+//
+// Per pixel (row h top-down, column w):
+//   ny[h] = torch.linspace(1, -1, H)[h]; nx[w] = torch.linspace(-1, 1, W)[w]
+//     -- ENDPOINT grid (row 0 is exactly ndc +1), NOT pixel centres.
+//   p0 = inv @ (nx, ny, 0, 1); p1 = inv @ (nx, ny, 1, 1)
+//   p  = p.xyz / max(p.w, 1e-12)
+//   d  = normalize(p1 - p0, eps=1e-12)
+//   d  = sky_zrot(d, 115 deg): (x*c - z*s, y, x*s + z*c)
+//   (face,u,v) = cube_face_uv(d);  x = clamp(u*N-0.5, 0, N-1) ...
+//   sky = bilinear(SKY_CUBE[face]) * SKY_LEVEL
+//
+// Buffers (set 0):
+//   b0 inv    float32 (B,4,4)    torch.linalg.inv(SKY_MVP[:B].float()),
+//                                row-major (inv[b,i,j] at b*16+i*4+j),
+//                                computed by Python (column-vector mvp)
+//   b1 cube   float32 (6,N,N,3)  SKY_CUBE
+//   b2 fg_f   uint8   (B,H,W)    fg.flip(1)  (torch bool)
+//   b3 rgb    float32 (B,H,W,3)  IN/OUT, already flipped (top-down)
+// Push: B, H, W, N, cos_z, sin_z (float32 of math.cos/sin(115 deg)),
+//       sky_level, write_all (1 = write sky to EVERY pixel, i.e. emit the
+//       bare sky_pass() output for parity; 0 = production composite).
+// Dispatch: ceil(B*H*W/256).
+#include "common/fmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Inv { float inv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Cube { float cube[]; };
+layout(std430, set = 0, binding = 2) readonly buffer FgF { uint8_t fg_f[]; };
+layout(std430, set = 0, binding = 3) buffer Rgb { float rgb[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint H;
+    uint W;
+    int N;
+    float cos_z;
+    float sin_z;
+    float sky_level;
+    uint write_all;
+} pc;
+
+// torch.linspace(start, end, steps)[i] on CUDA (ATen RangeFactories.cu):
+//   step = (end - start) / (steps - 1)
+//   i <  steps/2 : start + step*i
+//   i >= steps/2 : end - step*(steps - i - 1)
+// nvcc contracts both into an FMA (assumed; see KERNELS.md).
+float linspace_at(float start, float end, uint steps, uint i) {
+    if (steps == 1u) return start;
+    float step = div_rn(end - start, float(steps - 1u));   // host float32 divide
+    uint halfway = steps / 2u;
+    if (i < halfway) return fma(step, float(i), start);
+    return fma(-step, float(steps - i - 1u), end);
+}
+
+vec4 mat_vec(uint b, vec4 v) {
+    // einsum("bij,hwj->bhwi") -> cuBLAS sgemm, K = 4; sequential FMA chain
+    // assumed (KERNELS.md).
+    vec4 o;
+    for (int i = 0; i < 4; ++i) {
+        uint r = b * 16u + uint(i) * 4u;
+        precise float acc = inv[r + 0u] * v.x;
+        acc = fma(inv[r + 1u], v.y, acc);
+        acc = fma(inv[r + 2u], v.z, acc);
+        acc = fma(inv[r + 3u], v.w, acc);
+        o[i] = acc;
+    }
+    return o;
+}
+
+vec3 cube_texel(int face, int y, int x) {
+    uint o = ((uint(face) * uint(pc.N) + uint(y)) * uint(pc.N) + uint(x)) * 3u;
+    return vec3(cube[o], cube[o + 1u], cube[o + 2u]);
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    uint npix = pc.B * pc.H * pc.W;
+    if (p >= npix) return;
+    if (pc.write_all == 0u && uint(fg_f[p]) != 0u) return;
+    uint w = p % pc.W;
+    uint h = (p / pc.W) % pc.H;
+    uint b = p / (pc.W * pc.H);
+
+    float gy = linspace_at(1.0, -1.0, pc.H, h);
+    float gx = linspace_at(-1.0, 1.0, pc.W, w);
+    vec4 q0 = mat_vec(b, vec4(gx, gy, 0.0, 1.0));
+    vec4 q1 = mat_vec(b, vec4(gx, gy, 1.0, 1.0));
+    vec3 p0 = div_rn(q0.xyz, max(q0.w, 1e-12));     // tensor/tensor: IEEE
+    vec3 p1 = div_rn(q1.xyz, max(q1.w, 1e-12));
+    precise vec3 dd = p1 - p0;
+    // F.normalize: x / max(||x||_2, eps); norm reduce = fma-accumulated
+    precise float ss = fma(dd.z, dd.z, fma(dd.y, dd.y, dd.x * dd.x));
+    float nrm = max(sqrt(ss), 1e-12);
+    vec3 d = div_rn(dd, nrm);
+
+    // sky_zrot (passes/lighting.py:277-294)
+    precise float rx = d.x * pc.cos_z - d.z * pc.sin_z;
+    precise float rz = d.x * pc.sin_z + d.z * pc.cos_z;
+    float ry = d.y;
+
+    // cube_face_uv (passes/lighting.py:297-345)
+    float sx = -rz, sy = -rx, sz = ry;
+    float ax = abs(sx), ay = abs(sy), az = abs(sz);
+    bool xmaj = (ax >= ay) && (ax >= az);
+    bool ymaj = !xmaj && (ay >= az);
+    int face;
+    float ma, u, v;
+    if (xmaj) {
+        face = (sx > 0.0) ? 0 : 1;
+        ma = ax;
+        u = (sx > 0.0) ? -sz : sz;
+        v = -sy;
+    } else if (ymaj) {
+        face = (sy > 0.0) ? 2 : 3;
+        ma = ay;
+        u = sx;
+        v = (sy > 0.0) ? sz : -sz;
+    } else {
+        face = (sz > 0.0) ? 4 : 5;
+        ma = az;
+        u = (sz > 0.0) ? sx : -sx;
+        v = -sy;
+    }
+    if (ma < 1e-8) ma = ma + 1e-8;
+    precise float uu = div_rn(u, ma) * 0.5 + 0.5;
+    precise float vv = div_rn(v, ma) * 0.5 + 0.5;
+
+    // sky_cube_sample (stages/07_part.py:427-458)
+    float Nf = float(pc.N);
+    precise float xs = uu * Nf - 0.5;
+    precise float ys = vv * Nf - 0.5;
+    float x = clamp(xs, 0.0, Nf - 1.0);
+    float y = clamp(ys, 0.0, Nf - 1.0);
+    int x0 = int(floor(x)), y0 = int(floor(y));
+    int x1 = min(x0 + 1, pc.N - 1), y1 = min(y0 + 1, pc.N - 1);
+    float fx = x - float(x0);
+    float fy = y - float(y0);
+    vec3 c00 = cube_texel(face, y0, x0);
+    vec3 c01 = cube_texel(face, y0, x1);
+    vec3 c10 = cube_texel(face, y1, x0);
+    vec3 c11 = cube_texel(face, y1, x1);
+    precise vec3 top = c00 * (1.0 - fx) + c01 * fx;
+    precise vec3 bot = c10 * (1.0 - fx) + c11 * fx;
+    precise vec3 s = (top * (1.0 - fy) + bot * fy) * pc.sky_level;
+
+    rgb[3u * p + 0u] = s.x;
+    rgb[3u * p + 1u] = s.y;
+    rgb[3u * p + 2u] = s.z;
+}
