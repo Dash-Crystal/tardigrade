@@ -71,7 +71,11 @@ TRAILER = 0xFFEEDD00
  ARRAY_TYPED, INT32, UINT32, BOOLEAN_TRUE, BOOLEAN_FALSE, INT64_ZERO,
  INT64_ONE, DOUBLE_ZERO, DOUBLE_ONE, FLOAT, INT16, UINT16, UNKNOWN_22,
  INT32_AS_BYTE, ARRAY_TYPE_BYTE_LENGTH,
- ARRAY_TYPE_AUXILIARY_BUFFER) = range(1, 26)
+ ARRAY_TYPE_AUXILIARY_BUFFER, UINT32_ZERO, UINT32_ONE) = range(1, 28)
+# 26/27 (UINT32_ZERO / UINT32_ONE) are payload-free constants like
+# INT64_ZERO/ONE. First met in CS2 build 2000951 (weapon_c4, weapon_rif_aug,
+# weapon_pist_revolver .vmdl_c); semantics READ from ValveResourceFormat's
+# BinaryKV3.NodeType.cs / BinaryKV3.cs (`return 0U` / `return 1U`).
 
 
 class Kv3Error(Exception):
@@ -259,6 +263,10 @@ def _read_value(ctx, t):
     if t == INT64_ZERO:
         return 0
     if t == INT64_ONE:
+        return 1
+    if t == UINT32_ZERO:
+        return 0
+    if t == UINT32_ONE:
         return 1
     if t == DOUBLE_ZERO:
         return 0.0
