@@ -1,5 +1,8 @@
 #version 460
-// vkr raster resolve: triangle-id image -> nvdiffrast rast output (u, v, z/w, id+1).
+// vkr raster resolve: winner per pixel -> nvdiffrast rast output (u, v, z/w, id+1).
+// mode 0: binding 0 = triangle id + 1 per pixel (hardware-depth path, snap = 0);
+// mode 1: binding 0 = 64-bit keys of the cudaraster-exact path (raster_cr.frag), read as
+//         (lo, hi) uint pairs: lo == 0xFFFFFFFF -> uncovered, else id = 0xFFFFFFFE - lo + 1.
 // Port of RasterizeCudaFwdShaderKernel, nvdiffrast csrc/common/rasterize.cu:15-94
 // (nvdiffrast 0.4.0). Same expression order; fma() placed where nvcc contracts.
 // Wave 2 (vk-val-geom): CUDA `1.f/x` and `z/w` are IEEE divisions
@@ -17,6 +20,7 @@ layout(std430, binding = 3) writeonly buffer Out { vec4 outv[]; };
 layout(push_constant) uniform PC {
     uint B, H, W, V, T;
     float xs, xo, ys, yo;
+    uint mode;
 } pc;
 
 float saturate_cuda(float x) { return x > 0.0 ? min(x, 1.0) : 0.0; }  // NaN -> 0
@@ -34,7 +38,13 @@ void main() {
     uint py = (idx / pc.W) % pc.H;
     uint pz = idx / (pc.W * pc.H);
 
-    uint t = ids[idx];
+    uint t;
+    if (pc.mode == 0u) {
+        t = ids[idx];
+    } else {
+        uint lo = ids[2u * idx];
+        t = (lo == 0xFFFFFFFFu) ? 0u : (0xFFFFFFFEu - lo) + 1u;
+    }
     if (t == 0u || t > pc.T) { outv[idx] = vec4(0.0); return; }
     int triIdx = int(t) - 1;
     int vi0 = tri[triIdx * 3 + 0];

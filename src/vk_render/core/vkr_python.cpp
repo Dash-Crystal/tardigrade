@@ -52,6 +52,7 @@ NB_MODULE(_vkr, m) {
              "kernel"_a, "gx"_a, "gy"_a, "gz"_a, "buffers"_a, "push"_a)
         .def("rasterize", &vkr::Context::rasterize, "pos"_a, "tri"_a, "B"_a, "V"_a, "T"_a,
              "H"_a, "W"_a, "snap"_a = 1)
+        .def("raster_overflow", &vkr::Context::raster_overflow)
         .def("begin_batch", &vkr::Context::begin_batch)
         .def("end_batch", &vkr::Context::end_batch)
         .def_prop_ro("in_batch", &vkr::Context::in_batch)
