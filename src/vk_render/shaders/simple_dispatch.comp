@@ -276,9 +276,9 @@ void main() {
         precise float refr2b = E2(m, 8) * hr2b + pc.refract2 * (1.0 - hr2b); // :196-197
         precise vec3 cd = v + vec3(nts.x, nts.y, 0.0) * refr2b;
         vec3 cdir = nrm_t(cd);                                       // :198-200
-        // atan2 / acos: CUDA atan2f / acosf vs GLSL atan / acos (KERNELS.md)
-        precise float cu = atan(cdir.y, -cdir.x) * 0.15915493667125701904296875 + 0.5;
-        precise float cv = acos(clamp(cdir.z, -1.0, 1.0)) * 0.3183098733425140380859375;
+        // atan2 / acos: CUDA atan2f / acosf ports (common/tmath.glsl)
+        precise float cu = atan2f_cuda(cdir.y, -cdir.x) * 0.15915493667125701904296875 + 0.5;
+        precise float cv = acosf_cuda(clamp(cdir.z, -1.0, 1.0)) * 0.3183098733425140380859375;
         vec3 cube = sample_fam(vec2(cu, cv), TSLOT(5, m)).rgb;       // :205
         precise vec3 cube2 = cube * cube_on + (1.0 - cube_on);       // :206
         vec3 L2EM = vec3(l2em[3*m], l2em[3*m+1], l2em[3*m+2]);

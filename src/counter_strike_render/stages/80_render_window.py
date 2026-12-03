@@ -664,6 +664,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                                           rast_o, local[m_op])
                 nrm = _nrm(n_geo)
                 n_geo_o = nrm
+                if AOV_ON:
+                    _aov("n_geo_raw", n_geo)
                 # The layer-2 normal blends on the SAME weight the colour
                 # did, height blend included -- otherwise the bump and the
                 # albedo disagree about where the transition is.
@@ -736,12 +738,18 @@ def render_window(mvp, eye, fwd, tsec=None):
                             n_geo, tan4,
                             torch.cat([_ts * 0.5 + 0.5, nmap[..., 3:]], dim=-1))
                 _normal_map_effect_check(nrm, n_geo, fg_o)
+                if AOV_ON:
+                    for _an, _av in (("nmap", nmap), ("ref_rough", ref_rough),
+                                     ("nrm_nm", nrm)):
+                        _aov(_an, _av)
                 if not args.vertex_normals:
                     nrm = nrm_o
                 if (args.specular or args.emissive or args.fog
                         or args.vmat_ao or args.transmissive or args.parallax3):
                     wpos_o, _ = dr.interpolate(VS_VPOS[used][None].contiguous(),
                                                rast_o, local[m_op])
+                    if AOV_ON:
+                        _aov("wpos_o", wpos_o)
                 # --- shader families, opaque class -------------------------
                 if FAMILY:
                     x_o = MAT_EXT2[mid_o]
@@ -947,6 +955,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                     alb = torch.cat([rgb_f, alb[..., 3:]], dim=-1)
                 if args.specular:
                     view_o = _nrm(eye[c0:c1].view(-1, 1, 1, 3) - wpos_o)
+                    if AOV_ON:
+                        _aov("view_o", view_o)
                     if args.rough_remap:
                         pass   # applied below, after rough is resolved
                     if ref_rough is not None:
@@ -1079,6 +1089,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                     # supplies the term; it does not re-site it.
                     ao_o = sample_pages(AO_PAGES, AO_EDGE, uv_o,
                                         MAT_AO[mid_o])[..., 0]
+                    if AOV_ON:
+                        _aov("ao_page", ao_o)
                     _gt_value("surface.ao_page", ao_o, identity=1.0,
                               note="mat_ao_pages .x -- csgo_environment_ps"
                                    ".glsl:1230/:1588-1592, multiplied into "
@@ -1274,12 +1286,22 @@ def render_window(mvp, eye, fwd, tsec=None):
                          torch.full_like(alb[..., :1], 128.0 / 255.0),
                          torch.full_like(alb[..., :1], 1.0),
                          torch.full_like(alb[..., :1], 1.0)], dim=-1)
+                    if AOV_ON:
+                        for _an, _av in (("sd_fam_pix", fam_pix), ("sd_alb_in", alb),
+                                         ("sd_rough_in", rough), ("sd_metal_in", metal),
+                                         ("sd_ao_in", ao_o), ("tan4_o", tan4)):
+                            _aov(_an, _av)
                     _rgb_s, rough, metal, ao_o, emis = simple_dispatch(
                         fam_pix, alb[..., :3], rough, metal, ao_o, emis,
                         MAT_EXT2[mid_o], mid_o, uv_o, uv2_o, vc_o, _nm,
                         n_geo, tan4, wpos_o,
                         eye[c0:c1].view(-1, 1, 1, 3), MAT_UVSCALE[mid_o])
                     alb = torch.cat([_rgb_s, alb[..., 3:]], dim=-1)
+                    if AOV_ON:
+                        for _an, _av in (("sd_alb", alb), ("sd_rough", rough),
+                                         ("sd_metal", metal), ("sd_ao", ao_o),
+                                         ("sd_emis", emis)):
+                            _aov(_an, _av)
                 if args.transmissive:
                     trans_o = transmissive_term(uv_o, mid_o, e_o, alb, tapsA_o,
                                                 vc_o)
@@ -1752,6 +1774,13 @@ def render_window(mvp, eye, fwd, tsec=None):
                             float(tsec[c0]) if tsec is not None else 0.0)
                         rgb_b = rgb_b * (1 - on.unsqueeze(-1)) \
                             + t_rgb * on.unsqueeze(-1)
+                    if AOV_ON:
+                        for _an, _av in (("fx_wpos", wp_e), ("fx_zl", _zl),
+                                         ("fx_alb_b", alb_b), ("blend_nrm_b", nrm_b),
+                                         ("blend_vcb", vcb), ("fx_rgb", e_rgb),
+                                         ("fx_a", e_a), ("fx_rgb_b", rgb_b),
+                                         ("fx_a_raw", a_raw)):
+                            _aov(_an, _av)
                     SF_REACH["effects"][0] += float(((on > 0.5) & fg_b).sum())
                     SF_REACH["effects"][1] += float(fg_b.sum())
                 # === NON-WORLD FAMILIES, blend class ==================
@@ -1859,6 +1888,12 @@ def render_window(mvp, eye, fwd, tsec=None):
                     rgb_b = rgb_b * (1 - on.unsqueeze(-1)) \
                         + w_rgb * on.unsqueeze(-1)
                     a_raw = a_raw * (1 - on) + w_a * on
+                    if AOV_ON:
+                        for _an, _av in (("wf_wpos", wp_w), ("wf_scene", alb[..., :3]),
+                                         ("wf_scene_z", _frag_depth(depth, fg)),
+                                         ("wf_rgb", w_rgb), ("wf_a", w_a),
+                                         ("wf_rgb_b", rgb_b), ("wf_a_raw", a_raw)):
+                            _aov(_an, _av)
                     WATER_REACH[0] += float(on.sum())
                     WATER_REACH[1] += float(on.numel())
                 if args.overlay_blend:
@@ -3117,6 +3152,15 @@ def render_window(mvp, eye, fwd, tsec=None):
             _sft = float(tsec[c0]) if tsec is not None else 0.0
             _sfrgb = alb[..., :3]
             _sfa = alb[..., 3]
+            if AOV_ON:
+                for _an, _av in (("sfam_wpos", _sfwp), ("sfam_alb_in", alb),
+                                 ("sfam_unlit_in", unlit_o), ("sfam_nrm", nrm),
+                                 ("sfam_nmap", nmap), ("sfam_tan4", tan4),
+                                 ("sfam_ngeo", n_geo_o), ("sfam_view", view_o),
+                                 ("sfam_indirect", indirect),
+                                 ("sfam_dirocc", dirocc_o), ("sfam_ss88", ss88_o),
+                                 ("sfam_vc", vc_o), ("sfam_uv2", uv2_o)):
+                    _aov(_an, _av)
             if args.sf_black_unlit and FAM_BLACK_UNLIT >= 0:
                 b_rgb, b_a = sf_black_unlit_shade(
                     _sfwp, _sfeye, _e2(_sfx, "sf_bu_fog_enabled"))
@@ -3200,6 +3244,9 @@ def render_window(mvp, eye, fwd, tsec=None):
                 SF_REACH["vertexlit"][0] += float((_on & fg).sum())
                 SF_REACH["vertexlit"][1] += float(fg.sum())
             alb = torch.cat([_sfrgb, _sfa.unsqueeze(-1)], dim=-1)
+            if AOV_ON:
+                _aov("sfam_alb", alb)
+                _aov("sfam_unlit", unlit_o)
         # ============================================================
         # FAM_PROJECTED_DECALS / FAM_SPRITECARD -- the two non-world
         # families. Built HERE because this is the first point at which

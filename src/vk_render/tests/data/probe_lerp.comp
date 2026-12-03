@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Diagnostic probe (not built by CMake): torch.lerp contraction variants.
+#include "common/tmath.glsl"
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(std430, set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint op; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float s = a[i], e = b[i], t = w[i], r;
+    precise float d = e - s;
+    if (pc.op == 0u) r = lerp_t(s, e, t);
+    else if (pc.op == 1u) {                       // uncontracted both arms
+        precise float u = (abs(t) < 0.5) ? s + t * d : e - d * (1.0 - t);
+        r = u;
+    } else if (pc.op == 2u) {                     // fma low arm, uncontracted high arm
+        precise float omw = 1.0 - t;
+        precise float hi = e - d * omw;
+        r = (abs(t) < 0.5) ? fma(t, d, s) : hi;
+    } else {                                      // uncontracted low, fma high
+        precise float lo = s + t * d;
+        precise float omw = 1.0 - t;
+        r = (abs(t) < 0.5) ? lo : fma(-d, omw, e);
+    }
+    o[i] = r;
+}
