@@ -23,12 +23,14 @@
 //    "static 531 dyn 4"): spec_direct, spec_indirect, detail, tint_mask
 //    ON, the rest OFF; fog is always True; additive OFF.  Arms ported:
 //    detail, tint_mask (both values), spec_indirect, spec_direct,
-//    translucent, alpha_test, fog (non-additive).  NOT ported:
-//    S_DECAL_TEXTURE (:158-164), S_SELF_ILLUM (:222-234), S_ADDITIVE_BLEND
-//    fog (:258-276), the `tan4 is None` frame (:79-80), --sf-tools-vis,
+//    translucent, alpha_test, fog (non-additive), S_DECAL_TEXTURE
+//    (:156-164) and S_SELF_ILLUM (:221-234) -- the last two added for
+//    de_dust2, whose mudbrick/crate materials carry a multiply-mode decal
+//    and whose combo enables self_illum.  NOT ported: S_ADDITIVE_BLEND fog
+//    (:258-276), the `tan4 is None` frame (:79-80), --sf-tools-vis,
 //    D_OPAQUE_FADE (:3039-3044) -- HOST MUST REFUSE TO DISPATCH if
-//    SF_COMBO["vertexlit"] enables decal / self_illum / additive /
-//    opaque_fade, or sf_tools_vis != 0.
+//    SF_COMBO["vertexlit"] enables additive / opaque_fade, or
+//    sf_tools_vis != 0.
 //    CUBE is None (no --ibl-cube) -> env = ambient (:192); the dominant
 //    direction `d` (:186-187) then feeds nothing and is not evaluated.
 //  * the composite           stages/80_render_window.py:3045-3053
@@ -48,15 +50,20 @@
 //   b2  mid      int32   (B,H,W)    mid_op
 //   b3  mat_fam  int32   (M,)       MAT_FAM
 //   b4  ext2     float32 (M,NC)     MAT_EXT2
-//   b5  cols     int32   (17,)      EXT2[k] for k in:
+//   b5  cols     int32   (28,)      EXT2[k] for k in:
 //        0 sf_vl_ao_scale 1 sf_vl_has_ao 2 sf_vl_has_metal
 //        3 sf_vl_detail_to_full 4 sf_vl_detail_blend 5 sf_vl_detail
 //        6 sf_vl_has_detmask 7 sf_vl_has_tintmask 8 sf_vl_tintmask_bias
 //        9 sf_vl_tint_mask 10 sf_vl_reflectance 11 sf_vl_spec_indirect
 //        12 sf_vl_spec_direct 13 sf_vl_translucent 14 sf_vl_opacity_scale
 //        15 sf_vl_alpha_test 16 sf_vl_fog_enabled
-//   b6  ttab     int32   (5,M)      rows: T_SF_VLTINT, T_SF_VLAO,
-//                                   T_SF_VLMETAL, T_DETAIL, T_SF_VLDETMASK
+//        17 sf_vl_decal_mode 18 sf_vl_has_decal 19 sf_vl_decal
+//        20 sf_vl_si_scroll_u 21 sf_vl_si_scroll_v 22 sf_vl_si_tint_r
+//        23 sf_vl_si_tint_g 24 sf_vl_si_tint_b 25 sf_vl_has_selfillum
+//        26 sf_vl_self_illum 27 sf_vl_si_albedo
+//   b6  ttab     int32   (7,M)      rows: T_SF_VLTINT, T_SF_VLAO,
+//                                   T_SF_VLMETAL, T_DETAIL, T_SF_VLDETMASK,
+//                                   T_DECAL, T_SF_VLSELFILLUM
 //   b7  famtex   uint32  (L,TF,TF)  FAMTEX uint8 (L,TF,TF,4) as RGBA words
 //   b8  alb_src  float32 (B,H,W,4)  `alb` before the SFAM block
 //   b9  nmap     float32 (B,H,W,4)
@@ -73,12 +80,15 @@
 //   b20 fogcb    float32 (26,)      common/sf_fog.glsl
 //   b21 alb      float32 (B,H,W,4)  IN/OUT (_sfrgb/_sfa)
 //   b22 unlit    float32 (B,H,W)    IN/OUT
-// Push (84 B): npix, hw, W, ncol, nmat, TF, fam_vertexlit,
+// Push (88 B): npix, hw, W, ncol, nmat, TF, fam_vertexlit,
 //   flags (bit0 has_indirect, bit1 has_dirocc, bit2 has_ss88,
 //          bit3 SC.detail, bit4 SC.tint_mask, bit5 SC.spec_indirect,
-//          bit6 SC.spec_direct, bit7 SC.translucent, bit8 SC.alpha_test),
+//          bit6 SC.spec_direct, bit7 SC.translucent, bit8 SC.alpha_test,
+//          bit9 SC.decal, bit10 SC.self_illum),
 //   invS = float32(1)/float32(0.0254), sun_dir xyz, SUN_COLOR rgb,
-//   AMBIENT_GROUND rgb, AMBIENT_SKY rgb (both zero on de_inferno).
+//   AMBIENT_GROUND rgb, AMBIENT_SKY rgb (both zero on de_inferno),
+//   tsec = the chunk's `_sft` (float(tsec[c0]), 80_render_window.py:3167;
+//   0.0 when tsec is None) -- the self-illum scroll time.
 // Dispatch: ceil(npix/256) x 1 x 1.  Bottom-up (pre-flip) layout.
 #include "common/sf_fog.glsl"
 #include "common/sample_u8.glsl"
@@ -123,6 +133,7 @@ layout(push_constant) uniform PC {
     float scr, scg, scb;
     float agr, agg, agb;
     float asr, asg, asb;
+    float tsec;
 } pc;
 
 VKR_DEFINE_SAMPLE_U8(sample_fam, famtex, pc.TF)
@@ -179,6 +190,7 @@ void main() {
     bool sc_detail = (pc.flags & 8u) != 0u, sc_tint = (pc.flags & 16u) != 0u;
     bool sc_si = (pc.flags & 32u) != 0u, sc_sd = (pc.flags & 64u) != 0u;
     bool sc_tl = (pc.flags & 128u) != 0u, sc_at = (pc.flags & 256u) != 0u;
+    bool sc_dec = (pc.flags & 512u) != 0u, sc_sil = (pc.flags & 1024u) != 0u;
 
     vec3 sun_dir = vec3(pc.sdx, pc.sdy, pc.sdz);
     vec3 sun_col = vec3(pc.scr, pc.scg, pc.scb);
@@ -247,6 +259,19 @@ void main() {
         precise vec3 al2 = al * vc.rgb;
         al = al2;
     }
+    // ---- :156-164 S_DECAL_TEXTURE: mode 0 alpha-over, else MULTIPLY ----
+    // (A decal with no decoded texels never gets here with a live gate:
+    // 05_part.py's missing-decal guard clears sf_vl_has_decal in MAT_EXT2
+    // for any material whose decal page is an all-zero sentinel.)
+    if (sc_dec) {
+        vec4 dec = sample_fam(uvp, TT(5));
+        precise vec3 over = dec.rgb * dec.a + al * (1.0 - dec.a);
+        precise vec3 mult = al * dec.rgb;
+        vec3 sel = (E2(17) < 0.5) ? over : mult;
+        precise float h = E2(18) * E2(19);
+        precise vec3 al2 = al + (sel - al) * h;
+        al = al2;
+    }
     precise vec3 dalb = al * (1.0 - metal);                        // :165
     precise float doao = dov * ao2;
     precise vec3 rgb = (diff + irr * doao) * dalb;                 // :166
@@ -282,6 +307,17 @@ void main() {
         float qq = div_rn(dgg, den2);
         precise vec3 spec = (((f0 * qq) * ndl) * sun_col) * sunvis;
         precise vec3 r2 = rgb + spec * E2(12);
+        rgb = r2;
+    }
+    // ---- :221-234 S_SELF_ILLUM ----------------------------------------
+    if (sc_sil) {
+        precise vec2 suv0 = uvp + vec2(E2(20), E2(21)) * pc.tsec;
+        precise vec2 suv = (suv0 - floor(suv0)) + floor(uvp);     // :262
+        precise vec3 si0 = sample_fam(suv, TT(6)).rgb * vec3(E2(22), E2(23), E2(24));
+        precise float g = E2(25) * E2(26);
+        precise vec3 si = si0 * g;
+        float k = E2(27);
+        precise vec3 r2 = rgb + (si + (si * al - si) * k);          // :_15733
         rgb = r2;
     }
 

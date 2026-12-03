@@ -43,7 +43,11 @@ static const std::vector<std::string> VERTEXLIT_COLS = {
     "sf_vl_detail_blend", "sf_vl_detail", "sf_vl_has_detmask", "sf_vl_has_tintmask",
     "sf_vl_tintmask_bias", "sf_vl_tint_mask", "sf_vl_reflectance", "sf_vl_spec_indirect",
     "sf_vl_spec_direct", "sf_vl_translucent", "sf_vl_opacity_scale", "sf_vl_alpha_test",
-    "sf_vl_fog_enabled"};
+    "sf_vl_fog_enabled",
+    // S_DECAL_TEXTURE / S_SELF_ILLUM (ported for de_dust2)
+    "sf_vl_decal_mode", "sf_vl_has_decal", "sf_vl_decal", "sf_vl_si_scroll_u",
+    "sf_vl_si_scroll_v", "sf_vl_si_tint_r", "sf_vl_si_tint_g", "sf_vl_si_tint_b",
+    "sf_vl_has_selfillum", "sf_vl_self_illum", "sf_vl_si_albedo"};
 static const std::vector<std::string> BLACK_UNLIT_COLS = {"sf_bu_fog_enabled"};
 
 // _water_cols(): the K_* key order parsed from the shader source
@@ -155,7 +159,7 @@ static void refuse_sf(Renderer& R, const std::string& fam) {
         throw std::runtime_error("REFUSED: vk families do not port --sf-tools-vis");
     if (fam == "vertexlit") {
         json c = sf_combo(R, "vertexlit");
-        for (auto k : {"decal", "self_illum", "additive", "opaque_fade"})
+        for (auto k : {"additive", "opaque_fade"})
             if (cb(c, k)) throw std::runtime_error(std::string("REFUSED: sf_vertexlit_shade does not port ") + k);
     }
 }
@@ -403,17 +407,24 @@ static void pass_sfam(Renderer& R, St& st) {
         uint32_t flags = (ind ? 1 : 0) | (dro ? 2 : 0) | (ss ? 4 : 0) | (cb(c, "detail") ? 8 : 0) |
                          (cb(c, "tint_mask") ? 16 : 0) | (cb(c, "spec_indirect") ? 32 : 0) |
                          (cb(c, "spec_direct") ? 64 : 0) | (cb(c, "translucent") ? 128 : 0) |
-                         (cb(c, "alpha_test") ? 256 : 0);
+                         (cb(c, "alpha_test") ? 256 : 0) |
+                         ((cb(c, "decal") && R.has_stat("T_DECAL")) ? 512 : 0) |
+                         (cb(c, "self_illum") ? 1024 : 0);
+        // torch's `_sft` = float(tsec[c0]): one float per chunk, its first frame
+        float sft = 0.f;
+        if (st.h.count("tsec")) sft = st.h.at("tsec").f32()[0];
         Tensor d = R.dummy();
         auto sd = v3(R, "sun_dir"), sc = v3(R, "SUN_COLOR"), ag = v3(R, "AMBIENT_GROUND"), as = v3(R, "AMBIENT_SKY");
         Push p;
         p.u(N).u(uint64_t(H) * W).u(W).u(ncol(R)).u(nmat(R)).u(tf_edge(R))
             .i(fam_id(R, "FAM_VERTEXLIT", "csgo_vertexlitgeneric.vfx")).u(flags).f(inv_s(R));
         for (auto* v : {&sd, &sc, &ag, &as}) p.f((*v)[0]).f((*v)[1]).f((*v)[2]);
+        p.f(sft);
         R.run("sf_vertexlit_shade", groups(N),
               {st.need("uv_o", who), st.need("uv2_o", who), mid, R.stat("MAT_FAM"), R.stat("MAT_EXT2"),
                cols_buf(R, "vertexlit", VERTEXLIT_COLS),
-               ttab_buf(R, {"T_SF_VLTINT", "T_SF_VLAO", "T_SF_VLMETAL", "T_DETAIL", "T_SF_VLDETMASK"}),
+               ttab_buf(R, {"T_SF_VLTINT", "T_SF_VLAO", "T_SF_VLMETAL", "T_DETAIL", "T_SF_VLDETMASK",
+                            "T_DECAL", "T_SF_VLSELFILLUM"}),
                famtex(R), alb_src, st.need("nmap", who), wpos, eye, st.need("n_geo", who),
                st.need("tan4", who), st.need("vc_o", who), ind ? ind : d, dro ? dro : d, ss ? ss : d,
                st.need("nrm", who), st.need("view", who), fogcb(R), alb, unlit},
