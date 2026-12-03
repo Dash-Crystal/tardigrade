@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Diagnostic probe (not built by CMake): GLSL transcendentals on NVIDIA and
+// the common/tmath.glsl CUDA ports, vs torch on CUDA (tests/data/probe_trans.py).
+#include "common/tmath.glsl"
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint op; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float x = a[i], y = b[i], r;
+    if (pc.op == 0u) r = sin(x);
+    else if (pc.op == 1u) r = cos(x);
+    else if (pc.op == 2u) r = exp(x);
+    else if (pc.op == 3u) r = exp2(x);
+    else if (pc.op == 4u) r = atan(x, y);
+    else if (pc.op == 5u) r = acos(x);
+    else if (pc.op == 10u) r = sinf_cuda(x);
+    else if (pc.op == 11u) r = cosf_cuda(x);
+    else if (pc.op == 12u) r = expf_cuda(x);
+    else if (pc.op == 13u) r = atan2f_cuda(x, y);
+    else r = acosf_cuda(x);
+    o[i] = r;
+}

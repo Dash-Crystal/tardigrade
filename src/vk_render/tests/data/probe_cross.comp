@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Diagnostic probe (not built by CMake): torch.cross contraction variants.
+#include "common/tmath.glsl"
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint op; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    vec3 x = vec3(a[3u*i], a[3u*i+1u], a[3u*i+2u]);
+    vec3 y = vec3(b[3u*i], b[3u*i+1u], b[3u*i+2u]);
+    vec3 r;
+    if (pc.op == 0u) r = cross_t(x, y);
+    else if (pc.op == 1u) {          // fma(a1, b2, -(a2*b1))
+        precise float p0 = x.z * y.y, p1 = x.x * y.z, p2 = x.y * y.x;
+        r = vec3(fma(x.y, y.z, -p0), fma(x.z, y.x, -p1), fma(x.x, y.y, -p2));
+    } else {                          // -(fma(a2, b1, -(a1*b2)))
+        precise float p0 = x.y * y.z, p1 = x.z * y.x, p2 = x.x * y.y;
+        r = -vec3(fma(x.z, y.y, -p0), fma(x.x, y.z, -p1), fma(x.y, y.x, -p2));
+    }
+    o[3u*i] = r.x; o[3u*i+1u] = r.y; o[3u*i+2u] = r.z;
+}

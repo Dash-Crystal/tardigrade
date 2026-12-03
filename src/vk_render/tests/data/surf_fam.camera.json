@@ -1,0 +1,60 @@
+{
+ "schema": "iji/cs2-demo-ego-camera-path/v1",
+ "variant": "surf_families",
+ "tick_rate": 32,
+ "steamid": 0,
+ "map_name": "de_inferno",
+ "n_ticks": 4,
+ "n_future_steered": 0,
+ "note": "vk_render surface validation: f0 csgo_water_fancy, f1 csgo_vertexlitgeneric, f2 csgo_black_unlit, f3 csgo_lightmappedgeneric + csgo_simple (AOVS.md)",
+ "ticks": [
+  {
+   "tick": 0,
+   "x": 600.0,
+   "y": 2800.0,
+   "z": 216.0,
+   "eye_z": 280.0,
+   "yaw_degrees": 150.0,
+   "pitch_degrees": 25.0,
+   "fire": false,
+   "is_alive": true,
+   "uses_future_sample": false
+  },
+  {
+   "tick": 2,
+   "x": 160.0,
+   "y": -80.0,
+   "z": 56.0,
+   "eye_z": 120.0,
+   "yaw_degrees": 60.0,
+   "pitch_degrees": 0.0,
+   "fire": false,
+   "is_alive": true,
+   "uses_future_sample": false
+  },
+  {
+   "tick": 4,
+   "x": 1881.0,
+   "y": 230.1,
+   "z": 98.1,
+   "eye_z": 162.1,
+   "yaw_degrees": -80.0,
+   "pitch_degrees": 5.0,
+   "fire": false,
+   "is_alive": true,
+   "uses_future_sample": false
+  },
+  {
+   "tick": 6,
+   "x": -488.4,
+   "y": 254.2,
+   "z": 236.7,
+   "eye_z": 300.7,
+   "yaw_degrees": -100.0,
+   "pitch_degrees": -10.0,
+   "fire": false,
+   "is_alive": true,
+   "uses_future_sample": false
+  }
+ ]
+}
