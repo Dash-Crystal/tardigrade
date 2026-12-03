@@ -55,3 +55,24 @@ on the chunk's batch, `gemm` when it is one frame), native
 bit-identical to torch. This window shows no sky pixels on screen, so final
 frames are unchanged here; any view with visible sky changes on every
 non-first frame of a batch.
+
+## 3. G-buffer pack raised on every batch under `--lod-per-frame`
+
+**Wrong.** The `--dgb-gbuffer` step (on by default) packs albedo/normal/depth/
+lighting-terms after the chunk loop, but read `depth`, which is chunk-local: the
+LAST chunk's. Under `--lod-per-frame` that is one frame against `frame`'s B, so
+`torch.cat` raised `Sizes of tensors must match ... Expected size B but got size
+1` on every batch; it was caught and logged, so no output was affected but the
+G-buffer was never built in production.
+
+**Changed.** `render_window` collects each chunk's `depth` in `douts` (beside
+`zouts`), with empty-view chunks recorded by frame count and materialised as
+`FAR` (the value an uncovered pixel's depth is initialised to) — the same
+convention `zouts`/`zbuf_all` already use. The pack concatenates them.
+
+**Output / Vulkan.** The packed G-buffer is carried, not consumed: its only
+reader is the reach counter (`GBUF_STATE["packed"]`). Rendered frames are
+byte-identical before/after (8/8, `--batch 8`). The Vulkan backend replaces
+`render_window` and has nothing to mirror.
+
+**Effect.** `gbuffer=53913600` packed values for an 8-frame batch (was RAISED).
