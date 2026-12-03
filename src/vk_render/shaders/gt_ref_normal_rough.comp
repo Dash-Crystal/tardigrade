@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gt_ref_normal_rough.comp -- OPAQUE class, the reference-layout normal /
+// roughness / AO pages (the "PBR surface set" producer half).
+//
+// Ports, per pixel, under the production flags (--fam-side => PBR,
+// --normal-map, --specular, --vertex-normals ON; pack carries
+// mat_normal_pages AND mat_ao_pages, both uint8 (294,64,64,4)):
+//  * mid_o = sub_mid[m_op][i_o], i_o = (rast.w - 1).clamp(min=0)
+//      stages/80_render_window.py:198, :235, :596
+//  * the NRM_PAGES branch, stages/80_render_window.py:608-640:
+//      _t1 = sample_pages(NRM_PAGES, NRM_EDGE, uv_o, MAT_NRM1[mid_o])
+//      _t2 = sample_pages(NRM_PAGES, NRM_EDGE, uv_o, MAT_NRM2[mid_o])
+//      _n1, _r1 = gt_ref_normal_rough(_t1);  _n2, _r2 = ...(_t2)
+//      _nts = _nrm(_n1 * (1 - w_o) + _n2 * w_o)            w_o = w_eff[...,None]
+//      ref_rough = (_r1 * (1 - w_eff) + _r2 * w_eff).clamp(0.03, 1.0)
+//      nmap = cat([_nts * 0.5 + 0.5, ones], -1)
+//    sample_pages            stages/30_samplers.py:270-290 (uint8 -> /255)
+//    gt_ref_normal_rough     stages/30_samplers.py:134-143
+//    octa_normal_decode      passes/weapon.py:149-160 (OCTA_BIAS 1.0039216f,
+//                            n / n.norm() with NO eps clamp)
+//  * rough = ref_rough  (:886-894, --specular), metal = zeros (:938-939,
+//    --metal-mode zero; Python fills a zero buffer -- not written here)
+//  * ao_o = sample_pages(AO_PAGES, AO_EDGE, uv_o, MAT_AO[mid_o])[..., 0]
+//      stages/80_render_window.py:1006-1015 (AO_PAGES is not None; --vmat-ao
+//      and --height-ch1 are off so :1038-1055 do nothing)
+// Not ported (off in production, Python must refuse): the aux-array
+// fallback when the pack has no mat_normal_pages (:641-644), --rough-remap,
+// --metalness-tex, --blend-border roughness, --aniso-gloss, --height-ch1.
+// Every pixel is written (torch computes the whole frame; uncovered
+// pixels shade face 0's material) so full-frame AOVs compare equal.
+//
+// Buffers (set 0):
+//   b0  rast_o     float32 (B,H,W,4)   opaque raster
+//   b1  uv_o       float32 (B,H,W,2)   dr.interpolate(uv_attr) on rast_o
+//   b2  w_eff      float32 (B,H,W)     shade_albedo.comp output (w_eff == w_raw
+//                                      in production: VMAT off)
+//   b3  f_mid      int32   (F,)        sub_mid[m_op]
+//   b4  mat_nrm1   int32   (M,)        MAT_NRM1 (data["mat_nrm1"])
+//   b5  mat_nrm2   int32   (M,)        MAT_NRM2
+//   b6  mat_ao     int32   (M,)        MAT_AO
+//   b7  nrm_pages  uint32  (L,E,E)     NRM_PAGES uint8 (L,E,E,4), 1 word/texel
+//   b8  ao_pages   uint32  (La,Ea,Ea)  AO_PAGES uint8, 1 word/texel
+//   b9  nmap       float32 (B,H,W,4)   OUT
+//   b10 ref_rough  float32 (B,H,W)     OUT  (== `rough` after :894)
+//   b11 ao_o       float32 (B,H,W)     OUT
+//   b12 mid_o      int32   (B,H,W)     OUT  (mid_op; for later kernels)
+// Push: npix, nrm_edge (NRM_EDGE=64), ao_edge (AO_EDGE=64).
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/sample_u8.glsl"
+#include "common/ggx.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UV { vec2 uv[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WEff { float w_eff[]; };
+layout(std430, set = 0, binding = 3) readonly buffer FMid { int f_mid[]; };
+layout(std430, set = 0, binding = 4) readonly buffer MNrm1 { int mat_nrm1[]; };
+layout(std430, set = 0, binding = 5) readonly buffer MNrm2 { int mat_nrm2[]; };
+layout(std430, set = 0, binding = 6) readonly buffer MAo { int mat_ao[]; };
+layout(std430, set = 0, binding = 7) readonly buffer NPages { uint nrm_pages[]; };
+layout(std430, set = 0, binding = 8) readonly buffer APages { uint ao_pages[]; };
+layout(std430, set = 0, binding = 9) writeonly buffer NMap { vec4 nmap_out[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer RRough { float ref_rough[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer AoO { float ao_o[]; };
+layout(std430, set = 0, binding = 12) writeonly buffer MidO { int mid_o[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    int nrm_edge;
+    int ao_edge;
+} pc;
+
+VKR_DEFINE_SAMPLE_U8(sample_nrm_pages, nrm_pages, pc.nrm_edge)
+VKR_DEFINE_SAMPLE_U8(sample_ao_pages, ao_pages, pc.ao_edge)
+
+// passes/weapon.py:149 octa_normal_decode(r, g) + 30_samplers.py:134
+//   a = (r + g) - 1.00392162799835205078125 ; b = r - g
+//   z = (1 - |a|) - |b| ; n / n.norm(dim=-1, keepdim=True)   (no clamp)
+vec3 octa_normal_decode(float r, float g) {
+    precise float a = (r + g) - 1.00392162799835205078125;
+    precise float b = r - g;
+    precise float z = (1.0 - abs(a)) - abs(b);
+    vec3 n = vec3(a, b, z);
+    precise float l = sqrt(dot3_t(n, n));
+    precise vec3 o = n / l;
+    return o;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    int i = max(int(rast[p].w) - 1, 0);
+    int m = f_mid[i];
+    vec2 u = uv[p];
+    float w = w_eff[p];
+
+    vec4 t1 = sample_nrm_pages(u, mat_nrm1[m]);
+    vec4 t2 = sample_nrm_pages(u, mat_nrm2[m]);
+    vec3 n1 = octa_normal_decode(t1.x, t1.y);
+    vec3 n2 = octa_normal_decode(t2.x, t2.y);
+    precise vec3 nb = n1 * (1.0 - w) + n2 * w;
+    vec3 nts = nrm_t(nb);
+    precise float rr = t1.z * (1.0 - w) + t2.z * w;
+    ref_rough[p] = clamp(rr, 0.03, 1.0);
+    precise vec3 enc = nts * 0.5 + 0.5;
+    nmap_out[p] = vec4(enc, 1.0);
+
+    ao_o[p] = sample_ao_pages(u, mat_ao[m]).x;
+    mid_o[p] = m;
+}
