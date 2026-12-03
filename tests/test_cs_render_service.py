@@ -160,6 +160,124 @@ class RenderBoundaryTests(unittest.TestCase):
                 self.assertEqual(call.args[9], ["--world", "/w.pt"])
 
 
+class NativeBackendTests(unittest.TestCase):
+    """renderer_backend "native": export bundle + vkr_render, same outputs."""
+
+    @staticmethod
+    def _profile(td, **extra):
+        profile = Path(td) / "profile.json"
+        profile.write_text(json.dumps({"game_variant": "cs2", "flags": [],
+                                       **extra}))
+        return profile
+
+    def test_renderer_backend_is_closed_and_defaults_to_torch(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(
+                service.profile_renderer_backend(self._profile(td)).module,
+                "counter_strike_render.gpu_render")
+            native = service.profile_renderer_backend(
+                self._profile(td, renderer_backend="native"))
+            self.assertEqual((native.kind, native.module, native.callable),
+                             ("python_callable", "vk_render.native_backend",
+                              "render_session"))
+            with self.assertRaisesRegex(ValueError, "unknown profile renderer_backend"):
+                service.load_profile(self._profile(td, renderer_backend="cuda"))
+
+    def test_render_view_runs_native_callable_with_same_argv(self):
+        native = service.get_renderer_backend(service.get_variant("cs2"), "native")
+        with tempfile.TemporaryDirectory() as td:
+            seen = {}
+
+            def fake_session(argv, cwd):
+                seen["argv"], seen["cwd"] = argv, cwd
+                view_dir = Path(argv[argv.index("--session-out") + 1])
+                (view_dir / "p1.mp4").write_bytes(b"video")
+                return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+            module = mock.Mock(render_session=fake_session)
+            with mock.patch.object(service, "build_view_path",
+                                   return_value=RenderBoundaryTests._camera_path()), \
+                    mock.patch.object(service.importlib, "import_module",
+                                      return_value=module) as imp, \
+                    mock.patch.object(service.subprocess, "run") as run:
+                result = service.render_view(
+                    object(), "/r.tard", "ego", [1], 0, None, 16, 640, 360,
+                    ["--world", "/w.pt"], td, renderer=native)
+            imp.assert_called_once_with("vk_render.native_backend")
+            run.assert_not_called()
+            self.assertEqual(seen["argv"][:2], ["--world", "/w.pt"])
+            self.assertEqual(seen["cwd"], service._REPO_ROOT)
+            self.assertEqual(result["renderer_backend"]["module"],
+                             "vk_render.native_backend")
+            self.assertEqual(result["outputs"], ["p1.mp4"])
+
+    def test_render_match_passes_the_profile_renderer(self):
+        class Recording:
+            match_id = "m"
+            players = [object()]
+
+        with tempfile.TemporaryDirectory() as td:
+            recording = Path(td) / "recording.tard"
+            recording.write_bytes(b"wire")
+            profile = self._profile(td, renderer_backend="native")
+            with mock.patch.object(service, "load_profile", return_value=[]), \
+                    mock.patch.object(service, "TardigradeV21Recording",
+                                      return_value=Recording()), \
+                    mock.patch.object(service, "render_view",
+                                      return_value={"rc": 0, "players": [],
+                                                    "outputs": []}) as render:
+                service.render_match(str(recording), str(profile), td,
+                                     views=("ego",), players=[0])
+            self.assertEqual(render.call_args.kwargs["renderer"].module,
+                             "vk_render.native_backend")
+
+    def test_native_session_exports_then_renders_and_cleans_up(self):
+        from vk_render import native_backend as nb
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "vkr_render"
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs["cwd"]))
+                return subprocess.CompletedProcess(cmd, 0, "o", "e")
+
+            argv = ["--session-out", "out/ego", "--out", "out/ego/u.mp4"]
+            with mock.patch.dict(os.environ, {"VKR_RENDER": str(exe),
+                                              "VKR_DEVICE": "1"}), \
+                    mock.patch.object(nb.subprocess, "run", side_effect=fake_run):
+                res = nb.render_session(argv, td)
+            self.assertEqual(res.returncode, 0)
+            export, render = calls
+            self.assertEqual(export[0][2:-2], argv)
+            self.assertEqual(export[0][-2], "--export-bundle")
+            bundle = export[0][-1]
+            self.assertEqual(render[0], [str(exe), bundle, "--device", "1"])
+            self.assertTrue(bundle.startswith(os.path.join(td, "out/ego")))
+            self.assertFalse(os.path.exists(bundle))      # removed afterwards
+
+    def test_native_session_refusals(self):
+        from vk_render import native_backend as nb
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"VKR_RENDER": str(Path(td) / "nope")}):
+                res = nb.render_session(["--out", "x.mp4"], td)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("vkr_render not found", res.stderr)
+            res = nb.render_session(["--export-bundle", "b"], td)
+            self.assertEqual(res.returncode, 2)
+            exe = Path(td) / "vkr_render"
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+            with mock.patch.dict(os.environ, {"VKR_RENDER": str(exe)}), \
+                    mock.patch.object(nb.subprocess, "run",
+                                      return_value=subprocess.CompletedProcess(
+                                          [], 7, "", "boom")) as run:
+                res = nb.render_session(["--out", "x.mp4"], td)
+            self.assertEqual(res.returncode, 7)
+            self.assertEqual(run.call_count, 1)           # no render after a failed export
+
+
 class RequestTests(unittest.TestCase):
     def test_world_field_has_explicit_migration_error(self):
         with self.assertRaisesRegex(ValueError, "'world'.*no longer accepted"):

@@ -407,6 +407,16 @@ def render():
     # disjoint view subsets concurrently (one swarm per CARD, not per SoC).
     views = [v for v in sys.argv[2:] if v in VIEWS] or list(VIEWS)
     gpu = os.environ.get("RENDER_GPU", "0")
+    # RENDER_BACKEND=native (opt-in; default torch): the SAME gpu_render argv
+    # exports a scene bundle (setup + every per-frame decision), then the C++
+    # Vulkan driver vkr_render renders it to the SAME out/{v}/{id}.mp4 files
+    # (src/vk_render/README.md). PCI_BUS_ID makes CUDA's index the same GPU
+    # as vkr_render's --device index.
+    backend = os.environ.get("RENDER_BACKEND", "torch")
+    if backend not in ("torch", "native"):
+        raise SystemExit(f"RENDER_BACKEND must be torch or native, not "
+                         f"{backend!r}")
+    vkr = os.environ.get("VKR_RENDER", "code/src/vk_render/build/bin/vkr_render")
     for v in views:
         agents = [{"id": f"p{p}_{v}", "camera_json": f"inputs/p{p}_{v}.camera.json",
                    "hud_json": f"inputs/p{p}_" +
@@ -416,10 +426,7 @@ def render():
         import tempfile, json as _j
         blob = _j.dumps({"agents": agents})
         sh(["ssh", NODE, f"cat > {NODE_ROOT}/{sj} <<'EOF'\n{blob}\nEOF"])
-        script = (
-            f"cd {NODE_ROOT} && "
-            f"(CUDA_VISIBLE_DEVICES={gpu} "
-            f"PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
+        core = (
             f"{NODE_PY} code/src/counter_strike_render/gpu_render.py "
             + " ".join(_profile_argv()) +
             f" --batch {BATCH} --preset {os.environ.get('RENDER_PRESET', '3')}"
@@ -427,7 +434,18 @@ def render():
             f" --session {sj} --session-out out/{v}"
             f" --camera-json inputs/p0_{v}.camera.json"
             f" --tick-begin 0 --tick-end 1 --out out/{v}/u.mp4"
-            f" --fps 32 --width {W} --height {H} > out/{v}.log 2>&1; "
+            f" --fps 32 --width {W} --height {H}")
+        if backend == "native":
+            bundle = f"out/.bundle_{v}"
+            core = (f"rm -rf {bundle} && {core} --export-bundle {bundle} "
+                    f"&& {vkr} {bundle} --device {gpu}; rc=$?; "
+                    f"rm -rf {bundle}; exit $rc")
+            core = f"CUDA_DEVICE_ORDER=PCI_BUS_ID bash -c '{core}'"
+        script = (
+            f"cd {NODE_ROOT} && "
+            f"(CUDA_VISIBLE_DEVICES={gpu} "
+            f"PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
+            f"{core} > out/{v}.log 2>&1; "
             f"rc=$?; echo RC=$rc view={v}; tail -2 out/{v}.log | head -1; "
             f"exit $rc)")   # PROPAGATE: a refused view must fail the phase
         sh(["ssh", NODE, script])
