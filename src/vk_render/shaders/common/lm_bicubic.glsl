@@ -25,13 +25,14 @@
 #ifndef VKR_COMMON_LM_BICUBIC_GLSL
 #define VKR_COMMON_LM_BICUBIC_GLSL
 
+#include "common/fmath.glsl"
 #include "common/lm_tex2d.glsl"
 
 // environment.py:193 -- the shipped constant, NOT exact 1/6.
 const float BSPLINE_SIXTH = 0.16666667163372039794921875;
 
 vec4 lm_bicubic4(int page, vec2 uv, vec2 texel, int W, int H) {
-    precise vec2 p = uv / texel - 0.5;
+    precise vec2 p = vec2(div_rn(uv.x, texel.x), div_rn(uv.y, texel.y)) - 0.5;
     vec2 i = floor(p);
     precise vec2 f = p - i;
     precise vec2 f2 = f * f;
@@ -40,8 +41,8 @@ vec4 lm_bicubic4(int page, vec2 uv, vec2 texel, int W, int H) {
     precise vec2 w3 = f3 * BSPLINE_SIXTH;
     precise vec2 g0 = ((-f3) + (f2 - f) * 3.0 + 1.0) * BSPLINE_SIXTH + w1;
     precise vec2 g1 = (((f2 - f3 + f) * 3.0 + 1.0) * BSPLINE_SIXTH) + w3;
-    precise vec2 h0 = w1 / g0 - 1.0;
-    precise vec2 h1 = w3 / g1 + 1.0;
+    precise vec2 h0 = vec2(div_rn(w1.x, g0.x), div_rn(w1.y, g0.y)) - 1.0;
+    precise vec2 h1 = vec2(div_rn(w3.x, g1.x), div_rn(w3.y, g1.y)) + 1.0;
     precise float ax = ((i.x + h0.x) - 0.5) * texel.x;   // "x"
     precise float bx = ((i.x + h1.x) - 0.5) * texel.x;   // "z"
     precise float ay = ((i.y + h0.y) - 0.5) * texel.y;   // "y"

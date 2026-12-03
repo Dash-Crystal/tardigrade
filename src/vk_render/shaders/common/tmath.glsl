@@ -25,12 +25,12 @@ float powf_t(float x, float y);
 float pow_scalar_t(float x, float e) {
     if (e == 0.0) return 1.0;
     if (e == 1.0) return x;
-    if (e == 0.5) return sqrt(x);
+    if (e == 0.5) return sqrt_rn(x);
     if (e == -0.5) return inversesqrt(x);
-    if (e == -1.0) return 1.0 / x;
+    if (e == -1.0) return rcp_rn(x);
     if (e == 2.0) { precise float r = x * x; return r; }
     if (e == 3.0) { precise float r = x * x * x; return r; }
-    if (e == -2.0) { precise float r = 1.0 / (x * x); return r; }
+    if (e == -2.0) { precise float xx = x * x; return rcp_rn(xx); }
     return powf_t(x, e);
 }
 
@@ -47,10 +47,10 @@ float powf_t(float x, float y) {
     if (x < 0.0) {
         // integral y: sign by parity; otherwise NaN (powf semantics)
         if (floor(y) != y) return uintBitsToFloat(0x7fc00000u);
-        float r = pow(-x, y);
+        float r = powf_cuda(-x, y);
         return (mod(y, 2.0) == 1.0) ? -r : r;
     }
-    return pow(x, y);
+    return powf_cuda(x, y);
 }
 
 // ---------------------------------------------------------------------
@@ -92,23 +92,27 @@ float blend01_t(float x, float y, float f) { precise float r = x * (1.0 - f) + y
 vec3  blend01_t(vec3 x, vec3 y, float f)   { precise vec3 r = x * (1.0 - f) + y * f; return r; }
 
 // ---------------------------------------------------------------------
-// Reductions over a size-3 last dim -- same convention as
-// common/ggx.glsl: `.sum(-1)` / `.norm(-1)` sequential, no fma.
-// `@` (matmul against a 3-vector: normal @ sun_dir) goes to cuBLAS gemv;
-// ASSUMED to accumulate as fma(z, bz, fma(y, by, x*bx)).
+// Reductions over a size-3 last dim -- MEASURED (KERNELS.md "Lighting
+// parity"): `.sum(-1)` / `.norm(-1)` = (x0 + x2) + x1, no fma, IEEE sqrt;
+// size-2 = x0 + x1.  `@` against a 3-vector (cuBLAS gemv) =
+// fma(y, by, x*bx) + z*bz.
 // ---------------------------------------------------------------------
-float sum3_t(vec3 v) { precise float s = (v.x + v.y) + v.z; return s; }
+float sum3_t(vec3 v) { precise float s = (v.x + v.z) + v.y; return s; }   // measured
 float matvec3_t(vec3 a, vec3 b) {
+    // MEASURED (cuBLAS gemv, 1M rows, 100%): fma(y,by,x*bx) + z*bz
     precise float p = a.x * b.x;
-    return fma(a.z, b.z, fma(a.y, b.y, p));
+    precise float q = fma(a.y, b.y, p);
+    precise float r = a.z * b.z;
+    precise float s = q + r;
+    return s;
 }
 float len3_t(vec3 v) {
-    precise float s = (v.x * v.x + v.y * v.y) + v.z * v.z;
-    return sqrt(s);
+    precise float s = (v.x * v.x + v.z * v.z) + v.y * v.y;   // measured
+    return sqrt_rn(s);
 }
 float len2_t(vec2 v) {
     precise float s = v.x * v.x + v.y * v.y;
-    return sqrt(s);
+    return sqrt_rn(s);
 }
 
 // torch.cross(a, b, dim=-1): (a1*b2 - a2*b1, a2*b0 - a0*b2, a0*b1 - a1*b0)

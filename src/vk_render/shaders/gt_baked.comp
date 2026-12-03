@@ -32,10 +32,11 @@
 //   binding 4  out_irr    float32 (N, 3)   baked irradiance  (torch b_irr)
 //   binding 5  out_occ    float32 (N, 4)   baked per-light occlusion (torch b_occ)
 //   binding 6  out_lmuv   float32 (N, 2)   clamped (u, v) = gt_lm_u, gt_lm_v (for LMG kernels)
-// Push constants (48 B):
+// Push constants (52 B):
 //   N; mode (0 auto, 1 lightmap, 2 probe); Hi, Wi; Ho, Wo; has_occ; occ_bicubic
 //   (= shader_quality != 0 && gt_lm_bicubic == 'on'); texel_occ (vec2, float32 of
-//   the Python doubles 1.0/Wo, 1.0/Ho); lm_ok_t (0.999); flip_v.
+//   the Python doubles 1.0/Wo, 1.0/Ho); lm_ok_t (0.999); flip_v; occ_u8 (1 = the
+//   page is bound as the raw (Ho,Wo,4) uint8 npy, /255 done here: 4x less VRAM).
 // Dispatch: ceil(N / 256) x 1 x 1.  N = B*H*W (every pixel, as torch: no fg mask).
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 256) in;
@@ -60,8 +61,11 @@ layout(push_constant) uniform PC {
     vec2 texel_occ;
     float lm_ok_t;
     int flip_v;
+    int occ_u8;      // 1: occpage is the raw uint8 page (bound as uint words),
+                     //    value = float(byte) * float32(1/255) (torch `/ 255.0`)
 } pc;
 
+#include "common/fmath.glsl"
 #include "common/lm_bicubic.glsl"
 
 vec4 lm_fetch(int page, int x, int y) {
@@ -70,6 +74,11 @@ vec4 lm_fetch(int page, int x, int y) {
         return vec4(irrmap[e], irrmap[e + 1u], irrmap[e + 2u], 0.0);
     }
     uint e = (uint(y) * uint(pc.Wo) + uint(x)) * 4u;
+    if (pc.occ_u8 != 0) {
+        uint w = floatBitsToUint(occpage[e >> 2]);     // one RGBA8 texel
+        return vec4(float(w & 0xffu), float((w >> 8) & 0xffu),
+                    float((w >> 16) & 0xffu), float(w >> 24)) * INV255;
+    }
     return vec4(occpage[e], occpage[e + 1u], occpage[e + 2u], occpage[e + 3u]);
 }
 

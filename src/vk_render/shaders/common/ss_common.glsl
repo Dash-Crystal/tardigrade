@@ -11,6 +11,7 @@
 // division rounding itself can differ.
 #ifndef VKR_COMMON_SS_GLSL
 #define VKR_COMMON_SS_GLSL
+#include "common/fmath.glsl"
 
 // torch.bool / uint8 tensors are bound as `uint words[]` (4 bytes per
 // word, little-endian).  The Python side must pad the byte count to a
@@ -25,7 +26,7 @@
 float ss_lin_depth(float zfc, float sc, float bi) {
     precise float k = clamp(zfc, 0.0, 1.0) * sc + bi;
     k = (abs(k) < 1e-9) ? -1e-9 : k;
-    return 1.0 / k;
+    return rcp_rn(k);                 // `1 / t` = reciprocal, IEEE
 }
 
 // _smoothstep_ab (stages/13_part.py:759-776), tensor branch:
@@ -34,7 +35,8 @@ float ss_lin_depth(float zfc, float sc, float bi) {
 float ss_smoothstep_ab(float a, float b, float x) {
     precise float d = b - a;
     d = (abs(d) < 1e-9) ? 1e-9 : d;
-    precise float t = clamp((x - a) / d, 0.0, 1.0);
+    precise float xa = x - a;
+    float t = clamp(div_rn(xa, d), 0.0, 1.0);
     precise float r = (t * t) * (3.0 - 2.0 * t);
     return r;
 }
@@ -43,28 +45,21 @@ float ss_smoothstep_ab(float a, float b, float x) {
 // Five exact-order squarings (<= ~2.5 ulp total) track powf (<= 2 ulp)
 // far better than Vulkan pow = exp2(32*log2(x)), whose relative error
 // is multiplied by 32.  Parity item: not bit-exact with powf.
-float ss_pow32(float x) {
-    precise float x2 = x * x;
-    precise float x4 = x2 * x2;
-    precise float x8 = x4 * x4;
-    precise float x16 = x8 * x8;
-    precise float x32 = x16 * x16;
-    return x32;
-}
+float ss_pow32(float x) { return powf_cuda(x, 32.0); }   // powf, not squarings
 
 // torch.nn.functional.normalize(v, dim=-1, eps): v / max(||v||, eps)
 // ||v|| = sqrt((v0*v0 + v1*v1) + v2*v2) -- torch's vector_norm reduction
 // order over a size-3 innermost dim is assumed sequential.
 float ss_norm3(vec3 v) {
-    precise float s = (v.x * v.x + v.y * v.y) + v.z * v.z;
-    return sqrt(s);
+    precise float s = (v.x * v.x + v.z * v.z) + v.y * v.y;   // measured order
+    return sqrt_rn(s);
 }
 vec3 ss_normalize_eps(vec3 v, float eps) {
-    return v / max(ss_norm3(v), eps);
+    return div_rn(v, max(ss_norm3(v), eps));
 }
 // (a * b).sum(-1) over a size-3 dim, sequential order.
 float ss_dot3(vec3 a, vec3 b) {
-    precise float s = (a.x * b.x + a.y * b.y) + a.z * b.z;
+    precise float s = (a.x * b.x + a.z * b.z) + a.y * b.y;   // measured order
     return s;
 }
 

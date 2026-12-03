@@ -117,7 +117,7 @@ void main() {
         precise float a2 = (rf * rf) * (rf * rf);
         precise float d = ((ndh * ndh) * (a2 - 1.0)) + 1.0;
         precise float denom = ((d * d) * (vdh * vdh)) * ((rf * 4.0) + 2.0);
-        precise vec3 spec = f * (a2 / denom) * ndl_in[p];
+        precise vec3 spec = f * div_rn(a2, denom) * ndl_in[p];   // IEEE div (torch tensor/tensor)
         precise vec3 spec2 = spec * pc.spec_gain;                     // :803
         if ((pc.flags & 2u) != 0u) { precise vec3 s3 = spec2 * pm; spec2 = s3; } // :810-811
         precise vec3 cc = c + spec2 * pc.sun_color.xyz;               // :812

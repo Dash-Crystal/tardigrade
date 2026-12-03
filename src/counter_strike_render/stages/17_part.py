@@ -89,6 +89,8 @@ def gt_compose(linear, normal, view, wpos, eye, rough, metal, quality,
         for _an, _av in (("indirect_diffuse", ind), ("env_spec", env),
                          ("env_resp", resp), ("env_ms", ms)):
             _aov(_an, _av, scope="pc")
+        if quality != 0 and GT_DFG_LUT is not None:
+            _aov("gt_dfg_lut", GT_DFG_LUT, scope="pc")
     _gt_value("env.brdf_response", resp, identity=0.0,
               note="split-sum B + f0*A. Multiplies the environment "
                    "specular, so if it is 0 the cube never reaches the "

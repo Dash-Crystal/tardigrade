@@ -63,9 +63,17 @@ layout(push_constant) uniform PC {
     int fam_glass;    // FAM_NAMES.index("csgo_glass.vfx"), or -1 if absent
 } pc;
 
+// torch.einsum("bhwc,kc->bhwk"): fma chain from x*k0 (MEASURED 100%)
+float einsum3_t(vec3 a, vec3 b) {
+    precise float p = a.x * b.x;
+    return fma(a.z, b.z, fma(a.y, b.y, p));
+}
+vec4 div4_rn(vec4 a, float b) {
+    return vec4(div_rn(a.x, b), div_rn(a.y, b), div_rn(a.z, b), div_rn(a.w, b));
+}
 float norm4(vec4 v) {
-    precise float s = ((v.x * v.x + v.y * v.y) + v.z * v.z) + v.w * v.w;
-    return sqrt(s);
+    precise float s = (v.x * v.x + v.z * v.z) + (v.y * v.y + v.w * v.w);  // measured
+    return sqrt_rn(s);
 }
 
 void main() {
@@ -106,19 +114,20 @@ void main() {
         vec3 bt = vec3(cst[4 + 3 * k], cst[5 + 3 * k], cst[6 + 3 * k]);
         vec3 bb = vec3(cst[16 + 3 * k], cst[17 + 3 * k], cst[18 + 3 * k]);
         // einsum("bhwc,kc->bhwk") -- assumed sequential c-order, no FMA
-        precise float e = ss_dot3(v, bt) * 0.5 + 0.5;
+        precise float e = einsum3_t(v, bt) * 0.5 + 0.5;
         a[k] = VW[k] * e;
-        w[k] = ss_dot3(n, bb);   // clamped below, multiplied by sel
+        w[k] = einsum3_t(n, bb);   // clamped below, multiplied by sel
     }
-    a = a / max(norm4(a), 1e-9);
+    a = div4_rn(a, max(norm4(a), 1e-9));
     float amax = max(max(a.x, a.y), max(a.z, a.w));
     precise vec4 sel = clamp(((a - amax) + 0.2) * 5.0, 0.0, 1.0);
-    sel = sel / max(norm4(sel), 1e-9);
+    sel = div4_rn(sel, max(norm4(sel), 1e-9));
     precise vec4 ww = max(w, vec4(0.0)) * sel;
-    precise float wsum = ((ww.x + ww.y) + ww.z) + ww.w;
+    precise float wsum = (ww.x + ww.z) + (ww.y + ww.w);
     precise vec4 wo = ww * o4;
-    precise float osum = ((wo.x + wo.y) + wo.z) + wo.w;
-    precise float out_v = (1.0 / (wsum + pc.eps)) * (pc.eps + osum);
+    precise float osum = (wo.x + wo.z) + (wo.y + wo.w);
+    precise float wse = wsum + pc.eps;
+    precise float out_v = rcp_rn(wse) * (pc.eps + osum);
 
     if (pc.fam_on != 0u) {
         int f = fam_pix[t];

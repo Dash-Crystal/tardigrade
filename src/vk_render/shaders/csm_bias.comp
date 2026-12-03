@@ -1,0 +1,66 @@
+#version 460
+// csm_bias.comp -- the per-texel tail of the CSM depth-only pass:
+// coverage, slope-scaled depth bias and the 1e9 "no caster" fill.
+//
+// Ports stages/50_lighting_csm.py gt_build_csm, per cascade after
+// `rast = dr.rasterize(ctx, clip, f_use, (res, res))` (:300-354), with
+// alpha_cut None (production --animated-shadows 0):
+//   cov  = rast[...,3] > 0
+//   z    = rast[...,2]                      (0 where uncovered)
+//   gx[:,1:] = |z[:,1:] - z[:,:-1]| ; gy[1:,:] = |z[1:,:] - z[:-1,:]| (0 at x=0 / y=0)
+//   slope = max(gx, gy)
+//   cls  = per-face bias class of face clamp(id-1, 0):
+//          0 none, 1 depth-pass families (dz = pass * slope),
+//          2 material-bias families with F_DEPTH_BIAS
+//            (dz = clamp(db*2^-24 + ss*slope, min=cl) if cl < 0 else max=cl)
+//          (host computes cls exactly as gt_build_csm's m_b / m_a masks:
+//           m_a overrides m_b; with no GT_FAM_OF_FACE every face is 1)
+//   out  = cov ? z + dz : 1e9
+// The raster itself is vkr's Context.rasterize (nvdiffrast semantics) on
+// clip = (mats[i] @ vertices_h.T).T, which Python computes.
+//
+// Bindings (std430, set 0):
+//   0 rast   float32 (res,res,4)  Context.rasterize output, one cascade
+//   1 cls    uint8 words (T)      per-face class (byte count padded to 4)
+//   2 out    float32 (res,res)    GT_CSM_DEPTH[i]
+// Push: res, pass_on (0 if --disable-depth-bias), pass (gt_depth_bias_pass),
+//       db_unit = float32(db * (1/2^24)) (Python double), ss, cl.
+// Dispatch: ceil(res*res/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer B0 { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B1 { uint clsw[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer B2 { float outd[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint res;
+    uint pass_on;
+    float bias_pass;
+    float db_unit;
+    float ss;
+    float cl;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint R = pc.res;
+    if (i >= R * R) return;
+    uint x = i % R, y = i / R;
+    vec4 r = rast[i];
+    float z = r.z;
+    float gx = (x > 0u) ? abs(z - rast[i - 1u].z) : 0.0;
+    float gy = (y > 0u) ? abs(z - rast[i - R].z) : 0.0;
+    float slope = max(gx, gy);
+    int fid = max(int(r.w) - 1, 0);
+    uint cls = (clsw[uint(fid) >> 2] >> ((uint(fid) & 3u) * 8u)) & 0xffu;
+    float dz = 0.0;
+    if (cls == 1u && pc.pass_on != 0u) {
+        precise float t = pc.bias_pass * slope;
+        dz = t;
+    } else if (cls == 2u) {
+        precise float t = pc.db_unit + pc.ss * slope;
+        dz = (pc.cl < 0.0) ? max(t, pc.cl) : min(t, pc.cl);
+    }
+    precise float zz = z + dz;
+    outd[i] = (r.w > 0.0) ? zz : 1e9;
+}

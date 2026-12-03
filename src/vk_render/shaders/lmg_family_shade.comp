@@ -146,7 +146,7 @@ void main() {
             vec4 nm = sample_fam_t(uv, tl1nr[mid]);
             // generic_normal(nm, strength)
             precise vec2 t = vec2(nm.w, nm.y) * 2.0 - 1.0;
-            precise float z = sqrt(clamp(1.0 - (t.x * t.x + t.y * t.y), 0.0, 1.0));
+            precise float z = sqrt_rn(clamp(1.0 - (t.x * t.x + t.y * t.y), 0.0, 1.0));
             precise vec2 xy = vec2(t.x, -t.y) * matlmg[4*mid + 3];
             nts = nrm_t(vec3(xy, z));
         }
@@ -154,13 +154,13 @@ void main() {
         const float K = 0.996190845966339111328125;
         vec3 dirtex = vec3(0.5, 0.5, 0.0);
         precise vec2 d = dirtex.xy * 2.0 - 1.0;
-        precise float ln = sqrt(d.x * d.x + d.y * d.y);
-        d = d * (K / max(K, ln));
-        precise float z = sqrt(max(1.0 - (d.x * d.x + d.y * d.y), 0.0));
+        precise float ln = sqrt_rn(d.x * d.x + d.y * d.y);
+        d = d * (rcp_rn(max(K, ln)) * K);   // python_scalar / tensor = reciprocal * K
+        precise float z = sqrt_rn(max(1.0 - (d.x * d.x + d.y * d.y), 0.0));
         vec3 L = nrm_t(vec3(d, z));
         precise vec3 A = bk * clamp(dirtex.z + 0.0, 0.0, 1.0);
         precise float nl = max(dot3_t(L, nts), 0.0);
-        precise vec3 b = A + ((bk - A) / max(L.z, 1e-4)) * nl;
+        precise vec3 b = A + div_rn(bk - A, max(L.z, 1e-4)) * nl;
         precise vec3 a = (linear * ct) * vc;
         // generic_compose: (direct + baked * occ) * albedo, occ = ss * ao_t
         precise float occ = ss * ao_t;
