@@ -179,6 +179,39 @@ remapped into `used`.
 | pre_blur_u8 | (B,H,W,3) | u8 | after playermodels (80:3271), flash, viewmodel; == post_encode_u8 when none draw | 80:3445 |
 | post_blur_u8 | (B,H,W,3) | u8 | **post-blur**: `round(b3_blur(pre/255)*255)` (sf_batch3_filters.py:183) = the returned frame = the PNG | 80:3484 |
 
+## Playermodel pass (`75_playermodel.py`, scope None)
+Captured inside `playermodel_pass` (all `geo=True`, so one entry per call,
+never concatenated). `<team>` is the bundle key (`t`, `ct`, ...), in draw
+order (sorted). Raster-orientation arrays are bottom-up like `rast_o`.
+Line numbers are 75_playermodel.py of this commit.
+| name | shape | dtype | meaning | source |
+|---|---|---|---|---|
+| pm_world_u8 | (B,Ho,Wo,3) | u8 | world frame the layer composites over (display orientation) | 75:82 |
+| pm_world_zfc | (B,H,W) | f32 | world depth `zbuf_all` (gl_FragCoord.z, +inf on empty chunks) | 75:83 |
+| pm_posw/nrmw/tanw_<team> | (B,V,3) | f32 | placed + skinned vertices (pm_place_batch / pm_rotate_dirs_batch), V = nslots*nv: **the CPU side's output** | 75:161 |
+| pm_tri_<team>, pm_nslots_<team> | (T,3), () | i32 | slot-repeated topology, slot count | 75:161 |
+| pm_clip_<team> | (B,V,4) | f32 | `einsum(mvp, [posw,1])`, the raster input | 75:161 |
+| pm_rast_<team> | (B,H,W,4) | f32 | nvdiffrast raster | 75:161 |
+| pm_zin_<team> | (B,H,W) | f32 | depth buffer before this team (world, then earlier teams) | 75:161 |
+| pm_page_<team>_<mi>_<slot> | (Ht,Wt,C) | f32 | page set vm_gt_shade sampled (`pm_pages`), only materials that drew; slot in colour/mask/normal/ao | 75:194 |
+| pm_keep/matpix_<team> | (B,H,W) | u8/i32 | depth-test winners, material per pixel | 75:203 |
+| pm_uvp/wposp/nrmp/tanp/view_<team> | (B,H,W,4/3) | f32 | interpolated attributes and unit view vector | 75:203 |
+| pm_acc_rgb/acc_a_<team> | (B,H,W,3)/(B,H,W) | f32 | shaded layer after this team's materials | 75:203 |
+| pm_cnt_<team> | (B,nslots) | i32 | kept px per (frame, slot) (the per-entity px of the PLAYERMODELS line) | 75:222 |
+| pm_acc_rgb, pm_acc_a, pm_zbuf | | f32 | final layer and depth (after weapons) | 75:319 |
+| pm_vol, pm_vol_lo, pm_vol_inv | (1,3,D,H,W), (3,), () | f32 | `VOL` irradiance volume sample_volume reads | 75:323 |
+| pm_out_u8 | (B,Ho,Wo,3) | u8 | composite output (== pre_blur_u8 without flash) | 75:360 |
+
+Absent when the pass returns early (no entities, nothing covered); a team
+whose raster covers nothing has only the per-team geometry entries.
+Small dumps with these names: `ws-2:~/tardigrade-render/aov/players_<view>/`
+(view = ego, gow, sm64, ac; production argv of REFERENCE_DUMPS.md with
+`--aov-frames 6:8`, i.e. frames 6-7 = ticks 542, 544; one 1.6 GB chunk each,
+written by `wt-players/pmdump.sh`). Their `pre_blur_u8` equals
+`inferno_p0_<view>_prod/chunk0003.npz` byte for byte for ego/sm64/ac; gow
+differs in 1 channel of 1 px by 1 code (torch run-to-run nondeterminism),
+`post_blur_u8` equal in all four.
+
 ## globals.npz
 Scalars/arrays read by the passes; arrays over 512 MiB would be stored as
 `shape:NAME` only (none are today).
