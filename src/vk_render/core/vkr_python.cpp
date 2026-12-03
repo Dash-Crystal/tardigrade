@@ -27,7 +27,9 @@ NB_MODULE(_vkr, m) {
         .def_prop_ro("device_name", &vkr::Context::device_name)
         .def_prop_ro("device_uuid", &vkr::Context::device_uuid)
         .def_prop_ro("spv_dir", &vkr::Context::spv_dir)
-        .def("create_buffer", &vkr::Context::create_buffer, "nbytes"_a)
+        .def("create_buffer",
+             [](vkr::Context& c, size_t n) { return c.create_buffer(n, vkr::Mem::Device); },
+             "nbytes"_a)
         .def("upload",
              [](vkr::Context& c, vkr::Buffer& b, Bytes a, size_t offset) {
                  nb::gil_scoped_release rel;
