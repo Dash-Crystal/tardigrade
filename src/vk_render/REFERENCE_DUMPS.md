@@ -220,3 +220,18 @@ Vulkan parity on these windows (vkr raster cudaraster-exact, da076aa):
   ≤ 1 ulp, as for team draws), vm_gt_shade max |d| ≤ 3.6e-6, alpha exact; whole
   GPU side: weapon pixels 99.97–100% exact, max |d| 1 code, per-slot weapon
   pixel counts equal to torch's per-entity counts.
+
+### Native driver (`vkr_render`) against the `*_prodw` dumps
+Bundles exported with the exact prodw argv (`--content-root`, weapons; minus
+`--png-dir/--out/--aov-*`, plus `--export-bundle`) by the vk-phase6 exporter, rendered
+by `vkr_render --aov-dump`, compared by `tools/native_prodw_check.py` (weapon pixels =
+pixels whose `pre_blur_u8` differs between the `_prodw` and the no-weapon `_prod` dump):
+
+| view | frames passing | PSNR | px > 4/255 | weapon px | exact | max \|d\| |
+|---|---|---|---|---|---|---|
+| ego | 8/8 | 98.3–103.1 | 0 % | 3,047 | 100 % | 0 |
+| gow | 8/8 | 95.4–97.5 | 0 % | 27,100 | 99.97 % | 1 |
+| sm64 | 8/8 | 95.1–100.5 | 0 % | 43,570 | 99.99 % | 1 |
+| ac | 8/8 | 96.1–97.5 | 0 % | 19,660 | 99.995 % | 1 |
+
+Identical to the Python-driven Vulkan path's numbers on the same dumps.
