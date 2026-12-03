@@ -1,0 +1,74 @@
+#version 460
+// vkr raster resolve: triangle-id image -> nvdiffrast rast output (u, v, z/w, id+1).
+// Port of RasterizeCudaFwdShaderKernel, nvdiffrast csrc/common/rasterize.cu:15-94
+// (nvdiffrast 0.4.0). Same expression order; fma() placed where nvcc contracts.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Pos { vec4 pos[]; };
+layout(std430, binding = 2) readonly buffer Tri { int tri[]; };
+layout(std430, binding = 3) writeonly buffer Out { vec4 outv[]; };
+layout(push_constant) uniform PC {
+    uint B, H, W, V, T;
+    float xs, xo, ys, yo;
+} pc;
+
+float saturate_cuda(float x) { return x > 0.0 ? min(x, 1.0) : 0.0; }  // NaN -> 0
+
+float triidx_to_float(uint x) {  // common.h:193
+    if (x <= 0x01000000u) return float(x);
+    return uintBitsToFloat(0x4a800000u + x);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint npix = pc.B * pc.H * pc.W;
+    if (idx >= npix) return;
+    uint px = idx % pc.W;
+    uint py = (idx / pc.W) % pc.H;
+    uint pz = idx / (pc.W * pc.H);
+
+    uint t = ids[idx];
+    if (t == 0u || t > pc.T) { outv[idx] = vec4(0.0); return; }
+    int triIdx = int(t) - 1;
+    int vi0 = tri[triIdx * 3 + 0];
+    int vi1 = tri[triIdx * 3 + 1];
+    int vi2 = tri[triIdx * 3 + 2];
+    if (vi0 < 0 || vi0 >= int(pc.V) || vi1 < 0 || vi1 >= int(pc.V) || vi2 < 0 || vi2 >= int(pc.V)) {
+        outv[idx] = vec4(0.0);
+        return;
+    }
+    uint base = pz * pc.V;
+    vec4 p0 = pos[base + uint(vi0)];
+    vec4 p1 = pos[base + uint(vi1)];
+    vec4 p2 = pos[base + uint(vi2)];
+
+    precise float fx = fma(pc.xs, float(px), pc.xo);
+    precise float fy = fma(pc.ys, float(py), pc.yo);
+    precise float p0x = fma(-fx, p0.w, p0.x);
+    precise float p0y = fma(-fy, p0.w, p0.y);
+    precise float p1x = fma(-fx, p1.w, p1.x);
+    precise float p1y = fma(-fy, p1.w, p1.y);
+    precise float p2x = fma(-fx, p2.w, p2.x);
+    precise float p2y = fma(-fy, p2.w, p2.y);
+    precise float a0 = fma(p1x, p2y, -(p1y * p2x));
+    precise float a1 = fma(p2x, p0y, -(p2y * p0x));
+    precise float a2 = fma(p0x, p1y, -(p0y * p1x));
+
+    precise float iw = 1.0 / (a0 + a1 + a2);
+    precise float b0 = a0 * iw;
+    precise float b1 = a1 * iw;
+
+    precise float z = fma(p2.z, a2, fma(p1.z, a1, p0.z * a0));
+    precise float w = fma(p2.w, a2, fma(p1.w, a1, p0.w * a0));
+    precise float zw = z / w;
+
+    b0 = saturate_cuda(b0);
+    b1 = saturate_cuda(b1);
+    precise float bs = 1.0 / max(b0 + b1, 1.0);
+    b0 *= bs;
+    b1 *= bs;
+    zw = isnan(zw) ? 1.0 : clamp(zw, -1.0, 1.0);
+
+    outv[idx] = vec4(b0, b1, zw, triidx_to_float(t));
+}

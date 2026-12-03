@@ -1,0 +1,7 @@
+#version 460
+// vkr core self-test kernel (not a torch port): copies a full 128-byte push block
+// (32 uint words) into o[0..31], checking the 128-byte limit end to end.
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 0) writeonly buffer O { uint o[]; };
+layout(push_constant) uniform PC { uint w[32]; } pc;
+void main() { o[gl_LocalInvocationID.x] = pc.w[gl_LocalInvocationID.x]; }
