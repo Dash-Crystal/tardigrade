@@ -76,3 +76,77 @@ byte-identical before/after (8/8, `--batch 8`). The Vulkan backend replaces
 `render_window` and has nothing to mirror.
 
 **Effect.** `gbuffer=53913600` packed values for an 8-frame batch (was RAISED).
+
+## 4. Player rendering
+
+Image: `scratchpad/fixes/gow_f4_before_after.png` (gow, frame 4; left = old
+torch, right = fixed torch).
+
+### 4a. Colour space — fixed
+**Wrong.** `vm_gt_shade` used the sRGB colour page as linear albedo, and the
+lit (linear) result was composited straight into the display-encoded world
+frame, with no `hdr_store` and no `** (1/2.2)`. Players were lit and encoded
+unlike the world around them (darker, over-saturated).
+**Changed.** torch: `vm_gt_shade(..., albedo_srgb=True)` linearises the page
+(`** 2.2`, the world's `_post_chain:93`) before F0/diffuse; `playermodel_pass`
+encodes the layer with the world's own `_tone_encode(_hdr_store(acc_rgb))`
+before compositing. Default `albedo_srgb=False` keeps the (off-in-production)
+viewmodel unchanged. Vulkan: `vm_gt_shade.comp` (`pow22`), `pm_composite.comp`
+(fp16 RNE store + `encode_pow22` per layer sample) — used by both the Python
+passes and the native driver (no CPU change needed).
+**Effect.** Players now sit in the world's lighting (vest/skin/cloth match the
+plaster brightness). `--vk-check` gow with weapons: 8/8 PASS, PSNR 97–104 dB,
+max |d| 1.
+
+### 4b. "Idle frozen at t=0" — root cause was the clip choice
+**Measured.** Every absolute character idle in `agents.clips.pt` is a HELD pose
+(0 source units of travel across its frames) except `idles_pistol.vnmclip`,
+whose 5 frames in 0.133 s are pose variants 14 units apart, not motion.
+`_PMClipSet.pick` prefers clips that move, so every standing player got that
+pose set at t=0. Driving it by time (first attempt) flickered through the
+variants (a squat appeared) — wrong.
+**Changed.** `anim_script.STATIONARY_EVENTS = ("idle", "crouch")`: their phase is
+TIME (`tick / tick_rate`, plus a stated per-entity offset from a crc32 of the
+key, so groups do not breathe in lockstep) instead of distance travelled, and
+`pick()` prefers the authored STATIC stance for those events (`idle_pistol`,
+`idle_rifle`, `idle_knife`, …). Walk/run keep distance phase.
+**Effect.** Standing players use the authored idle stance. They do not
+visibly "breathe": CS2's idle motion is in ADDITIVE layers, which this renderer
+refuses (no read of the base pose they apply to). Genuinely animated stationary
+loops (e.g. the 5 s hostage idles) now play instead of freezing.
+
+### 4c. Sun shadow on players — NOT applied: the world CSM is built from the wrong side
+Implemented (`vm_gt_shade(..., atten=...)` + `gt_csm_shadow` at player
+positions), measured, and backed out. Every player pixel read **0.000**. Probe
+at the player positions, offset along the sun direction:
+
+| offset toward sun | -2 m | 0 | +5 m | +15 m | +25 m | +40 m |
+|---|---|---|---|---|---|---|
+| mean CSM (1 = lit) | 0.992 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+
+A point 40 m above the rooftops toward the sun cannot be shadowed, and a point
+2 m below the floor cannot be lit. Cause: `gt_build_csm`
+(`stages/50_lighting_csm.py:38-47`) places the light camera at
+`center - sun_dir * radius`, i.e. on the side OPPOSITE the sun, so the shadow
+map is captured from below; world receivers sit on their own depth and pass
+partially through the bias (world `csm` mean ≈ 0.3, almost never > 0.9).
+Fixing it changes WORLD lighting everywhere (the file documents earlier metric
+regressions around this sign), so it is outside these five fixes and needs a
+decision. The `atten` parameter is kept so players can take the CSM once it is
+correct. The screen-space shadow was not added (its target is the world's depth).
+
+### 4d. Weapon-specific clips — fixed where the clip set allows
+**Changed.** `_PMClipSet._weapon_tags` returns an ordered tag list: C4 → `c4`,
+grenades → `grenade`, molotov/incendiary → `molotov`, `grenade`, dual berettas →
+`elite`, Zeus → `taser`, knives/daggers → `knife`, each falling back to the
+`pistol` stance; `pick` tries them in order (crouch preference applied to the
+fallback too). When a cycle clip is swapped for the weapon's clip, `t` is
+rescaled to the new clip's duration (it was computed against the scripter's
+clip). The log line says `ITEM CLIP UNAVAILABLE` when the item's own clip is
+missing.
+**Measured limit.** The C4, grenade, molotov, elite and taser IDLE clips are all
+additive (refused, see 4b); their absolute clips are draw/pull/throw/plant (now
+selected for those events). Holding the end of `draw_c4` was tried and rejected:
+in that clip the bomb is driven by the C4's own skeleton block, so the rigid
+`wpn` attachment drew 0 px. Standing C4 carriers therefore use the pistol
+stance, stated on the log line; the bomb is drawn in both hands (3,117 px, gow f4).

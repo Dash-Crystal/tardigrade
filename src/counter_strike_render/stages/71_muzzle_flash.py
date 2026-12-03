@@ -1202,17 +1202,44 @@ class _PMClipSet(_anim.ClipSet):
     ])
 
     @staticmethod
-    def _weapon_tag(weapon_name):
+    def _weapon_tags(weapon_name):
+        """Clip-path tags to try, most specific first (FIXES.md #4d).
+
+        The clip set has its own clips for the bomb (equipment/c4), the
+        grenades (grenade/_default_grenade, grenade/grenade_molotov), dual
+        pistols (pistol/pistol_elite), the taser (pistol/pistol_taser) and
+        each knife; before this only rifle/pistol/knife were recognised, so
+        the C4 carrier fell through to the first moving clip -- a pistol
+        idle. Returns [] for an unknown item (unchanged fallback)."""
         if weapon_name is None:
-            return None
+            return []
         w = str(weapon_name)
+        lw = w.lower()
         if w in _PMClipSet._RIFLE_WEAPONS:
-            return "rifle"
+            return ["rifle"]
+        if w == "Dual Berettas":
+            return ["elite", "pistol"]
         if w in _PMClipSet._PISTOL_WEAPONS:
-            return "pistol"
-        if "knife" in w.lower() or "bayonet" in w.lower() or "karambit" in w.lower():
-            return "knife"
-        return None
+            return ["pistol"]
+        # Held items fall back to the PISTOL stance (the two-handed held
+        # pose) where the item's own clip for an event is additive-only.
+        if "c4" in lw:
+            return ["c4", "pistol"]
+        if "zeus" in lw or "taser" in lw:
+            return ["taser", "pistol"]
+        if "molotov" in lw or "incendiary" in lw:
+            return ["molotov", "grenade", "pistol"]
+        if "grenade" in lw or "flashbang" in lw or "decoy" in lw:
+            return ["grenade", "pistol"]
+        if "knife" in lw or "bayonet" in lw or "karambit" in lw \
+                or "dagger" in lw:
+            return ["knife"]
+        return []
+
+    @staticmethod
+    def _weapon_tag(weapon_name):
+        tags = _PMClipSet._weapon_tags(weapon_name)
+        return tags[0] if tags else None
 
     def pick(self, event, key=0, weapon=None, crouch=None):
         lst = self.events.get(event) or []
@@ -1221,9 +1248,19 @@ class _PMClipSet(_anim.ClipSet):
         absolute = [c for c in lst if not c.get("additive")
                     and "hostage" not in c["clip"].lower()]
         moving = [c for c in absolute if self.moves(c)]
-        tag = self._weapon_tag(weapon)
-        if tag:
-            for pool in (moving, absolute):
+        # A STANDING event prefers the authored STATIC stance (FIXES.md
+        # #4b): every absolute character idle in agents.clips.pt is a held
+        # pose (0 units of travel across its frames) except idles_pistol,
+        # whose 5 frames in 0.133 s are pose VARIANTS (14 units apart), not
+        # motion. "Prefer clips that move" is right for locomotion and
+        # picked that pose set here.
+        if event in _anim.STATIONARY_EVENTS:
+            static = [c for c in absolute if not self.moves(c)]
+            pools = (static, moving, absolute)
+        else:
+            pools = (moving, absolute)
+        for tag in self._weapon_tags(weapon):
+            for pool in pools:
                 matched = [c for c in pool if tag in c["clip"].lower()]
                 if matched and crouch is not None:
                     pref = [c for c in matched
@@ -1232,10 +1269,13 @@ class _PMClipSet(_anim.ClipSet):
                         matched = pref
                 if matched:
                     return matched[int(key) % len(matched)]
-        if moving:
-            return moving[int(key) % len(moving)]
-        if absolute:
-            return absolute[int(key) % len(absolute)]
+        for pool in pools:
+            if pool and crouch is not None:
+                pref = [c for c in pool
+                        if ("crouch" in c["clip"].lower()) == bool(crouch)]
+                pool = pref or pool
+            if pool:
+                return pool[int(key) % len(pool)]
         return super().pick(event, key=key)
 
     def census(self):

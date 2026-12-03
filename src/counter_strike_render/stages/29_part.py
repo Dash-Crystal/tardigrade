@@ -284,8 +284,30 @@ def pm_script(ents, tick):
         if wpn_name and hasattr(cs, '_weapon_tag'):
             ducking = e.get("duck_button") or e.get("duck_amount", 0) > 0.5
             better = cs.pick(ev, key=0, weapon=wpn_name, crouch=ducking)
-            if better is not None:
+            if better is not None and better is not clip:
+                # t was computed against the scripter's clip. A one-shot's t
+                # is elapsed seconds and carries over; a cycle's t is a PHASE
+                # of that clip's duration, so rescale it to the new clip
+                # (FIXES.md #4d -- before, a swapped cycle could sample past
+                # the new clip's end).
+                if ev not in ("shoot", "draw", "reload"):
+                    t = float(t) / max(float(clip["duration"]), 1e-6) \
+                        * float(better["duration"])
                 clip = better
+            # An item whose own clips for this event are ALL ADDITIVE (C4,
+            # grenades, molotov, dual berettas, taser idles -- measured in
+            # agents.clips.pt) cannot be honoured: additive layers need a
+            # base pose this lane has no read of, and composing them under
+            # a guessed convention is refused. Say so on the line it drives
+            # (FIXES.md #4d) instead of letting another weapon's clip pass
+            # for the item's own.
+            _tags = cs._weapon_tags(wpn_name) if hasattr(cs, "_weapon_tags") \
+                else []
+            if _tags and _tags[0] not in clip["clip"].lower():
+                why = list(why) + [
+                    f"ITEM CLIP UNAVAILABLE: {wpn_name!r} has no absolute "
+                    f"{ev!r} clip (its own are additive); fallback "
+                    f"{clip['clip'].rsplit('/', 1)[-1]} used"]
         if not cs.moves(clip):
             # SAID ON THE LINE IT DRIVES. The event, the clip name and the
             # advancing t are all true here and all of them read as motion;
