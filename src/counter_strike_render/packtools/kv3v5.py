@@ -76,6 +76,8 @@ TRAILER = 0xFFEEDD00
 # INT64_ZERO/ONE. First met in CS2 build 2000951 (weapon_c4, weapon_rif_aug,
 # weapon_pist_revolver .vmdl_c); semantics READ from ValveResourceFormat's
 # BinaryKV3.NodeType.cs / BinaryKV3.cs (`return 0U` / `return 1U`).
+# Independently confirmed by measurement: in the 2000880 entity lump the same
+# keys hold 0 for every type-26 node (46/46) and 1 for type-27 (1/1).
 
 
 class Kv3Error(Exception):
