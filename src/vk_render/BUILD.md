@@ -65,23 +65,20 @@ ms/frame (playermodels' vertex placement 0.31 of it) and there is no mid-batch
 host sync (the Python passes' per-frame host decisions run on the device, see
 CONTRACT.md).
 
-Parity (bundles re-exported with the vk-phase6 exporter: AOPROXY_SET as torch has it,
-`sfam` in the pass list; no manifest patching):
-- vs the Python-driven Vulkan passes (`VKR_CHECK_SAVE` of `--vk-check` runs of the
-  same windows, `tools/native_vs_pyvk.py`): `inferno_p0_ego_prod` 8 frames, **83/83
-  AOVs bit-identical** (rast_*, alb, nrm, fam_pix, dirocc, baked, csm, gt_rgb,
-  composed, hdr, post_encode_u8, pre_blur_u8 incl. both player teams,
-  post_blur_u8, ...); `surf_fam` 4 frames (water, vertexlit, black_unlit, lmg):
-  81/83 identical, the 2 others are pre/post_blur_u8 because that bundle was
-  exported without `--playermodels` while the check run drew players
-  (post_encode_u8 identical).
-- vs torch: rast_o/k/b, dirocc_occ_rt, dirocc bit-exact; post_blur_u8 max 1 code
-  (69 of 12.4M values over 8 frames); alb / composed differ only by torch's float64
-  weather (RIPPLE) residual.
-- WITH weapons (`--content-root`, `tools/native_prodw_check.py` vs
-  `aov/inferno_p0_<v>_prodw`): 32/32 frames pass, PSNR 95.1-103.1 dB, 0 px > 4/255;
-  weapon pixels ego 3047 (100 % exact), gow 27100 (99.97 %), sm64 43570 (99.99 %),
-  ac 19660 (99.995 %), max |d| 1.
+Parity (vk-phase6, POST renderer fixes 7899ea9; bundles re-exported by the fixed
+exporter: AOPROXY_SET as torch has it, `sfam` in the pass list; no manifest patching):
+- vs the Python-driven Vulkan passes (fresh `--vk-check` runs with `VKR_CHECK_SAVE`,
+  `tools/native_vs_pyvk.py`): **83/83 AOVs bit-identical** on `inferno_p0_ego_prod`
+  (8 frames, players) and on `surf_fam` (4 frames: water, vertexlit, black_unlit, lmg).
+- vs torch, same runs: rast_o, alb, dirocc_occ_rt, dirocc, composed, post_encode_u8
+  **bit-exact** (the RIPPLE float32 fix removed the old float64 residual);
+  pre_blur_u8 / post_blur_u8 differ on 32-40 of 12.4M values by 1 code (player pixels);
+  surf_fam: every compared AOV bit-exact.
+- WITH weapons vs `aov/inferno_p0_<v>_prodw2` (`tools/native_prodw_check.py`, weapon
+  mask = union of `pm_keep_w_*`): **32/32 frames pass**, PSNR 97.3-110.0 dB, 0 px >
+  4/255; weapon pixels ego 3,046 (100 %), gow 27,072 (99.985 %), sm64 44,846
+  (99.993 %), ac 19,701 (99.990 %), max |d| 1.
+- Pre-fix numbers (against `_prodw`) are in REFERENCE_DUMPS.md for history.
 
 ### Shaders
 CMake globs every top-level `shaders/*.comp|*.vert|*.frag` plus `core/shaders/*.comp`

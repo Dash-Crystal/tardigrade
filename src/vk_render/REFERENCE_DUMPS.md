@@ -253,3 +253,15 @@ before those fixes are no longer references for parity; use:
 Each `_prodw2` run: RC=0, no tracebacks; the G-buffer step no longer raises
 (FIXES.md #3). The pre-fix dumps (`_prod`, `_prodw`, `players_<v>`) are kept for
 history only.
+
+### Native driver (`vkr_render`) against `_prodw2` (post-fix)
+Bundles exported with each dump's own `argv.txt` (minus outputs, plus
+`--export-bundle`) by the vk-phase6 tree (merged with 7899ea9); weapon mask = union
+of the dump's `pm_keep_w_*` (orientation picked by overlap with player pixels: 100 %).
+
+| view | frames passing | PSNR | px > 4/255 | weapon px | exact | max \|d\| |
+|---|---|---|---|---|---|---|
+| ego | 8/8 | 101.0–110.0 | 0 % | 3,046 | 100 % | 0 |
+| gow | 8/8 | 97.3–104.0 | 0 % | 27,072 | 99.985 % | 1 |
+| sm64 | 8/8 | 100.5–104.0 | 0 % | 44,846 | 99.993 % | 1 |
+| ac | 8/8 | 98.0–102.3 | 0 % | 19,701 | 99.990 % | 1 |
