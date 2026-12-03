@@ -1,0 +1,36 @@
+#version 460
+// fam_pix_any.comp -- the HOST ops of passes_surf.surface_pbr (80:575) moved
+// to the device for vkr_render (no per-frame download):
+//   fp = where(fg_o, MAT_FAM[mid], FAM_UNATTRIBUTED)        (exact int gather)
+//   simple_any = (fp == FAM_SIMPLE).any(); s3lp_any = (fp == FAM_SIMPLE_3LP).any()
+// The two flags are OR-reduced into red[0], red[1]; the C++ driver reads them
+// back once per inner chunk (they are push constants of simple_dispatch).
+//
+// Buffers: b0 fg_o u8 (B,H,W) as words, b1 mid int32 (B,H,W), b2 MAT_FAM int32 (M),
+//          b3 fam_pix int32 (B,H,W) out, b4 red uint[>=2] (zeroed by the caller)
+// Push: n, unattr, fs, f3, nmat.   Dispatch: ceil(n/256).
+#extension GL_GOOGLE_include_directive : require
+#include "common/ss_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Fg { uint fg_w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Mid { int mid[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MatFam { int mat_fam[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer FamPix { int fam_pix[]; };
+layout(std430, set = 0, binding = 4) buffer Red { uint red[]; };
+
+layout(push_constant) uniform PC { uint n; int unattr; int fs; int f3; int nmat; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    int fp = pc.unattr;
+    if (VKR_U8_AT(fg_w, i) != 0u) {
+        int m = mid[i];
+        if (m < 0) m += pc.nmat;               // numpy negative index
+        fp = mat_fam[m];
+    }
+    fam_pix[i] = fp;
+    if (fp == pc.fs) atomicOr(red[0], 1u);
+    if (fp == pc.f3) atomicOr(red[1], 1u);
+}
