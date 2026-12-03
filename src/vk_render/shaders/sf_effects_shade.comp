@@ -1,0 +1,220 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// sf_effects_shade.comp -- csgo_effects (census-enabled class,
+// --sf-effects ON because de_inferno carries 160 faces of it, all BLEND).
+//
+// Ports, per pixel of the BLEND raster:
+//  * the call site in `_shade_blend`, stages/80_render_window.py:1629-1651
+//      i_b  = (rast_b.w - 1).clamp(0); mid_b = sub_mid[m_bl][i_b];
+//      nrm_b = sub_norm[m_bl][i_b]    (_raster, 57_simple3lp.py:1067)
+//      wp_e = dr.interpolate(VS_VPOS, rast_b)            -> input b9
+//      _zl  = _frag_depth(depth_o, fg_o)  OPAQUE class  -> input b11
+//             (frag_depth.comp on depth_o / fg_o, NOT the composited depth)
+//      _fwd = _nrm(fwd);  nrm = _nrm(nrm_b)
+//      _ffe = (_nrm(nrm_b) . _nrm(eye - wp_e)) >= 0
+//      on   = MAT_FAM[mid_b] == FAM_EFFECTS
+//      rgb_b = rgb_b*(1-on) + e_rgb*on ; a_raw = a_raw*(1-on) + e_a*on
+//    With --glass off rgb_b/a_raw entering here are alb_b.rgb/alb_b.a, so
+//    this kernel rewrites the shade_albedo scratch alb_b IN PLACE; wave-1
+//    shade_blend.comp then consumes it unchanged (water_fancy_shade.comp,
+//    if dispatched, runs between the two, after this one).
+//    --sf-tools-vis is 0 in production: :1652-1661 NOT ported (refuse).
+//  * sf_effects_shade, stages/55_water.py:1217-1390 (L = _SF_NULL), static
+//    combo SC = SF_COMBO["effects"] (05_part.py:932-943) as push flags.
+//    Production ("csgo_effects static 10"): additive ON, depth_feather ON,
+//    tint_mask OFF; backfaces / fog are resolved from the material columns
+//    sf_fx_backfaces / sf_fx_fog_enabled (both 1 on material 81) -> ON.
+//    All five arms are ported.
+//
+// Buffers (set 0):
+//   b0  rast_b  float32 (B,H,W,4)  blend-class raster
+//   b1  f_norm  float32 (Fb,3)     sub_norm[m_bl]
+//   b2  f_mid   int32   (Fb,)      sub_mid[m_bl]
+//   b3  mat_fam int32   (M,)       MAT_FAM
+//   b4  ext2    float32 (M,NC)     MAT_EXT2
+//   b5  cols    int32   (28,)      EXT2[k] for k in:
+//        0 sf_fx_opacity_scale 1 sf_fx_fresnel_exp 2 sf_fx_fresnel_falloff
+//        3 sf_fx_fresnel_min 4 sf_fx_fresnel_max 5 sf_fx_feather_dist
+//        6 sf_fx_feather_falloff 7 sf_fx_fade_dist 8 sf_fx_fade_falloff
+//        9 sf_fx_fade_min 10 sf_fx_fade_max 11 sf_fx_color_boost
+//        12 sf_fx_has_tintmask 13 sf_fx_has_mask1 14 sf_fx_has_mask2
+//        15 sf_fx_has_mask3, then for i in 1..3: sf_fx_m{i}_pu, _pv, _su,
+//        _sv  (16..27)
+//   b6  ttab    int32   (4,M)      rows T_SF_FXM1, T_SF_FXM2, T_SF_FXM3,
+//                                  T_SF_FXTINT
+//   b7  famtex  uint32  (L,TF,TF)  FAMTEX as RGBA words
+//   b8  uv_b    float32 (B,H,W,2)
+//   b9  wp_e    float32 (B,H,W,3)
+//   b10 vcb     float32 (B,H,W,4)  vertex colour on rast_b
+//   b11 zl      float32 (B,H,W)    _frag_depth(depth_o, fg_o)
+//   b12 eye     float32 (B,3)
+//   b13 fwd     float32 (B,3)      raw fwd[c0:c1] (normalised here)
+//   b14 tsec    float32 (B,)       tsec[c0:c1] (zeros when tsec is None)
+//   b15 fogcb   float32 (26,)      common/sf_fog.glsl
+//   b16 alb_b   float32 (B,H,W,4)  IN/OUT
+// Push (40 B): npix, hw, ncol, nmat, TF, fam_effects,
+//   flags (bit0 SC.backfaces, bit1 SC.depth_feather, bit2 SC.tint_mask,
+//          bit3 SC.fog, bit4 SC.additive),
+//   invS = float32(1)/float32(0.0254),
+//   lin_sc = float32(2.0/_p23), lin_bi = float32((_p22-1.0)/_p23) with
+//   _p22 = -(800+0.05)/(800-0.05), _p23 = -2*800*0.05/(800-0.05) in double.
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/sf_fog.glsl"
+#include "common/sample_u8.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer FNorm { float f_norm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer FMid { int f_mid[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MatFam { int mat_fam[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Ext2 { float ext2[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Cols { int cols[]; };
+layout(std430, set = 0, binding = 6) readonly buffer TTab { int ttab[]; };
+layout(std430, set = 0, binding = 7) readonly buffer FamTex { uint famtex[]; };
+layout(std430, set = 0, binding = 8) readonly buffer UVB { vec2 uv_b[]; };
+layout(std430, set = 0, binding = 9) readonly buffer WPE { float wp_e[]; };
+layout(std430, set = 0, binding = 10) readonly buffer VCB { vec4 vcb[]; };
+layout(std430, set = 0, binding = 11) readonly buffer ZL { float zl[]; };
+layout(std430, set = 0, binding = 12) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 13) readonly buffer Fwd { float fwd[]; };
+layout(std430, set = 0, binding = 14) readonly buffer TSec { float tsec[]; };
+layout(std430, set = 0, binding = 15) readonly buffer FogCB { float fogcb[]; };
+layout(std430, set = 0, binding = 16) buffer AlbB { vec4 alb_b[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint hw;
+    uint ncol;
+    uint nmat;
+    int TF;
+    int fam_effects;
+    uint flags;
+    float invS;
+    float lin_sc;
+    float lin_bi;
+} pc;
+
+VKR_DEFINE_SAMPLE_U8(sample_fam, famtex, pc.TF)
+
+#define E2(j) VKR_E2(ext2, cols, pc.ncol, m, j)
+#define TT(row) ttab[uint(row) * pc.nmat + uint(m)]
+
+// L.pow(a, tensor_b) = a.clamp(min=0) ** b -> powf.  powf(x, 1) == x
+// exactly; GLSL pow(x, 1) is not, so that case is kept exact here (the
+// de_inferno material has feather_falloff = fade_falloff = 1.0).
+float sf_pow_t(float a, float b) {
+    float x = max(a, 0.0);
+    if (b == 1.0) return x;
+    return powf_t(x, b);
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    uint bi = p / pc.hw;
+    vec4 r = rast[p];
+    int ib = max(int(r.w) - 1, 0);
+    int m = f_mid[ib];
+    float on = (mat_fam[m] == pc.fam_effects) ? 1.0 : 0.0;
+    bool sc_bf = (pc.flags & 1u) != 0u, sc_df = (pc.flags & 2u) != 0u;
+    bool sc_tm = (pc.flags & 4u) != 0u, sc_fog = (pc.flags & 8u) != 0u;
+    bool sc_add = (pc.flags & 16u) != 0u;
+
+    vec3 e = vec3(eye[3u * bi], eye[3u * bi + 1u], eye[3u * bi + 2u]);
+    vec3 wpe = vec3(wp_e[3u * p], wp_e[3u * p + 1u], wp_e[3u * p + 2u]);
+    vec3 nb = nrm_t(vec3(f_norm[3 * ib], f_norm[3 * ib + 1], f_norm[3 * ib + 2]));
+    // call site :1638-1640
+    bool ffe = dot3_t(nb, nrm_t(e - wpe)) >= 0.0;
+    vec3 vf = nrm_t(vec3(fwd[3u * bi], fwd[3u * bi + 1u], fwd[3u * bi + 2u]));
+    float t = tsec[bi];
+    vec4 col = alb_b[p];
+    vec4 vc = vcb[p];
+    vec2 uvp = uv_b[p];
+
+    // ---- :1247-1258 --------------------------------------------------
+    float sgn = sc_bf ? (ffe ? 1.0 : -1.0) : 1.0;
+    vec3 nn = nrm_t(nb * sgn);                                    // :1251
+    precise vec3 wp = wpe + vec3(0.0);                            // :1252
+    precise vec3 rgb = col.rgb * vc.rgb;                          // :1254
+    precise float a_t0 = col.a * E2(0);                           // :1255
+    precise float a_t = vc.a * a_t0;                              // :1256
+    rgb = rgb * 1.0;                                              // :1257
+    precise vec3 d = wp - e;                                      // :1258
+    precise vec3 ds = d * pc.invS;
+    vec3 vneg = -nrm_t(ds);                                       // :1259-1260
+
+    // ---- :1265-1310 S_DEPTH_FEATHER ------------------------------------
+    float fd = 1.0;
+    if (sc_df) {
+        float zraw = zl[p];
+        precise float lin0 = (zraw - 0.0) * 1.0;   // L.sub(.,0.0); L.div(.,1.0) = *1
+        float lin1 = clamp(lin0, 0.0, 1.0);
+        precise vec3 dd = wp - e;
+        precise float lin2 = lin1 * pc.lin_sc;
+        precise float lin = lin2 + pc.lin_bi;
+        float pr = dot3_t(vf, dd);
+        precise float den = lin * pr;
+        float den2 = (abs(den) < 1e-6) ? 1e-6 : den;
+        float inv = div_rn(1.0, den2);
+        precise vec3 hit = e + dd * inv;
+        precise float fd0 = len3_t(wp - hit) * pc.invS;
+        float fd1 = div_rn(fd0, max(E2(5), 1e-4));
+        fd = sf_pow_t(clamp(fd1, 0.0, 1.0), E2(6));
+    }
+
+    // ---- :1312-1319 facing ramp ----------------------------------------
+    float nd = clamp(dot3_t(vneg, nn), 0.0, 1.0);
+    precise float fr0 = sf_pow_t(nd, E2(1)) * E2(2);
+    float fr = mix_t(E2(3), E2(4), clamp(fr0, 0.0, 1.0));
+
+    // ---- :1321-1332 erosion masks --------------------------------------
+    float mk[3];
+    for (int i = 0; i < 3; ++i) {
+        precise vec2 pan = vec2(E2(16 + 4 * i), E2(17 + 4 * i)) * t;
+        precise vec2 sc = uvp * vec2(E2(18 + 4 * i), E2(19 + 4 * i));
+        precise vec2 q = sc + pan;
+        float mv = sample_fam(q, TT(i)).x;
+        float h = E2(13 + i);
+        precise float mm = mv * h + (1.0 - h);
+        mk[i] = mm;
+    }
+
+    // ---- :1334-1340 distance fade --------------------------------------
+    float fdist = max(E2(7), 1e-4);
+    vec3 fv = vec3(div_rn(ds.x, fdist), div_rn(ds.y, fdist), div_rn(ds.z, fdist));
+    float fl = clamp(len3_t(fv), 0.0, 1.0);
+    float fm = sf_pow_t(mix_t(E2(9), E2(10), fl), E2(8));
+
+    // ---- :1342-1349 product --------------------------------------------
+    precise float ero = ((((mk[0] * mk[1]) * mk[2]) * fr) * fd) * fm;
+    precise float a_t2 = a_t * ero;
+    a_t = a_t2;
+    precise vec3 rgb2 = rgb * E2(11);
+    rgb = rgb2;
+
+    // ---- :1355-1358 S_TINT_MASK ----------------------------------------
+    if (sc_tm) {
+        float tm = sample_fam(uvp, TT(3)).x;
+        precise float k = tm * E2(12);
+        rgb = mix_t(col.rgb, rgb, k);
+    }
+
+    // ---- :1367-1389 fog ------------------------------------------------
+    if (sc_fog) {
+        SfFogCB cb;
+        VKR_SF_FOG_LOAD(fogcb, cb)
+        precise vec3 dsrc = (wp - e) * pc.invS;                    // :1367
+        precise float hz = wp.y * pc.invS;
+        float fgr = sf_grad_ramp(dsrc, hz, cb);                    // :1369-1374
+        if (sc_add) { precise float q = a_t * (1.0 - fgr); a_t = q; }
+        else rgb = mix_t(rgb, cb.fog, fgr);
+        float fcu = sf_cube_ramp(dsrc, hz, cb);                    // :1379-1384
+        if (sc_add) { precise float q = a_t * (1.0 - fcu); a_t = q; }
+        else rgb = mix_t(rgb, cb.fog, fcu);
+    }
+    float e_a = clamp(a_t, 0.0, 1.0);
+
+    // ---- composite :1648-1651 ------------------------------------------
+    alb_b[p] = vec4(blend01_t(col.rgb, rgb, on), blend01_t(col.a, e_a, on));
+}

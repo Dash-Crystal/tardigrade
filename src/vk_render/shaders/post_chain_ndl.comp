@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// post_chain_ndl.comp -- the sun N.L that `_post_chain` carries into the
+// lmg_family_shade dispatch and the legacy sun GGX lobe.
+//
+// Ports stages/40_post_chain.py (production: two_sided None, shadow
+// (`vis`) None, irradiance (`irr`) None, ss_shadow = ss88_o,
+// wet_scatter = wet_sc_o from weather_wet.comp):
+//   :41-42   ndl_raw = normal @ sun_dir ; ndl = ndl_raw.clamp(0, 1)
+//   :43-49   two_sided mix                         -- None, not ported
+//   :94-104  wet-scatter rewrite (wet_scatter is not None):
+//              _s = wet_scatter.clamp(0, 1) ; _nl2 = normal @ sun_dir
+//              _wrapped = (((0.5 + ndl*0.5) + (1 - _nl2.clamp(0,1))**4)
+//                          * ((_nl2 + 0.2) * 4.0).clamp(0,1))
+//                         * (1.0 + (_nl2 - 1.0) * (1.0 - _s)).clamp(0,1)
+//              ndl = where(_s > 0, ndl + (_wrapped - ndl) * _s, ndl)
+//   :110-126 sunvis = ss_shadow (shadow/irradiance None) ; ndl *= sunvis
+//   :641-645 LMG_LIVE: ndl = sun_wrap_scatter(ndl, ..., t = 0)
+//            (passes/lighting.py:552-557: ndl*(1-0) + wrapped*0 == ndl for
+//            finite `wrapped`, so it is the identity and is NOT evaluated)
+// `normal` is the composited `nrm` that leaves the chunk loop (after the
+// mask/blend classes and weather_wet).  The output feeds
+// lmg_family_shade.comp (its `ndl` input) and post_chain_tail.comp.
+// `normal @ sun_dir` is a cuBLAS gemv: assumed fma(z,sz,fma(y,sy,x*sx))
+// (common/tmath.glsl matvec3_t) -- parity item.  `**4` is powf in torch;
+// pow4_t (two exact squarings) here, as wave 1's ggx.glsl does.
+//
+// Buffers (set 0):
+//   b0 normal  float32 (B,H,W,3)
+//   b1 wet_sc  float32 (B,H,W)     wet_sc_o (read iff flags bit0)
+//   b2 ss88    float32 (B,H,W)     ss88_o  (read iff flags bit1)
+//   b3 ndl     float32 (B,H,W)     OUT
+// Push: vec4 sun_dir; uint npix; uint flags (bit0 has_wet_scatter,
+//       bit1 has_ss_shadow).
+// Python must refuse if `vis` (SHADOW), `irr` (--lightmap) or two_sided
+// (--backfaces) is non-None: those factors are not ported.
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/ggx.glsl"
+#include "common/tmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 1) readonly buffer WetSc { float wet_sc[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SS88 { float ss88[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Ndl { float ndl_out[]; };
+
+layout(push_constant) uniform PC {
+    vec4 sun_dir;
+    uint npix;
+    uint flags;
+} pc;
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    vec3 n = vec3(nrm[3u*p], nrm[3u*p+1u], nrm[3u*p+2u]);
+    float ndl_raw = matvec3_t(n, pc.sun_dir.xyz);
+    float ndl = clamp(ndl_raw, 0.0, 1.0);
+    if ((pc.flags & 1u) != 0u) {
+        float s = clamp(wet_sc[p], 0.0, 1.0);
+        float nl2 = matvec3_t(n, pc.sun_dir.xyz);
+        precise float hr = (0.5 + ndl * 0.5) + pow4_t(1.0 - clamp(nl2, 0.0, 1.0));
+        precise float rp = clamp((nl2 + 0.2) * 4.0, 0.0, 1.0);
+        precise float gt = clamp(1.0 + (nl2 - 1.0) * (1.0 - s), 0.0, 1.0);
+        precise float wrapped = (hr * rp) * gt;
+        precise float nn = ndl + (wrapped - ndl) * s;
+        ndl = (s > 0.0) ? nn : ndl;
+    }
+    if ((pc.flags & 2u) != 0u) {
+        precise float v = ndl * ss88[p];
+        ndl = v;
+    }
+    ndl_out[p] = ndl;
+}
