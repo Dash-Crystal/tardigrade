@@ -221,13 +221,33 @@ def test_output_tail(ctx, dump):
     assert tie[bad].all() and bad.mean() < 1e-4
     st["hdr"] = ctx.buffer(ref)                       # isolate tone_encode
     pg.pass_tone_encode(st)
-    exact(st, z, ("encoded", "post_encode_u8"))
+    exact_tone(st, ref)
     st["pre_blur_u8"] = A(z, "pre_blur_u8")
     pg.pass_b3_blur(st)
     exact(st, z, ("post_blur_u8",))
     assert st["frame"].shape == (B, H, W, 3) and st["frame"].dtype == np.uint8
     for name, ms in sorted(ctx.timings(reset=True).items()):
         print(f"  gpu {name:18s} {sum(ms) / B:.3f} ms/frame ({len(ms)} calls)")
+
+
+def exact_tone(st, hdr):
+    """tone_encode vs torch's CURRENT arithmetic on the same hdr: since
+    FIXES.md #1 the tail is float32, so the reference is
+    `hdr.clamp(0, 1) ** (1 / 2.2)` on a float32 CUDA tensor (libdevice powf)
+    and `(x * 255).to(uint8)`. Dumps made before that fix hold the float64
+    encode and are not the reference any more."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA for torch's powf")
+    h = torch.from_numpy(np.ascontiguousarray(hdr, dtype=np.float32)).cuda()
+    e = h.clamp(0, 1) ** (1 / 2.2)
+    u = (e * 255).to(torch.uint8)
+    got_e = np.asarray(st["aov"]["encoded"]).reshape(hdr.shape)
+    got_u = np.asarray(st["post_encode_u8"].numpy()
+                       if hasattr(st["post_encode_u8"], "numpy")
+                       else st["post_encode_u8"]).reshape(hdr.shape)
+    assert n_ne(e.cpu().numpy(), got_e) == 0, "encoded"
+    assert n_ne(u.cpu().numpy(), got_u) == 0, "post_encode_u8"
 
 
 def test_tone_lut_matches_torch_float64():
@@ -295,15 +315,16 @@ def test_chain_on_vulkan_raster(ctx, dump):
 
 # ------------------------------------------- production-shaped dump ----
 PROD = os.path.expanduser(os.environ.get(
-    "VKR_PROD_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prod/"))
+    "VKR_PROD_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prodw2/"))
 
 
 @pytest.mark.skipif(not os.path.isfile(os.path.join(PROD, "chunk0003.npz")),
                     reason="no production-shaped dump")
 def test_prod_lod_per_frame(ctx):
-    """--lod-per-frame + players (REFERENCE_DUMPS.md): raster/interpolate per
-    inner chunk, and the tail. sky_pass must reproduce torch's batch-of-one
-    sky (frame 0's camera, GEMM einsum) to match."""
+    """--lod-per-frame + players (REFERENCE_DUMPS.md, `_prodw2` = after the
+    FIXES.md renderer fixes): raster/interpolate per inner chunk, and the
+    tail. sky_pass uses each inner chunk's own camera (GEMM einsum for a
+    batch of one); the frame-0 sky quirk is fixed (FIXES.md #2)."""
     z = np.load(os.path.join(PROD, "chunk0003.npz"), mmap_mode="r")
     g = np.load(os.path.join(PROD, "globals.npz"), mmap_mode="r")
     pg.register({k: None for k in pg.PASSES}, make_ns(z, g))
@@ -323,11 +344,21 @@ def test_prod_lod_per_frame(ctx):
                     uv.reshape(ref.shape[:3] + (2,))) == 0
     fg = A(z, "fg")
     B, H, W = fg.shape
-    st = {"ctx": ctx, "check": True, "aov": {}, "dims": (B, H, W),
-          "mvp": A(z, "mvp"), "composed": A(z, "composed"),
-          "fg": ctx.buffer(fg)}
-    pg.pass_sky_pass(st)
-    exact(st, z, ("sky", "scene_rgb"))
+    # the sky runs per INNER chunk with that chunk's own cameras, exactly as
+    # torch's _post_chain does under --lod-per-frame (FIXES.md #2)
+    mvp, comp = A(z, "mvp"), A(z, "composed")
+    sky_ref, scene_ref = A(z, "sky"), A(z, "scene_rgb")
+    for c0, c1 in np.asarray(z["world_rows"]):
+        sc = {"ctx": ctx, "check": True, "aov": {}, "dims": (c1 - c0, H, W),
+              "mvp": np.ascontiguousarray(mvp[c0:c1]),
+              "composed": np.ascontiguousarray(comp[c0:c1]),
+              "fg": ctx.buffer(np.ascontiguousarray(fg[c0:c1]))}
+        pg.pass_sky_pass(sc)
+        assert n_ne(sky_ref[c0:c1], np.asarray(sc["aov"]["sky"])
+                    .reshape(sky_ref[c0:c1].shape)) == 0, "sky"
+        assert n_ne(scene_ref[c0:c1], np.asarray(sc["aov"]["scene_rgb"])
+                    .reshape(scene_ref[c0:c1].shape)) == 0, "scene_rgb"
+    st = {"ctx": ctx, "check": True, "aov": {}, "dims": (B, H, W)}
     st["hdr"] = ctx.buffer(A(z, "hdr"))
     pg.pass_tone_encode(st)
     exact(st, z, ("encoded", "post_encode_u8"))
