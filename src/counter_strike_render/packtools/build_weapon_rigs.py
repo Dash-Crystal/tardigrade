@@ -44,6 +44,17 @@ def model_for(index, short):
             and os.path.basename(k).startswith("weapon_")
             and os.path.basename(k)[:-len(VMDL_EXT)].endswith(short)]
     if not hits:
+        # FALLBACK, only when the exact rule finds nothing: two rigs are named
+        # by a PREFIX of their model's last token -- rig `galil` ships
+        # weapon_rif_galilar, rig `incendiary` ships weapon_incendiarygrenade
+        # (CS2 2000951). Part models (_mag, _clip, ...) end in their own token
+        # and still do not match.
+        hits = [k for k in index
+                if k.startswith("weapons/models/") and k.endswith(VMDL_EXT)
+                and os.path.basename(k).startswith("weapon_")
+                and os.path.basename(k)[:-len(VMDL_EXT)].split("_")[-1]
+                .startswith(short)]
+    if not hits:
         return None
     return sorted(hits, key=lambda k: (k.count("/"), len(k)))[0]
 

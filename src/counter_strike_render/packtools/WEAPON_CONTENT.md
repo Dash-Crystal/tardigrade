@@ -65,8 +65,16 @@ attach point is invented):
 - `molotov`: `lighter` / `molotov` (two props)
 Drawing these needs a two-socket attach rule in the renderer; not done here.
 
-## Producer fix
-`kv3v5.py`: node types 26 / 27 (`UINT32_ZERO` / `UINT32_ONE`, payload-free constants)
+## vm/ result
+65 of 65 weapon skeletons (`animation/skeletons/weapons/*.vnmskel_c`) built, 283 MB
+(includes healthshot and every knife skin). First pass built 61; aug/c4 needed the KV3
+fix below, galil/incendiary the `model_for` fallback below.
+
+## Producer fixes
+1. `build_weapon_rigs.py` `model_for`: rigs `galil` and `incendiary` are named by a
+   PREFIX of their model's last token (`weapon_rif_galilar`, `weapon_incendiarygrenade`).
+   Added a fallback used only when the exact suffix rule finds nothing.
+2. `kv3v5.py`: node types 26 / 27 (`UINT32_ZERO` / `UINT32_ONE`, payload-free constants)
 are new in this game build and made `weapon_c4`, `weapon_rif_aug` and
 `weapon_pist_revolver` fail with "unknown KV3 node type 27". Semantics read from
 ValveResourceFormat (`BinaryKV3.NodeType.cs`, `BinaryKV3.cs`: `return 0U` / `return 1U`).
@@ -81,3 +89,13 @@ them (frame 4: t#0 glock18 212 px, t#2 87 px, t#5 71 px, t#4 c4 3,140 px; CTs ar
 off-screen). Visual check: the C4 is held in both hands in front of the body and the
 pistols sit in the extended hand. Mixed builds therefore join cleanly for these weapons.
 Known oddity (renderer, not content): the C4 carrier plays `idles_pistol`.
+
+Full production resolution: with `weapons/` and `vm/` in place,
+`--content-root ~/tardigrade-render/content --map de_inferno` RESOLVES all 10 families
+(world, irradiance, direct_light_shadows, sky_cube, light_environment, fam_side,
+probe_field, pm_bundles, weapons, vm) and renders; frame 4 is byte-identical to the
+explicit-path run above.
+
+## Deployed
+ws-2 `~/tardigrade-render/content/weapons/` (64 .pt + `weapon_map_all.json`, 256 MB) and
+`~/tardigrade-render/content/vm/` (65 .pt, 283 MB).
