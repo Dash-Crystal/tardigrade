@@ -1105,6 +1105,12 @@ parser.add_argument("--vk-check", action="store_true",
                          "BOTH backends, compare their AOVs and frames "
                          "with vk_render.parity and print the table. "
                          "Diagnostic; roughly doubles render cost.")
+parser.add_argument("--vk-torch-fallback", default=None, metavar="PASS[,PASS]",
+                    help="DEBUG ONLY, needs --vk-check: fill the named "
+                         "vulkan passes (surface_pbr, sfam) from the torch "
+                         "AOVs of the same batch so the rest of the vulkan "
+                         "pipeline can run end to end while they are "
+                         "unported. Never a production path.")
 parser.add_argument("--encoder",
                     choices=("libx264", "h264_nvenc", "hevc_nvenc"),
                     default="libx264",

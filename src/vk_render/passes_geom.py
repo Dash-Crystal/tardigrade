@@ -177,11 +177,11 @@ def _mat_fam(st, mids):
 
 
 def _interp(ctx, rast, attr, tri, npix, dims):
-    a = _np(attr, np.float32)
-    C = 1 if a.ndim == 1 else int(a.shape[1])
+    a = _buf(ctx, attr, np.float32)     # vkr.Buffer stays on the device
+    C = 1 if len(a.shape) == 1 else int(a.shape[1])
     out = ctx.empty(dims + (C,), "float32")
     ctx.kernel("interpolate")(groups=_groups(npix),
-                              buffers=[rast, ctx.buffer(a), tri, out],
+                              buffers=[rast, a, tri, out],
                               push=struct.pack("<II", npix, C))
     return out
 
@@ -241,7 +241,7 @@ def pass_raster(st):
     npix = B * H * W
     clip = _buf(ctx, st["clip"], np.float32)
     st["clip"] = clip
-    uv_attr = _np(_g(st, "uv_attr"), np.float32)
+    uv_attr = _g(st, "uv_attr")
     uvb = None
     for c in "okb":
         tri = _g(st, "tri_" + c, None)
@@ -255,7 +255,7 @@ def pass_raster(st):
         r = ctx.rasterize(clip, tb, H, W)
         st["rast_" + c] = r
         if uvb is None:
-            uvb = ctx.buffer(uv_attr)
+            uvb = _buf(ctx, uv_attr, np.float32)
         out = ctx.empty((B, H, W, 2), "float32")
         ctx.kernel("interpolate")(groups=_groups(npix),
                                   buffers=[r, uvb, tb, out],
@@ -557,7 +557,10 @@ def pass_sky_pass(st):
     composed = _buf(ctx, st["composed"], np.float32)
     rgb = _flip_rows(ctx, composed, B, H, W * 3 * 4)
     fg_f = _flip_rows(ctx, st["fg"], B, H, W)
-    mvp = st["mvp"]
+    # torch reads SKY_MVP (= the whole BATCH's mvp, 80:17), not the inner
+    # chunk's; vk_render_window passes it as st["sky_mvp"].
+    mvp = st.get("sky_mvp")
+    mvp = st["mvp"] if mvp is None else mvp
     mvp = mvp if torch.is_tensor(mvp) else torch.from_numpy(_np(mvp, np.float32))
     if not mvp.is_cuda and torch.cuda.is_available():
         mvp = mvp.cuda()
