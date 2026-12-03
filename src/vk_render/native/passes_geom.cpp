@@ -289,7 +289,7 @@ static void pass_tone_encode(Renderer& R, St& st) {
     Tensor out = R.scratch("geom.post_encode_u8", hdr.shape, DType::U8);
     bool chk = R.checking();
     Tensor outf = chk ? R.scratch("geom.encoded", hdr.shape) : hdr;
-    R.run("tone_encode", groups(n), {hdr, out, outf, lf, lu}, Push().u(n).u(chk ? 1 : 0).u(1));
+    R.run("tone_encode", groups(n), {hdr, out, outf, lf, lu}, Push().u(n).u(chk ? 1 : 0).u(0));  // float32 powf path (FIXES.md #1)
     st.t["post_encode_u8"] = out;
     if (chk) R.rec("encoded", outf);
     R.rec("post_encode_u8", out);

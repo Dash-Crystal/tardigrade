@@ -565,8 +565,9 @@ def pass_hdr_store(st):
 
 
 def tone_lut():
-    """Exact _tone_encode for every float16 in [0, 1]: torch runs this tail in
-    float64 (pow with the double 1/2.2, then trunc(x*255) in double)."""
+    """_tone_encode for every float16 in [0, 1] as it was when torch ran this
+    tail in float64. UNUSED since FIXES.md #1 (RIPPLE float32): the kernel's
+    float32 powf_cuda path is torch's arithmetic now (use_lut = 0)."""
     h = np.arange(HALF_ONE + 1, dtype=np.uint16).view(np.float16) \
         .astype(np.float64)
     e = np.power(h, 1 / 2.2)
@@ -583,7 +584,7 @@ def pass_tone_encode(st):
     chk = _checking(st)
     outf = ctx.empty(hdr.shape, "float32") if chk else hdr
     ctx.kernel("tone_encode")(groups=_groups(n), buffers=[hdr, out, outf, lf, lu],
-                              push=struct.pack("<III", n, 1 if chk else 0, 1))
+                              push=struct.pack("<III", n, 1 if chk else 0, 0))
     st["post_encode_u8"] = out
     _record(st, encoded=outf if chk else None, post_encode_u8=out)
 
