@@ -50,6 +50,10 @@ def gt_compose(linear, normal, view, wpos, eye, rough, metal, quality,
     l = sun_dir.view(1, 1, 1, 3).expand_as(normal)
     diff, spec = gt_direct(quality, normal, l, view, f0, rough,
                            SUN_COLOR.view(1, 1, 1, 3), atten, mat_ao=ao)
+    if AOV_ON:
+        _aov("sun_atten", atten, scope="pc")
+        _aov("direct", diff, scope="pc")
+        _aov("direct_spec", spec, scope="pc")
     if alights_diff is not None:
         diff = diff + alights_diff
     if alights_spec is not None:
@@ -81,6 +85,10 @@ def gt_compose(linear, normal, view, wpos, eye, rough, metal, quality,
     env = gt_spec_cube(quality, wpos, normal, view, rough, baked_irr, diff,
                        static_cube=bool(args.spec_cube_static))
     rgb = rgb + env * (resp + ms) * ao3                         # :945/:1187
+    if AOV_ON:
+        for _an, _av in (("indirect_diffuse", ind), ("env_spec", env),
+                         ("env_resp", resp), ("env_ms", ms)):
+            _aov(_an, _av, scope="pc")
     _gt_value("env.brdf_response", resp, identity=0.0,
               note="split-sum B + f0*A. Multiplies the environment "
                    "specular, so if it is 0 the cube never reaches the "

@@ -124,6 +124,9 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
             else torch.minimum(sunvis, ss_shadow)
     if sunvis is not None:
         ndl = ndl * sunvis
+    if AOV_ON:
+        _aov("linear", linear)
+        _aov("ndl", ndl)
     amb0 = ambient
 
     def _atrace(where_):
@@ -448,9 +451,14 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
         # coefficients, exactly (see the derivation there).
         q = args.shader_quality
         _mode = gt_select_baked(lm_ok)
+        if AOV_ON:
+            _aov_scope("pc" if AOV_STATE["scope"] == "world" else None)
         b_irr, b_occ = gt_baked(_mode, gt["wpos"], normal,
                                 gt.get("lm_u"), gt.get("lm_v"), lm_ok,
                                 gt.get("vlit"), q)
+        if AOV_ON:
+            _aov("baked", b_irr)
+            _aov("baked_occ", b_occ)
         # ---- offset 76: the indirect-term occlusion -------------------
         # csgo_complex_ps.glsl:523 (= env_blend :1239). THIS IS THE
         # AO TERM, and it is not --ssao: the reference resolves a 4-channel
@@ -581,6 +589,9 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
                      "and the fitted --ssao/--ao stand-in is carrying the "
                      "slot")
         gsh = gt_csm_shadow(gt["wpos"], gt.get("eye"), q)
+        if AOV_ON:
+            _aov("gao", gao)
+            _aov("csm", gsh)
         # ---- offset 88: screen-space shadow ---------------------------
         # csgo_complex_ps.glsl:606, and PER_VIEW_RENDER_TARGETS.md: read by
         # ALL SIX shaders, always channel .z, always at
@@ -608,6 +619,10 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
                          q, b_irr, b_occ, gao, gsh,
                          alights_diff=(linear * alights
                                        if alights is not None else None))
+        if AOV_ON:
+            _aov("sun_shadow", gsh)
+            _aov("gt_rgb", rgb)
+            _aov_scope("world" if AOV_STATE["scope"] == "pc" else None)
         ambient = b_irr
     else:
         rgb = linear * (ambient
@@ -657,6 +672,9 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
             torch.ones_like(ndl))
         if alights is not None:
             _direct = _direct + alights          # r0_m3:403-640
+        if AOV_ON:
+            _aov("lmg_ndl", ndl)
+            _aov("lmg_direct", _direct)
         # --- D_BAKED_LIGHTING_FROM_*, --lmg-baked -------------------
         # Four shipped modules of static combo 0, four sources:
         #   dyn 4 LIGHTMAP       r0_m3:240  the sampler2DArray fetch
@@ -703,6 +721,10 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
             lm_u=(gt.get("lm_u") if gt is not None else fam.get("lm_u")),
             lm_v=(gt.get("lm_v") if gt is not None else fam.get("lm_v")),
             quality=_q)
+        if AOV_ON:
+            _aov("lmg_baked", _baked)
+            _aov("lmg_rgb", rgb)
+            _aov("lmg_alpha", _a2)
         for _k, _v in _cnt.items():
             LMG_REACH[_k] = LMG_REACH.get(_k, 0) + _v
         # RETIRED (#80 option (c)): this was the opaque-side class_px_
@@ -810,6 +832,8 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
         if pbr_mask is not None:
             spec = spec * pbr_mask.unsqueeze(-1)
         rgb = rgb + spec * SUN_COLOR.view(1, 1, 1, 3)
+        if AOV_ON:
+            _aov("sun_spec", spec)
         if sh_spec is not None:
             # Environment specular. Scaled by the ambient rather than by an
             # absolute probe level so it carries no independent exposure.
@@ -848,6 +872,8 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
         # uses the same un-flipped world attributes it was interpolated
         # with. Applied to lit geometry only unless --fog-sky.
         rgb = apply_fog(rgb, fogin, fg)
+    if AOV_ON:
+        _aov("composed", rgb)
     rgb = rgb.flip(1)
     fg_f = fg.flip(1)
     if SKY_CUBE is not None:
@@ -862,6 +888,8 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
                        "frames is the property the gradient could not "
                        "have: a fixed image is std 0.00000 at a fixed "
                        "row by construction.")
+        if AOV_ON:
+            _aov("sky", _sky)
         rgb = torch.where((~fg_f).unsqueeze(-1), _sky, rgb)
     else:
         rgb = torch.where((~fg_f).unsqueeze(-1),
@@ -908,8 +936,14 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
     # post/scene_format.py. -1 -> RGBA16F (10 bits), 3 -> R11G11B10
     # (6/6/5), a 16x coarser quantisation on every scene pixel of
     # preset0, preset1 and every single-axis arm.
+    if AOV_ON:
+        _aov("scene_rgb", rgb)
     rgb = _hdr_store(rgb)
+    if AOV_ON:
+        _aov("hdr", rgb)
     rgb = _tone_encode(rgb, fg_f)
+    if AOV_ON:
+        _aov("encoded", rgb)
     if args.supersample > 1:
         rgb = torch.nn.functional.avg_pool2d(
             rgb.permute(0, 3, 1, 2), args.supersample).permute(0, 2, 3, 1)
@@ -924,6 +958,10 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
         rgb = _cmaa_pass(rgb)
     if FSR_OUT_PRE is not None:
         rgb = _fsr_upscale(rgb)
+    if AOV_ON:
+        _u8 = (rgb * 255).to(torch.uint8)
+        _aov("post_encode_u8", _u8)
+        return _u8
     return (rgb * 255).to(torch.uint8)
 
 

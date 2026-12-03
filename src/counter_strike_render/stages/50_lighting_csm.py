@@ -557,6 +557,11 @@ def gt_csm_shadow(wpos, eye, quality):
         k = torch.ones_like(k)
     _gt_count("csm.distance_faded", k > 0)
     out = s + (1.0 - s) * k
+    if AOV_ON:
+        for _an, _av in (("csm_cascade", found), ("csm_uvz", uvz),
+                         ("csm_fade", fade), ("csm_pcf", s),
+                         ("csm_distfade", k)):
+            _aov(_an, _av, scope="pc")
     # What the sun term is actually MULTIPLIED BY, once, on the first
     # shaded batch. The atlas-side print above establishes the convention
     # mismatch; this establishes its CONSEQUENCE in screen space, which is
@@ -1368,6 +1373,11 @@ def gt_baked(mode, wpos, normal, lm_u, lm_v, lm_ok, vlit, quality):
     _probe_gt_note("auto", pi_, _w, sel=~sel[..., 0])
     _gt_count("baked.auto_lightmap", sel[..., 0])
     _gt_count("baked.auto_probe", ~sel[..., 0])
+    if AOV_ON:
+        for _an, _av in (("baked_lm", li), ("baked_lm_occ", lo_),
+                         ("baked_probe", pi_), ("baked_probe_occ", po),
+                         ("baked_probe_w", _w), ("baked_sel_lm", sel)):
+            _aov(_an, _av, scope="pc")
     return (torch.where(sel, li, pi_), torch.where(sel, lo_, po))
 
 

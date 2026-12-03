@@ -16,6 +16,8 @@ def render_window(mvp, eye, fwd, tsec=None):
     global SKY_MVP
     SKY_MVP = mvp
     B = mvp.shape[0]
+    if AOV_ON:
+        _aov_begin(mvp, eye, fwd, tsec)
     per_frame_visible = cluster_visibility(mvp)
     outs = []
     # The RESOLVED scene depth, kept per chunk so it survives the loop. The
@@ -168,6 +170,15 @@ def render_window(mvp, eye, fwd, tsec=None):
         m_mk = sub_mode == 1
         m_bl = sub_mode == 2
         FAR = 1e9
+        if AOV_ON:
+            _aov_world(c0, c1)
+            for _an, _av in (("clip", clip), ("uv_attr", uv_attr),
+                             ("tri_o", local[m_op]), ("tri_k", local[m_mk]),
+                             ("tri_b", local[m_bl]),
+                             ("tri_mat_o", sub_mat[m_op]),
+                             ("tri_mid_o", sub_mid[m_op]),
+                             ("tri_cut_k", sub_cut[m_mk])):
+                _aov(_an, _av, geo=True)
 
         uv2_attr = uvs2[used]
         vc_attr = vcolor[used]
@@ -196,6 +207,12 @@ def render_window(mvp, eye, fwd, tsec=None):
             depth_o = torch.where(fg_o, rast_o[..., 2],
                                   torch.full_like(rast_o[..., 2], FAR))
             i_o = (rast_o[..., 3].long() - 1).clamp(min=0)
+            if AOV_ON:
+                for _an, _av in (("rast_o", rast_o), ("fg_o", fg_o),
+                                 ("uv_rast_o", uv_o), ("uvda_o", uvda_o),
+                                 ("i_o", i_o), ("mat_o", mat_o),
+                                 ("depth_o", depth_o)):
+                    _aov(_an, _av)
             uv2_o, _ = dr.interpolate(uv2_attr[None].contiguous(), rast_o,
                                       local[m_op])
             # LINK 0 OF THE uv2_o REACH TRACE. Everything below this line can
@@ -418,6 +435,14 @@ def render_window(mvp, eye, fwd, tsec=None):
                                    "compare against tint_mask_raw to see "
                                    "whether the selection rescued a pinned "
                                    "input or passed it through")
+            if AOV_ON:
+                for _an, _av in (("uv_o", uv_o), ("uv2_o", uv2_o),
+                                 ("vc_o", vc_o), ("w_eff", w_eff),
+                                 ("mid_o", mid_op),
+                                 ("mat2_o", sub_mat2[m_op][i_o]),
+                                 ("has2_o", sub_has2[m_op][i_o]),
+                                 ("params_o", sub_params[m_op][i_o])):
+                    _aov(_an, _av)
             alb = shade_albedo(uv_o, mat_o, sub_mat2[m_op][i_o],
                                sub_has2[m_op][i_o],
                                sub_params[m_op][i_o], w_eff, tapsC_o,
@@ -427,6 +452,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                                else None,
                                uv_l2=uv_l2)
             # --- GROUND-TRUTH MATERIAL-SURFACE COMBO AXES, albedo side ---
+            if AOV_ON:
+                _aov("alb_shade", alb)
             band3, w3_eff = None, None
             if GTSURF:
                 rgb_g = alb[..., :3]
@@ -1346,6 +1373,10 @@ def render_window(mvp, eye, fwd, tsec=None):
                 if (args.matid_dump and mid_op is not None) else None
             own_o = fg_o
 
+        if AOV_ON:
+            for _an, _av in (("alb_opaque", alb), ("fg_opaque", fg),
+                             ("nrm_opaque", nrm), ("depth_opaque", depth)):
+                _aov(_an, _av)
         if int(m_mk.sum()):
             rast_k, fg_k, uv_k, mat_k, nrm_k, uvda_k = _raster(
                 clip, sub_faces[m_mk], sub_mat[m_mk], sub_norm[m_mk],
@@ -1509,6 +1540,12 @@ def render_window(mvp, eye, fwd, tsec=None):
             if FAMILY and args.fam_only is not None:
                 alb_k = torch.cat([_fam_flag(mid_k).expand_as(alb_k[..., :3]),
                                    alb_k[..., 3:]], dim=-1)
+            if AOV_ON:
+                for _an, _av in (("rast_k", rast_k), ("uv_k", uv_k),
+                                 ("mat_k", mat_k), ("i_k", i_k),
+                                 ("cut_k", cut), ("a_k", a_k),
+                                 ("alb_k", alb_k), ("keep_k", keep)):
+                    _aov(_an, _av)
             alb = torch.where(k3, alb_k, alb)
             nrm = torch.where(k3, nrm_k, nrm)
             depth = torch.where(keep, rast_k[..., 2], depth)
@@ -1538,6 +1575,11 @@ def render_window(mvp, eye, fwd, tsec=None):
                     two_sided = torch.where(
                         keep, _ext(e_k, "f_render_backfaces"), two_sided)
                 del kf
+
+        if AOV_ON:
+            for _an, _av in (("alb_mask", alb), ("fg_mask", fg),
+                             ("depth_mask", depth)):
+                _aov(_an, _av)
 
         def _shade_blend(rast_b, fg_b, uv_b, mat_b, nrm_b, uvda_b):
             """One BLEND-class layer -> its colour, alpha and depth.
@@ -2130,6 +2172,12 @@ def render_window(mvp, eye, fwd, tsec=None):
                      wp_f[..., 1] / S], dim=-1)
                 a_raw = a_raw * (1.0 - fog_opacity(_fin) * additive)
             a = (a_raw * (fg_b & (zb < depth)).float()).unsqueeze(-1)
+            if AOV_ON:
+                for _an, _av in (("rast_b", rast_b), ("uv_b", uv_b),
+                                 ("mat_b", mat_b), ("i_b", i_b),
+                                 ("mid_b", mid_b), ("rgb_b", rgb_b),
+                                 ("a_raw_b", a_raw), ("a_b", a)):
+                    _aov(_an, _av)
             # RETIRED (#80 option (c)): the blend class's own class_px_
             # accumulate (812a0319) stood here. It was correct for its
             # class and it is being removed anyway, because PER-CLASS CALL
@@ -2259,6 +2307,10 @@ def render_window(mvp, eye, fwd, tsec=None):
         # so that _post_chain passes the smoke's own already-lit radiance
         # through instead of lighting it a second time. Fog still applies
         # after, which is right: smoke at distance is fogged.
+        if AOV_ON:
+            for _an, _av in (("alb_blend", alb), ("fg_blend", fg),
+                             ("nrm_blend", nrm)):
+                _aov(_an, _av)
         if SMOKE_ON and (_mboit_rt is not None or args.mboit_resolve == "off"):
             _sz_lin = _lin_depth(_frag_depth(depth, fg))
             # ONE batched inverse for the whole chunk instead of a per-frame
@@ -2435,6 +2487,8 @@ def render_window(mvp, eye, fwd, tsec=None):
             lm, _ = _interp(lmattr[used][None].contiguous(), rast_o,
                             local[m_op])
             lm_ok = lm[..., 2]
+            if AOV_ON:
+                _aov("lm_interp", lm)
             u_a = lm[..., 0].clamp(0, 1)
             v_a = lm[..., 1].clamp(0, 1)
             if args.lm_flip_v:
@@ -2504,6 +2558,11 @@ def render_window(mvp, eye, fwd, tsec=None):
                           note="if this is non-zero and the frame does not "
                                "move when _atlas changes, its consumer is "
                                "dead on the --gt-lighting path")
+        if AOV_ON:
+            for _an, _av in (("lm_ok", lm_ok), ("lm_u", gt_lm_u),
+                             ("lm_v", gt_lm_v), ("indirect", indirect),
+                             ("irr", irr), ("amb_map", amb_map)):
+                _aov(_an, _av)
         gt_vlit = None
         if GT_VLIT is not None:
             # COLOR1 PerVertexLighting, interpolated by the rasteriser --
@@ -2565,6 +2624,10 @@ def render_window(mvp, eye, fwd, tsec=None):
                     _occ_rt = dirocc_target(wpos, fg, eye[c0:c1],
                                             fwd[c0:c1])
                 _dep_rt = dirocc_depth_target(zfc_o)
+                if AOV_ON:
+                    _aov("dirocc_occ_rt", _occ_rt)
+                    _aov("dirocc_dep_rt", _dep_rt)
+                    _aov("dirocc_n_ref", n_ref)
                 dirocc_o = dirocc_resolve(_occ_rt, _dep_rt, zfc_o, n_ref, fg)
                 _has76 = fg
                 if fam_pix is not None:
@@ -2592,8 +2655,11 @@ def render_window(mvp, eye, fwd, tsec=None):
                 _rt_reach("off80_depthgather", _has76, fg)
                 del _occ_rt, _dep_rt
             if args.ss_shadow:
-                ss88_o = ss_shadow_read(
-                    ss_shadow_target(wpos, zfc_o, fg, mvp[c0:c1]), fg)
+                _ss_rt = ss_shadow_target(wpos, zfc_o, fg, mvp[c0:c1])
+                if AOV_ON:
+                    _aov("ss_shadow_rt", _ss_rt)
+                ss88_o = ss_shadow_read(_ss_rt, fg)
+                del _ss_rt
             if args.weather and RIPPLE is not None:
                 _vcw = vc_o[..., 3] if vc_o.shape[-1] > 3 \
                     else torch.zeros_like(fg, dtype=torch.float32)
@@ -2725,6 +2791,13 @@ def render_window(mvp, eye, fwd, tsec=None):
                             {"frame": c0 + _j,
                              "mean_added": float(_mn[_j]),
                              "coverage": float(_cv[_j])})
+        if AOV_ON:
+            for _an, _av in (("zfc", zfc_o), ("wpos", wpos),
+                             ("dirocc", dirocc_o), ("ss_shadow", ss88_o),
+                             ("wet_f0", wet_f0_o), ("wet_scatter", wet_sc_o),
+                             ("vol", vol), ("skyv", skyv), ("ssao", ssao_o),
+                             ("shadow", vis), ("alights", alights)):
+                _aov(_an, _av)
         fogin = None
         probe = None
         # --- csgo_lightmappedgeneric / generic.vfx / csgo_imported ----
@@ -3118,6 +3191,16 @@ def render_window(mvp, eye, fwd, tsec=None):
         # if they agree and the producer's tilt does not, it is in the loop.
         _gt_value("surface.normal_out", nrm[..., 1], identity=0.0,
                   note="up-component of nrm as it LEAVES the chunk loop")
+        if AOV_ON:
+            for _an, _av in (("alb", alb), ("nrm", nrm), ("fg", fg),
+                             ("depth", depth), ("n_geo", n_geo_o),
+                             ("tan4", locals().get("tan4")),
+                             ("view", view_o), ("rough", rough),
+                             ("metal", metal), ("ao", ao_o), ("emis", emis),
+                             ("own_o", own_o), ("unlit", unlit_o),
+                             ("fam_pix", fam_pix), ("trans", trans_o),
+                             ("two_sided", two_sided)):
+                _aov(_an, _av)
         outs.append(post_chain(alb, nrm, fg, vis, irr, amb_map,
                                view_o, rough, metal, ao_o, emis,
                                own_o.float() if PBR else None,
@@ -3139,6 +3222,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                                # `fam` silently.
                                decal_layer=_decal_l,
                                sprite_layer=_sprite_l))
+        if AOV_ON:
+            _aov_scope(None)
         zouts.append(zfc_o)
     frame = torch.cat(outs)
     # THE PLAYERMODEL PASS, before the viewmodel and after the three world
@@ -3356,6 +3441,8 @@ def render_window(mvp, eye, fwd, tsec=None):
             GBUF_STATE["packed"] = int(_gbn)
         except Exception as _e:                       # noqa: BLE001
             GBUF_STATE["error"] = _mod_err(_e)
+    if AOV_ON:
+        _aov("pre_blur_u8", frame, scope=None)
     if args.b3_filters:
         # Fixed-tap screen-space kernels. NOT cluster loops -- 25 of the
         # 41 loop-carrying families are this shape, and writing a binner
@@ -3393,4 +3480,7 @@ def render_window(mvp, eye, fwd, tsec=None):
             B3_STATE["ran"] = int(frame.numel())
         except Exception as _e:                       # noqa: BLE001
             B3_STATE["error"] = _mod_err(_e)
+    if AOV_ON:
+        _aov("post_blur_u8", frame, scope=None)
+        _aov_end()
     return frame

@@ -307,7 +307,8 @@ if not args.benchmark:
          "-f", "rawvideo", "-pixel_format", "rgb24",
          "-video_size", f"{args.width}x{args.height}",
          "-framerate", str(min(args.fps, 60)), "-i", "-",
-         "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+         *_encoder_argv(["-c:v", "libx264", "-preset", "fast",
+                         "-crf", "18"]),
          "-pix_fmt", "yuv420p", args.out],
         stdin=subprocess.PIPE)
 
@@ -362,7 +363,7 @@ warm = min(args.batch, len(rows))
 WARMING_UP[0] = True
 try:
     with stage("startup.warmup_render"):
-        _ = render_window(mvps[:warm], eyes[:warm], FWD[:warm], TIME_S[:warm])
+        _ = RENDER_WINDOW(mvps[:warm], eyes[:warm], FWD[:warm], TIME_S[:warm])
         torch.cuda.synchronize()
 except torch.cuda.OutOfMemoryError:
     print("WARMUP OOM — skipping (will JIT-compile during first real frame)", flush=True)
@@ -805,7 +806,7 @@ for index, (begin, _bsz) in enumerate(_SCHED):
     VS_FRAME0[0] = begin
     t0 = time.time()
     fwd = FWD[begin:begin + _bsz]
-    out = render_window(mvp, eye, fwd, TIME_S[begin:begin + _bsz])
+    out = RENDER_WINDOW(mvp, eye, fwd, TIME_S[begin:begin + _bsz])
     torch.cuda.synchronize()
     render_time += time.time() - t0
     B = out.shape[0]
@@ -838,7 +839,8 @@ for index, (begin, _bsz) in enumerate(_SCHED):
                             [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error",
                              "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                              "-s", f"{_sw}x{_sh}", "-r", str(args.fps),
-                             "-i", "-", "-pix_fmt", "yuv420p", _d["path"]],
+                             "-i", "-", *_encoder_argv([]),
+                             "-pix_fmt", "yuv420p", _d["path"]],
                             stdin=_sp.PIPE)
                     _ck = out[_keep[0]:_keep[0] + len(_keep)]
                     if _ck.shape[1] != _sh or _ck.shape[2] != _sw:
