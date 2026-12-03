@@ -185,8 +185,13 @@ class Context:
         pos: (B, V, 4) or (V, 4) float32 clip coords (OpenGL z in [-w, w]);
         tri: (T, 3) int32. Either may be a vkr.Buffer, numpy array or torch tensor.
         Returns a vkr.Buffer (B, H, W, 4) float32 = (u, v, z/w, tri_id + 1), zero
-        where uncovered; row 0 is NDC y = -1. `snap=False` disables the 1/16-px
-        vertex snap (for experiments only; parity needs it)."""
+        where uncovered; row 0 is NDC y = -1.
+
+        Visibility follows cudaraster exactly (BUILD.md): u32 depth planes from the
+        snapped vertices, nearest wins, the later triangle wins exact ties, and
+        frustum-crossing triangles are clipped into re-snapped sub-triangles.
+        `snap=False` selects the older hardware-depth path without the 1/16-px snap
+        (for experiments only; parity needs the default)."""
         pb = pos if isinstance(pos, Buffer) else self.buffer(_as_f32(pos))
         tb = tri if isinstance(tri, Buffer) else self.buffer(_as_i32(tri))
         if pb.dtype != np.float32 or pb.shape[-1] != 4 or len(pb.shape) not in (2, 3):
@@ -197,6 +202,10 @@ class Context:
         T = tb.shape[0]
         raw = self._c.rasterize(pb._raw, tb._raw, int(B), int(V), int(T), int(H), int(W), 1 if snap else 0)
         return Buffer(self, raw, (B, H, W, 4), np.float32)
+
+    def raster_overflow(self) -> int:
+        """Sub-triangles dropped so far because the clip buffer was full (0 = none)."""
+        return int(self._c.raster_overflow())
 
     # -- execution / timing ---------------------------------------------------
     @contextlib.contextmanager

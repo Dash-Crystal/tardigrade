@@ -1,0 +1,137 @@
+#version 460
+// vkr raster, cudaraster-exact path: the clip path of triangleSetupImpl
+// (nvdiffrast 0.4.0 csrc/common/cudaraster/impl/TriangleSetup.inl:196-412,
+// clipTriangleWithFrustum / clipPolygonWithPlane in Util.inl:101-158).
+// One invocation per (frame, triangle). Triangles fully inside the frustum are left to
+// the main draw (raster_cr.vert); triangles fully outside one plane are culled exactly
+// as cudaraster does; the rest are clipped to the frustum, fanned into sub-triangles,
+// each snapped and given its OWN u32 depth plane, and appended to `sub`.
+//
+// Contraction (nvcc -fmad=true, read from PTX): plane values a + b*c + d*e ->
+// fma(d, e, fma(b, c, a)); clip-vertex lerp x*ac + y*bc -> fma(x, ac, y * bc);
+// bc = av / (av - bv) is div.rn. With the constant first-plane barycentrics (0/1) these
+// give the same single-rounded results as the constant-folded PTX.
+#extension GL_GOOGLE_include_directive : require
+#include "common/cr_setup.glsl"
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Pos { vec4 pos[]; };
+layout(std430, binding = 1) readonly buffer Tri { int tri[]; };
+layout(std430, binding = 2) buffer Args { uint args[]; };   // vertexCount, instanceCount, first, first, overflow
+layout(std430, binding = 3) writeonly buffer Sub { uint sub[]; };
+layout(push_constant) uniform PC {
+    uint B, V, T, W, H, cap;
+} pc;
+
+float bary[18];
+
+// clipPolygonWithPlane (Util.inl:101) on the global `bary`, through a temp copy.
+int clip_plane(int numIn, float v0, float v1, float v2) {
+    float bin[18];
+    for (int i = 0; i < 18; i++) bin[i] = bary[i];
+    int numOut = 0;
+    if (numIn >= 3) {
+        int ai = (numIn - 1) * 2;
+        precise float av = fma(v2, bin[ai + 1], fma(v1, bin[ai + 0], v0));
+        for (int bi = 0; bi < numIn * 2; bi += 2) {
+            precise float bv = fma(v2, bin[bi + 1], fma(v1, bin[bi + 0], v0));
+            precise float prod = av * bv;
+            if (prod < 0.0) {
+                precise float bc = div_rn(av, av - bv);
+                precise float ac = 1.0 - bc;
+                precise float m0 = bin[bi + 0] * bc;
+                precise float m1 = bin[bi + 1] * bc;
+                bary[numOut + 0] = fma(bin[ai + 0], ac, m0);
+                bary[numOut + 1] = fma(bin[ai + 1], ac, m1);
+                numOut += 2;
+            }
+            if (bv >= 0.0) {
+                bary[numOut + 0] = bin[bi + 0];
+                bary[numOut + 1] = bin[bi + 1];
+                numOut += 2;
+            }
+            ai = bi;
+            av = bv;
+        }
+    }
+    return numOut >> 1;
+}
+
+vec4 lerp_vtx(vec4 ov0, vec4 od1, vec4 od2, int i) {
+    precise vec4 r;
+    r.x = fma(od2.x, bary[i * 2 + 1], fma(od1.x, bary[i * 2 + 0], ov0.x));
+    r.y = fma(od2.y, bary[i * 2 + 1], fma(od1.y, bary[i * 2 + 0], ov0.y));
+    r.z = fma(od2.z, bary[i * 2 + 1], fma(od1.z, bary[i * 2 + 0], ov0.z));
+    r.w = fma(od2.w, bary[i * 2 + 1], fma(od1.w, bary[i * 2 + 0], ov0.w));
+    return r;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.B * pc.T) return;
+    uint b = gid / pc.T;
+    uint t = gid - b * pc.T;
+    int i0 = tri[t * 3u + 0u], i1 = tri[t * 3u + 1u], i2 = tri[t * 3u + 2u];
+    if (uint(i0) >= pc.V || uint(i1) >= pc.V || uint(i2) >= pc.V) return;
+    uint base = b * pc.V;
+    vec4 v0 = pos[base + uint(i0)], v1 = pos[base + uint(i1)], v2 = pos[base + uint(i2)];
+    // (viewport adjust x*xs + w*xo is the identity for a single-tile viewport: xs=1, xo=0)
+
+    // Outside view frustum => cull (TriangleSetup.inl:201).
+    if (v0.w < abs(v0.x) || v0.w < abs(v0.y) || v0.w < abs(v0.z)) {
+        if ((v0.w < +v0.x && v1.w < +v1.x && v2.w < +v2.x) ||
+            (v0.w < -v0.x && v1.w < -v1.x && v2.w < -v2.x) ||
+            (v0.w < +v0.y && v1.w < +v1.y && v2.w < +v2.y) ||
+            (v0.w < -v0.y && v1.w < -v1.y && v2.w < -v2.y) ||
+            (v0.w < +v0.z && v1.w < +v1.z && v2.w < +v2.z) ||
+            (v0.w < -v0.z && v1.w < -v1.z && v2.w < -v2.z))
+            return;
+    }
+    // Inside => fast path, handled by the main draw.
+    if (cr_inside(v0) && cr_inside(v1) && cr_inside(v2)) return;
+
+    // Clip to view frustum (clipTriangleWithFrustum, Util.inl:135).
+    precise vec4 ov0 = v0;
+    precise vec4 od1 = v1 - v0;
+    precise vec4 od2 = v2 - v0;
+    for (int i = 0; i < 18; i++) bary[i] = 0.0;
+    bary[2] = 1.0; bary[5] = 1.0;
+    int num = 3;
+    for (int c = 0; c < 3; c++) {
+        if (v0.w < abs(v0[c]) || v1.w < abs(v1[c]) || v2.w < abs(v2[c])) {
+            precise float pa = ov0.w + ov0[c], pb = od1.w + od1[c], pc_ = od2.w + od2[c];
+            num = clip_plane(num, pa, pb, pc_);
+            precise float qa = ov0.w - ov0[c], qb = od1.w - od1[c], qc = od2.w - od2[c];
+            num = clip_plane(num, qa, qb, qc);
+        }
+    }
+
+    float sx = float(pc.W * 8u), sy = float(pc.H * 8u);
+    int W8 = int(pc.W * 8u), H8 = int(pc.H * 8u);
+    vec4 c0 = lerp_vtx(ov0, od1, od2, 0);
+    vec4 c1 = lerp_vtx(ov0, od1, od2, 1);
+    for (int i = 2; i < num; i++) {
+        vec4 c2 = lerp_vtx(ov0, od1, od2, i);
+        vec3 rw = vec3(rcp_rn(c0.w), rcp_rn(c1.w), rcp_rn(c2.w));
+        ivec2 p0 = cr_snap(c0, rw.x, sx, sy);
+        ivec2 p1 = cr_snap(c1, rw.y, sx, sy);
+        ivec2 p2 = cr_snap(c2, rw.z, sx, sy);
+        uvec3 pleq;
+        if (cr_plane(p0, p1, p2, vec3(c0.z, c1.z, c2.z), rw, W8, H8, pleq)) {
+            uint slot = atomicAdd(args[0], 3u) / 3u;
+            if (slot < pc.cap) {
+                uint o = slot * 12u;
+                sub[o + 0u] = uint(p0.x); sub[o + 1u] = uint(p0.y);
+                sub[o + 2u] = uint(p1.x); sub[o + 3u] = uint(p1.y);
+                sub[o + 4u] = uint(p2.x); sub[o + 5u] = uint(p2.y);
+                sub[o + 6u] = pleq.x; sub[o + 7u] = pleq.y; sub[o + 8u] = pleq.z;
+                sub[o + 9u] = cr_key_low(t);
+                sub[o + 10u] = b;
+                sub[o + 11u] = 0u;
+            } else {
+                atomicAdd(args[4], 1u);
+            }
+        }
+        c1 = c2;
+    }
+}

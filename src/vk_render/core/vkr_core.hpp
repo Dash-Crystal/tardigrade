@@ -103,6 +103,14 @@ private:
     std::vector<uint32_t> read_spv(const std::string& file);
     VkDescriptorSetLayout set_layout(uint32_t nbuf, VkShaderStageFlags stages);
     void init_raster();
+    void init_cr();
+    std::shared_ptr<Buffer> rasterize_cr(const std::shared_ptr<Buffer>& pos,
+                                         const std::shared_ptr<Buffer>& tri, uint32_t B,
+                                         uint32_t V, uint32_t T, uint32_t H, uint32_t W);
+    void record_resolve(VkCommandBuffer c, const std::shared_ptr<Buffer>& src,
+                        const std::shared_ptr<Buffer>& pos, const std::shared_ptr<Buffer>& tri,
+                        const std::shared_ptr<Buffer>& out, uint32_t B, uint32_t V,
+                        uint32_t T, uint32_t H, uint32_t W, uint32_t mode);
     struct RasterTargets;
     RasterTargets& raster_targets(uint32_t B, uint32_t H, uint32_t W);
 
@@ -149,7 +157,19 @@ private:
         std::shared_ptr<Buffer> ids;
     };
     std::unique_ptr<RasterTargets> rt_;
+
+    // cudaraster-exact path (snap = 1): u32 depth planes + 64-bit atomic keys
+    bool cr_ready_ = false;
+    VkPipelineLayout cr_layout_ = VK_NULL_HANDLE;
+    VkPipeline cr_pipe_ = VK_NULL_HANDLE, cr_sub_pipe_ = VK_NULL_HANDLE;
+    std::shared_ptr<Kernel> clip_;
+    std::shared_ptr<Buffer> cr_keys_, cr_args_, cr_sub_;
+    size_t cr_keys_px_ = 0;      // pixels the key buffer holds
+    uint32_t cr_sub_cap_ = 0;    // sub-triangle records the sub buffer holds
     void destroy_targets();
+public:
+    // Sub-triangles dropped because the clip buffer was full (reads back, flushes).
+    uint64_t raster_overflow();
 };
 
 }  // namespace vkr
