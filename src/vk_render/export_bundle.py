@@ -223,7 +223,8 @@ def module_path(name):
 
 
 def pass_reads(path):
-    """(ns_keys, args_keys, passes) a pass module reads / registers.
+    """(ns_keys, args_keys, passes, literals) a pass module reads /
+    registers.
     `passes` = VK_PASSES entries it fills (module-level *_PASSES tuples and
     `VK_PASSES["x"] = ...` assignments)."""
     src = open(path).read()
@@ -232,6 +233,12 @@ def pass_reads(path):
         ns.update(m for m in re.findall(p, src) if not m.endswith("_"))
     for p in _ARGS_PATTERNS:
         ar.update(re.findall(p, src))
+    # names passed through helpers (_tab(env, "T_X", M), ttab_buf(env,
+    # ("T_A", ...)), fam_id(env, "FAM_X", ..), self._attr(.., "VS_VNRM", ..)):
+    # every UPPER_CASE string literal. Exported only when the namespace
+    # holds it (pass_reads()[...]["literals"]), never required by the check.
+    lit = {m for m in re.findall(r"\"(_?[A-Z][A-Z0-9_]*[A-Z0-9])\"", src)
+           if not m.endswith("_PASSES") and not m.startswith("VK_")}
     passes = []
     tree = ast.parse(src)
     for node in tree.body:
@@ -258,7 +265,7 @@ def pass_reads(path):
     for p in passes:
         if p not in seen:
             seen.append(p)
-    return sorted(ns), sorted(ar), seen
+    return sorted(ns), sorted(ar), seen, sorted(lit - ns)
 
 
 def _const_strs(v):
@@ -276,8 +283,8 @@ def all_pass_reads():
     for m in PASS_MODULES:
         p = module_path(m)
         if os.path.exists(p):
-            ns, ar, ps = pass_reads(p)
-            out[m] = {"ns": ns, "args": ar, "passes": ps}
+            ns, ar, ps, lit = pass_reads(p)
+            out[m] = {"ns": ns, "args": ar, "passes": ps, "literals": lit}
     return out
 
 
@@ -287,8 +294,12 @@ def aov_names():
     names = set()
     if not os.path.exists(p):
         return names
+    skip = False
     for line in open(p):
-        if not line.startswith("|"):
+        if line.startswith("#"):
+            skip = "globals" in line        # the globals.npz table = ns names
+            continue
+        if skip or not line.startswith("|"):
             continue
         cell = line.split("|")[1]
         for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cell):

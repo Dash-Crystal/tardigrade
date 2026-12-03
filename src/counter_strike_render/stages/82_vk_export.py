@@ -462,21 +462,30 @@ if args.export_bundle:
         "_weather_needs_famside": "report only (prints the weather gap)",
         "args": "manifest args", "torch": "python module", "device": "CUDA device",
         "SKY_MVP": "frames/sky_mvp + frames/sky_inv",
+        "args_json": "manifest args (dump-only fallback key)",
+        "SF_COMBO_json": "globals SF_COMBO (dump-only fallback key)",
+        "gt_dfg_lut": "globals GT_DFG_LUT (dump-only fallback key)",
+        "EXT2_NAMES": "globals EXT2 dict keys (dump-only fallback key)",
+        "EXT2_COLS": "globals EXT2 dict values (dump-only fallback key)",
     }
 
     def _xb_globals(W, reads):
         """Every namespace key some pass module reads (+ world geometry),
         serialized; derived values (callables the passes invoke) evaluated
         with the renderer's own function."""
+        G = globals()
+        state = _xb.STATE_KEYS | _xb.aov_names()
         names = set()
         for r in reads.values():
             names.update(r["ns"])
-        G = globals()
+            names.update(k for k in r.get("literals", ()) if k in G)
         out, derived = {}, {}
         for n in sorted(names):
             if n in _XB_DECISIONS:
                 continue
             if n not in G:
+                if n in state:
+                    continue             # a pass-state / AOV name
                 out[n] = None            # absent in this run, as in the ns
                 continue
             v = G[n]
@@ -493,6 +502,11 @@ if args.export_bundle:
                 derived["_sf_fog_cb()"] = "dict, as passes_geom._fx_static reads it"
                 out[n] = {"callable": n, "result": W.tree("static",
                                                           "_sf_fog_cb", res)}
+                continue
+            if n == "_aoproxy_set_for" and callable(v) \
+                    and G.get("AOPROXY_SET") is not None:
+                out[n] = {"callable": n, "result": "AOPROXY_SET (built by "
+                          "the warm-up render's first chunk)"}
                 continue
             if n == "_aoproxy_set_for" and callable(v):
                 out[n] = {"callable": n, "gap": (
@@ -651,10 +665,26 @@ if args.export_bundle:
         # ---- the walk: warm-up call (state only), then the schedule ----
         warm = min(args.batch, len(rows))
         sched = _xb_schedule()
+        # The warm-up is the REAL one (90_selftestsb.py:363-371): it is the
+        # only render whose results are setup state -- pm_script advances
+        # through rows [0, warm), and lazily built globals the passes read
+        # are created by it (AOPROXY_SET is synthesised from the first
+        # chunk's per-pixel wpos, GT_DFG_LUT by gt_env_brdf). Rendering it
+        # is the only way to get those values exactly; its frames are
+        # discarded, as in a real run.
         WARMING_UP[0] = True
         _XB["record"], _XB["call"] = False, -1
-        _xb_window(mvps[:warm], eyes[:warm], FWD[:warm], TIME_S[:warm])
+        try:
+            _ = RENDER_WINDOW(mvps[:warm], eyes[:warm], FWD[:warm],
+                              TIME_S[:warm])
+            torch.cuda.synchronize()
+            del _
+        except torch.cuda.OutOfMemoryError:
+            print("WARMUP OOM — skipping (will JIT-compile during first "
+                  "real frame)", flush=True)
+            torch.cuda.empty_cache()
         WARMING_UP[0] = False
+        torch.cuda.empty_cache()
         _XB["record"] = True
         for index, (begin, bsz) in enumerate(sched):
             VS_FRAME0[0] = begin
@@ -790,8 +820,10 @@ if args.export_bundle:
                 "batch": int(args.batch),
                 "inner_chunk": 1 if args.lod_per_frame else int(CHUNK),
                 "lod_per_frame": bool(args.lod_per_frame),
-                "warmup": {"rows": [0, warm], "replayed_for_state": True,
-                           "recorded": False},
+                "warmup": {"rows": [0, warm], "rendered_by_torch": True,
+                           "recorded": False,
+                           "why": "setup state: pm_script advance, "
+                                  "AOPROXY_SET, lazily built tables"},
                 "calls": len(_XB["calls"]), "chunks": len(_XB["chunks"]),
                 "tables": sdesc},
             "outputs": outputs,
@@ -823,8 +855,11 @@ if args.export_bundle:
                 "playermodel pass is skipped and pm_script does not "
                 "advance (already reflected in the records).",
                 "warm-up: 90_selftestsb renders rows [0, batch) once before "
-                "the schedule; pm_script state advances there too. The "
-                "records include that effect; the frames are not output."],
+                "the schedule; the exporter runs that same torch render, so "
+                "pm_script state and lazily built globals (AOPROXY_SET from "
+                "the first chunk's wpos) are exactly a real run's. Its "
+                "frames are not output and the C++ driver does not "
+                "repeat it."],
             "passes": _xb_pass_table(reads),
             "push_constants": _xb_push_constants(reads),
             "pass_reads": reads,

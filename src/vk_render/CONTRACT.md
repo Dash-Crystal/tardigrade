@@ -109,6 +109,42 @@ A directory:
 Rule: anything the Python pass modules compute per frame on the CPU is either exported
 here or ported to C++ with a parity test against the Python value.
 
+#### Bundle v1 as implemented (`--export-bundle DIR`, stages/82_vk_export.py)
+`gpu_render.py <render argv> --export-bundle DIR` runs setup, then the REAL torch
+warm-up render (rows `[0, batch)`, discarded as in a real run: it advances `pm_script`
+and builds lazily-made globals such as `AOPROXY_SET`), then walks the batch schedule
+of 90_selftestsb (session agent clamping, `--lod-per-frame` inner chunks) calling the
+same decision code in the same order, writes the bundle and exits 0. Without the flag
+nothing in stage 82 executes. Reader: `export_bundle.load_bundle(dir)`.
+Addition to the layout above: a third group `sched/` holds the ragged tables.
+- `frames/` (leading dim F = rendered rows, schedule order): `row tick call chunk
+  empty agent fidx pad mvp eye fwd tsec sky_mvp sky_inv flash pm_inst_begin
+  pm_inst_count hud_px_begin hud_px_count hud_color`. `sky_inv` is torch's own CUDA
+  `linalg.inv(SKY_MVP[:Bc])` (the frame-0 sky quirk). `empty`=1: torch emits a BLACK
+  frame (no sky, no post chain) and +inf depth for that chunk.
+- `sched/calls (n,6)` [row_begin, n, chunk_begin, chunk_count, draw_begin,
+  draw_count]; `sched/chunks (n,8)` [call, row0, row1, range_begin, range_count,
+  empty, n_visible_clusters, n_faces]; `sched/chunk_t` f64 vertex/uv-stage time;
+  `sched/vis_ranges (R,2)` [face_begin, count] into the level-concatenated
+  `static/LOD_*` face tables (`static/LOD_FACE0` = level offsets) — concatenated in
+  order they ARE render_window's `sub_faces` (faces keep GLOBAL vertex ids; torch's
+  per-chunk `unique` compaction changes no raster value);
+  `sched/pm_draws (D,4)` [call, kind 0 team/1 weapon, bundle, nslots] in torch draw
+  order; `sched/pm_inst_i (I,6)` [frame, draw, slot, pose, ent_j, team];
+  `sched/pm_inst_f (I,5)` [cos, sin, x, y, z] f32; `sched/hud_px (P,2)` [y, x]
+  painted with `frames/hud_color` (session sink only).
+- Players: `static/pm.<kind>.<name>.pose_{pos,nrm,tan}` (P, nv, 3) = every UNIQUE
+  skinned pose (pose 0 = bind / zeros), plus `.tri .uv .mat_of_tri .page<mi>.<slot>`.
+  Placed vertices = `export_bundle.player_vertices` (float32, no FMA:
+  `r0=a2*s+a0*c; r2=a2*c-a0*s; pos=((r0+y)*S,(a1+z)*S,(r2+x)*S)`), bit-equal to
+  `pm_place_batch` (checked during export, `selfcheck`).
+- `manifest.globals`: every namespace key the pass modules read (scanned from their
+  source; a module may declare `NS_READS`/`ARGS_READS` tuples), as a value tree
+  (`array`/`scalar`/`list`/`dict`/`callable`/null = absent in this run);
+  `decisions`: keys replaced by records; `passes`: VK_PASSES order + owning module +
+  its reads; `push_constants`: values that are pure functions of run constants
+  (sky_pass, playermodels shade); `gaps`: what this run needs that is not exported.
+
 ### `vkr_render` CLI
 `vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR] [--png-dir DIR]`
 Writes the mp4(s) named in the manifest. `--aov-dump` writes the same AOV names as the
