@@ -150,3 +150,27 @@ selected for those events). Holding the end of `draw_c4` was tried and rejected:
 in that clip the bomb is driven by the C4's own skeleton block, so the rigid
 `wpn` attachment drew 0 px. Standing C4 carriers therefore use the pistol
 stance, stated on the log line; the bomb is drawn in both hands (3,117 px, gow f4).
+
+## 5. Two-part items (Dual Berettas, Shadow Daggers, Molotov) were not drawn
+
+**Wrong.** `elite`, `knife_push` and `molotov` have no `weapon_offset` bone (one
+gun per hand; bottle + lighter), so `_pm_wbundle` refused them and the player
+held nothing.
+**Changed.** torch: `_pm_two_socket` recognises `weapon_l`/`weapon_r` and
+`molotov`/`lighter`, assigns every vertex to a side by its DOMINANT palette
+bone (`_l`/`_r` suffix, lighter/molotov prefix; any unmapped bone still
+refuses), and hangs each part's ROOT bind on the rig's own hand socket
+(`wpnHand_L`, `wpnHand_R`, posed by every world clip and now cached in
+`PM_WPN_SOCK` beside `PM_WPN_POSE`) with the same `pose o inverse(bind)` the
+single-socket path uses (`pm_weapon_geom`, one loop over parts; a normal
+weapon is the one-part case with identical arithmetic). Vulkan Python
+(`passes_players`) and the exporter/native driver consume `pm_weapon_geom`, so
+they need no change.
+**Evidence.** Replay 0, CT holding Dual Berettas, close-up test camera
+(`scratchpad/fixes/elite_closeup_f4.png`, `elite_hands_zoom.png`): 482 weapon px,
+one pistol in each hand (stance is the generic two-hand pistol idle — the
+item's own idle is additive-only, #4d). Molotov / Shadow Daggers were tested by
+substituting the held item in a copy of the player rows
+(`molotov_daggers_zoom.png`): bottle in the right hand + lighter in the left
+(883 px); one dagger in each fist (52 px). `--vk-check` on that close-up: 8/8
+PASS, 100–110 dB.
