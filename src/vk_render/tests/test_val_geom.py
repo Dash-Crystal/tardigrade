@@ -315,14 +315,14 @@ def test_chain_on_vulkan_raster(ctx, dump):
 
 # ------------------------------------------- production-shaped dump ----
 PROD = os.path.expanduser(os.environ.get(
-    "VKR_PROD_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prodw2/"))
+    "VKR_PROD_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prodw3/"))
 
 
 @pytest.mark.skipif(not os.path.isfile(os.path.join(PROD, "chunk0003.npz")),
                     reason="no production-shaped dump")
 def test_prod_lod_per_frame(ctx):
-    """--lod-per-frame + players (REFERENCE_DUMPS.md, `_prodw2` = after the
-    FIXES.md renderer fixes): raster/interpolate per inner chunk, and the
+    """--lod-per-frame + players (REFERENCE_DUMPS.md, `_prodw3` = after the
+    FIXES.md renderer fixes incl. #6): raster/interpolate per inner chunk, and the
     tail. sky_pass uses each inner chunk's own camera (GEMM einsum for a
     batch of one); the frame-0 sky quirk is fixed (FIXES.md #2)."""
     z = np.load(os.path.join(PROD, "chunk0003.npz"), mmap_mode="r")
