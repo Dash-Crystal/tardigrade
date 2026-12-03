@@ -47,6 +47,7 @@
 // Dispatch: ceil(N / 256) x 1 x 1.
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 256) in;
+#include "common/fmath.glsl"
 
 layout(std430, set = 0, binding = 0) readonly buffer Wpos { float wpos[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Nrm { float nrm[]; };
@@ -113,7 +114,8 @@ void main() {
         vec3 bmin = PT3(i, 19), bmax = PT3(i, 22), fade = PT3(i, 16);
         bvec3 hard = lessThanEqual(fade, vec3(1e-6));
         // torch: `1.0 / fade.clamp(min=1e-6)` = reciprocal() * 1.0
-        precise vec3 inv = 1.0 / max(fade, vec3(1e-6));
+        vec3 fc = max(fade, vec3(1e-6));
+        vec3 inv = vec3(rcp_rn(fc.x), rcp_rn(fc.y), rcp_rn(fc.z));
         precise vec3 a1s = clamp((local - bmin) * inv, 0.0, 1.0);
         precise vec3 b1s = clamp((bmax - local) * inv, 0.0, 1.0);
         vec3 a1h = vec3(greaterThanEqual(local, bmin));
@@ -128,8 +130,10 @@ void main() {
         precise float dw = ((t * t) * ((-2.0) * t + 3.0)) * (1.0 - W);
 
         vec3 size = PT3(i, 6), at = PT3(i, 9);
-        precise vec3 c = clamp((local - bmin) / max(bmax - bmin, vec3(1e-6)),
-                               0.0, 1.0) * size;
+        precise vec3 lb = local - bmin;
+        vec3 ext = max(bmax - bmin, vec3(1e-6));
+        precise vec3 c = clamp(vec3(div_rn(lb.x, ext.x), div_rn(lb.y, ext.y),
+                                    div_rn(lb.z, ext.z)), 0.0, 1.0) * size;
         vec3 cube[6];
         if (pc.nearest != 0) {
             // torch.round is half-to-even

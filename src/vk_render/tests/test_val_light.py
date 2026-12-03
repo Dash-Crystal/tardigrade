@@ -169,6 +169,10 @@ def val_chunk(V, z, light=None, full=True):
     # ---- CSM / sun --------------------------------------------------------
     csm = V.timed("gt_csm_shadow", PL.k_gt_csm_shadow, env, z["wpos"], z["eye"], B, H, W)
     _cmp(rows, "gt_csm_shadow:csm", z["csm"], csm.numpy(), tol=1e-6)
+    if getattr(V, "csm_depth_vk", None) is not None:
+        # end to end: the CSM lookup on the Vulkan-rasterised GT_CSM_DEPTH
+        csm2 = PL.k_gt_csm_shadow(env, z["wpos"], z["eye"], B, H, W, depth=V.csm_depth_vk)
+        _cmp(rows, "csm_raster+shadow:csm", z["csm"], csm2.numpy(), mask=fg, tol=1e-3)
 
     metal = z["metal"]
     lin = z["linear"]
@@ -179,8 +183,13 @@ def val_chunk(V, z, light=None, full=True):
     _cmp(rows, "gt_direct:direct", z["direct"], dif.numpy().reshape(B, H, W, 3), tol=1e-6)
     _cmp(rows, "gt_direct:direct_spec", z["direct_spec"], spe.numpy().reshape(B, H, W, 3), tol=1e-6)
 
-    ndl = V.timed("pc_ndl", PL.k_pc_ndl, env, z["nrm"], N, z["wet_scatter"], z["ss_shadow"])
-    _cmp(rows, "pc_ndl:ndl", z["ndl"], ndl.numpy().reshape(B, H, W), tol=1e-6)
+    ndl = V.timed("post_chain_ndl", PL.k_post_chain_ndl, env, z["nrm"], N,
+                  z["wet_scatter"], z["ss_shadow"])
+    _cmp(rows, "post_chain_ndl:ndl", z["ndl"], ndl.numpy().reshape(B, H, W), tol=1e-6)
+    _cmp(rows, "post_chain_ndl:lmg_ndl", z["lmg_ndl"], ndl.numpy().reshape(B, H, W), tol=1e-6)
+
+    envs = V.timed("gt_spec_cube", PL.k_gt_spec_cube, env, N)
+    _cmp(rows, "gt_spec_cube:env_spec", z["env_spec"], envs.numpy().reshape(B, H, W, 3), tol=0)
 
     if "GT_DFG_LUT" in env.extra:
         rgb = V.timed("gt_compose", PL.k_gt_compose, env, z["alb"], z["nrm"], z["view"],
@@ -189,13 +198,19 @@ def val_chunk(V, z, light=None, full=True):
         _cmp(rows, "gt_compose:gt_rgb", z["gt_rgb"], rgb.numpy().reshape(B, H, W, 3),
              mask=fg, tol=1e-5)
 
-    rgb_s, sspec = V.timed("sun_specular", PL.k_sun_specular, env, z["lmg_rgb"], z["alb"],
-                           z["nrm"], z["view"], z["rough"], metal, z["ndl"], N,
-                           wet_f0=z["wet_f0"], pbr_mask=z["own_o"],
-                           unlit=z.get("unlit"))
-    _cmp(rows, "sun_specular:sun_spec", z["sun_spec"], sspec.numpy().reshape(B, H, W, 3), tol=1e-5)
-    _cmp(rows, "sun_specular:composed", z["composed"], rgb_s.numpy().reshape(B, H, W, 3),
+    rgb_s = V.timed("post_chain_tail", PL.k_post_chain_tail, env, z["lmg_rgb"], z["alb"],
+                    z["nrm"], z["view"], z["rough"], metal, z["ndl"], N,
+                    wet_f0=z["wet_f0"], pbr_mask=z["own_o"], emis=z.get("emis"),
+                    unlit=z.get("unlit"))
+    _cmp(rows, "post_chain_tail:composed", z["composed"], rgb_s.numpy().reshape(B, H, W, 3),
          mask=fg, tol=1e-5)
+    # the sun_spec term alone: rgb = 0, no emissive / unlit -> spec * SUN_COLOR
+    sc = np.asarray(G["SUN_COLOR"], np.float32)
+    sp = PL.k_post_chain_tail(env, np.zeros((B, H, W, 3), np.float32), z["alb"], z["nrm"],
+                              z["view"], z["rough"], metal, z["ndl"], N,
+                              wet_f0=z["wet_f0"], pbr_mask=z["own_o"])
+    _cmp(rows, "post_chain_tail:sun_spec*SUN_COLOR", (z["sun_spec"] * sc).astype(np.float32),
+         sp.numpy().reshape(B, H, W, 3), tol=1e-5)
 
     # ---- screen-space -------------------------------------------------------
     zfc = V.timed("frag_depth", PL.k_frag_depth, env, z["depth"], fg, N)
@@ -239,6 +254,139 @@ def val_chunk(V, z, light=None, full=True):
         _cmp(rows, "lmg_family_shade:lmg_alpha", z["lmg_alpha"], a2.numpy().reshape(B, H, W), tol=0)
     except KeyError as e:
         print("lmg skipped:", e)
+    return rows
+
+
+def _torch_fns(names_by_file):
+    """Extract top-level function defs from stage files (no module-level
+    code runs) so the REAL torch implementation can be called."""
+    import ast
+    stages = os.path.join(SRC, "counter_strike_render", "stages")
+    src = []
+    for fn, names in names_by_file.items():
+        txt = open(os.path.join(stages, fn)).read()
+        for node in ast.parse(txt).body:
+            if isinstance(node, ast.FunctionDef) and node.name in names:
+                src.append(ast.get_source_segment(txt, node))
+    return "\n\n".join(src)
+
+
+def val_lmg_synthetic(V, seed=0, B=2, H=96, W=160):
+    """lmg_family_shade has no pixel in any production dump (no
+    lightmappedgeneric / imported / generic family on screen), so it is
+    checked against the real torch function (52_lightmap_shading.py,
+    extracted with ast) on synthetic inputs that hit all three families,
+    with T_L1AO/T_L1NR/FAMTEX present."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return []
+    except ImportError:
+        return []
+    PL = V.PL
+    dev = "cuda"
+    rng = np.random.default_rng(seed)
+    M, L, TF = 40, 6, 64
+    FAM_L, FAM_I, FAM_G = 13, 14, 10
+    ext2 = {"lmg_metalness": 0, "lmg_vcol_opacity_scale": 1, "has_l1ao": 2,
+            "lmg_normalmap_strength": 3}
+    X = rng.random((M, 4)).astype(np.float32)
+    X[:, 2] = (rng.random(M) > 0.5)
+    X[:, 3] = rng.random(M) * 2
+    mat_fam = rng.choice([FAM_L, FAM_I, FAM_G, 0, 1], M).astype(np.int32)
+    ctint = (rng.random((M, 3)) * 1.5).astype(np.float32)
+    l1ao = rng.integers(0, L, M).astype(np.int32)
+    l1nr = rng.integers(0, L, M).astype(np.int32)
+    famtex = rng.integers(0, 256, (L, TF, TF, 4), dtype=np.uint8)
+    mid = rng.integers(0, M, (B, H, W)).astype(np.int32)
+    fg = rng.random((B, H, W)) > 0.1
+    alb = rng.random((B, H, W, 4)).astype(np.float32)
+    uv = (rng.random((B, H, W, 2)) * 3 - 1).astype(np.float32)
+    vc = rng.random((B, H, W, 4)).astype(np.float32)
+    ndl = rng.random((B, H, W)).astype(np.float32)
+    baked = (rng.random((B, H, W, 3)) * 2).astype(np.float32)
+    ao = rng.random((B, H, W)).astype(np.float32)
+    rgb0 = rng.random((B, H, W, 3)).astype(np.float32)
+    T = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)
+    G = {"torch": torch, "LMG_LIVE": True, "FAM_LIGHTMAPPEDGENERIC": FAM_L,
+         "FAM_IMPORTED": FAM_I, "FAM_GENERIC": FAM_G, "LMG_IMPORTED_FAM": "imp",
+         "MAT_CTINT2": T(ctint), "EXT2": ext2, "T_L1AO": T(l1ao).long(),
+         "T_L1NR": T(l1nr).long(), "FAMTEX": T(famtex), "TF": TF, "FAM_MIP": None,
+         "GEN_LMDIR": None, "_lmg_inject": lambda *a: False,
+         "_lmg_note": lambda *a, **k: None}
+    exec(_torch_fns({"52_lightmap_shading.py": {"lmg_albedo", "lmg_compose",
+                                                 "generic_normal",
+                                                 "generic_directional_lightmap",
+                                                 "generic_compose", "lmg_family_shade"},
+                     "30_samplers.py": {"sample_fam", "_nrm", "_e2"},
+                     "72_scope.py": {"gen_lm_direction"}}), G)
+    SC = torch.from_numpy(np.asarray(V.G["SUN_COLOR"], np.float32)).to(dev)
+    SA = torch.from_numpy(np.asarray(V.G["SUN_AMBIENT"], np.float32)).to(dev)
+    linear = T(alb)[..., :3].clamp(min=0) ** 2.2
+    direct = SA.view(1, 1, 1, 3) + T(ndl).unsqueeze(-1) * (SC.view(1, 1, 1, 3) * torch.ones_like(T(ndl)).unsqueeze(-1))
+    midt = T(mid).long()
+    rgb_t, a_t, _ = G["lmg_family_shade"](
+        T(rgb0), T(alb)[..., 3], linear, T(mat_fam).long()[midt], midt, T(X)[midt],
+        T(uv), None, None, T(vc), direct, T(baked), None, T(ao), T(fg), quality=1)
+    env = PL.LightEnv(V.ctx, {"SUN_COLOR": V.G["SUN_COLOR"], "SUN_AMBIENT": V.G["SUN_AMBIENT"],
+                              "MAT_EXT2": X, "EXT2": ext2, "MAT_CTINT2": ctint,
+                              "MAT_FAM": mat_fam, "T_L1AO": l1ao, "T_L1NR": l1nr,
+                              "FAMTEX": famtex, "FAM_LIGHTMAPPEDGENERIC": FAM_L,
+                              "FAM_IMPORTED": FAM_I, "FAM_GENERIC": FAM_G},
+                      {"shader_quality": 1})
+    N = B * H * W
+    r, a = V.timed("lmg_family_shade", PL.k_lmg_family_shade, env, rgb0, alb, mid, uv, ndl,
+                   baked, fg, N, vcol=vc, ao=ao)
+    rows = []
+    sel = np.isin(mat_fam[mid], [FAM_L, FAM_I, FAM_G]) & fg
+    _cmp(rows, "lmg_family_shade[synth]:rgb", rgb_t.cpu().numpy(), r.numpy().reshape(B, H, W, 3), tol=1e-6)
+    _cmp(rows, "lmg_family_shade[synth]:alpha", a_t.cpu().numpy(), a.numpy().reshape(B, H, W), tol=0)
+    rows[-2]["n_shaded"] = int(sel.sum())
+    return rows
+
+
+def val_passes(V, z, L):
+    """The VK_PASSES lighting functions end to end on one chunk: st seeded
+    with the torch PRE-lighting state (pre-weather alb/nrm/rough/ao from the
+    light dump), every lighting pass run in VK_PASSES order, outputs
+    compared by AOV name."""
+    PL = V.PL
+    import types
+    G = {k: V.G[k] for k in V.G.files if not k.startswith("shape:")}
+    G.update(V.env.extra)
+    G["AOPROXY_SET"] = {"spheres": [{"center": [float(x) for x in r[:3]],
+                                     "radius": float(np.sqrt(np.float64(r[3])))}
+                                    for r in L["aoproxy_sph"]],
+                        "boxes": [{"center": [float(x) for x in r[:3]],
+                                   "ext": [float(x) for x in r[4:7]]}
+                                  for r in L["aoproxy_box"]]}
+    G["args"] = types.SimpleNamespace(**json.loads(str(V.G["args_json"])))
+    vk = {n: None for n in PL.LIGHT_PASSES}
+    PL.register(vk, G)
+    st = {"ctx": V.ctx, "mvp": z["mvp"], "eye": z["eye"], "fwd": z["fwd"],
+          "aov": {}, "aov_on": True}
+    for k in ("fg", "depth", "wpos", "metal", "view", "vc_o", "uv_o", "mid_o",
+              "own_o", "unlit", "fam_pix", "lm_interp"):
+        st[k] = z[k]
+    st["n_geo"] = z["dirocc_n_ref"]
+    for k in ("alb", "nrm", "rough", "ao", "hgt"):
+        st[k] = L["wet_in_" + k] if ("wet_in_" + k) in L else None
+    V.ctx.timings(reset=True)
+    for name in PL.LIGHT_PASSES:
+        vk[name](st)
+    V.ctx.sync()
+    ms = {k: float(sum(v)) for k, v in V.ctx.timings(reset=True).items()}
+    V.pass_ms = ms
+    rows = []
+    fg = z["fg"].astype(bool)
+    for name in ("indirect", "zfc", "dirocc", "ss_shadow", "wet_f0", "wet_scatter",
+                 "baked", "baked_occ", "csm", "ndl", "gt_rgb", "lmg_rgb", "composed"):
+        got = st["aov"].get(name)
+        if got is None:
+            continue
+        ref = z[name]
+        _cmp(rows, "passes:" + name, ref, np.asarray(got).reshape(ref.shape),
+             mask=fg if name in ("gt_rgb", "lmg_rgb", "composed") else None, tol=1e-5)
     return rows
 
 
@@ -307,23 +455,77 @@ if pytest is not None:
         z = Npz(chunk_paths(AOV)[0])
         return {r["name"]: r for r in val_chunk(V, z, V.L)}
 
-    # measured residual budgets (max_abs, frac_over_tol upper bounds)
-    TOL = {}
+    # Measured residual budgets: name -> (max_abs bound, frac_over_tol bound).
+    # (0, 0) = bit-exact on the whole reference dump (KERNELS.md "Lighting
+    # parity (measured)").  The non-zero rows are torch's float64 promotion
+    # (RIPPLE is float64 -> weather rough/alb become float64 -> the
+    # rough-dependent specular is evaluated in double in torch) and the CSM
+    # raster's z-fight / clipped-edge texels.
+    EXACT = ("lm_atlas:indirect", "gt_baked_probe:irr", "gt_baked_probe:W",
+             "gt_baked:baked", "gt_baked:baked_occ", "gt_baked:lm_u", "gt_baked:lm_v",
+             "gt_baked[lm]:baked_lm", "gt_baked[lm]:baked_lm_occ", "gt_csm_shadow:csm",
+             "gt_direct:direct", "post_chain_ndl:ndl", "post_chain_ndl:lmg_ndl",
+             "gt_spec_cube:env_spec", "frag_depth:zfc", "dirocc_depth_target:dep",
+             "aoproxy_splat:occ_rt", "dirocc_resolve:dirocc", "ss_shadow_target:rt",
+             "ss_shadow_read:ss_shadow", "weather_wet:nrm", "weather_wet:ao",
+             "weather_wet:f0", "weather_wet:scatter", "weather_wet_fwidth:rough",
+             "lmg_family_shade:lmg_rgb", "lmg_family_shade:lmg_alpha",
+             "irr_mip_downsample:IRRMAP", "lmg_family_shade[synth]:rgb",
+             "lmg_family_shade[synth]:alpha", "passes:indirect", "passes:zfc",
+             "passes:dirocc", "passes:ss_shadow", "passes:wet_f0", "passes:wet_scatter",
+             "passes:baked", "passes:baked_occ", "passes:csm", "passes:ndl")
+    TOL = {n: (0.0, 0.0) for n in EXACT}
+    TOL.update({
+        "gt_direct:direct_spec": (3e-6, 2e-6),              # measured 1.01e-6
+        "gt_compose:gt_rgb": (3e-6, 0.0),                   # 1.01e-6
+        "post_chain_tail:composed": (1e-6, 0.0),            # 2.4e-7
+        "post_chain_tail:sun_spec*SUN_COLOR": (5e-7, 0.0),  # 1.6e-7
+        "weather_wet:alb": (2e-7, 0.0),                     # 6e-8
+        "passes:gt_rgb": (3e-6, 0.0), "passes:lmg_rgb": (3e-6, 0.0),
+        "passes:composed": (3e-6, 0.0),                     # 1.01e-6
+        "csm_raster:GT_CSM_DEPTH": (0.5, 1e-3),             # 0.151, 2.9e-4
+        "csm_raster:coverage_diff": (32.0, 1.0),            # 2 texels
+        "csm_raster+shadow:csm": (1.0, 1e-3),               # 0.5, 1.3e-4
+    })
 
-    def _check(rows, name):
-        r = rows.get(name)
-        if r is None:
-            pytest.skip(f"{name} not evaluated (input missing)")
-        assert r["error"] is None, r["error"]
-        assert r["nan_mismatch"] == 0, r
-        mx, fr = TOL[name]
-        assert r["max_abs"] <= mx, r
-        assert (r["frac_over_tol"] or 0.0) <= fr, r
+    def _check_all(rows):
+        bad = []
+        for name, (mx, fr) in TOL.items():
+            r = rows.get(name)
+            if r is None:
+                continue
+            if r["error"] is not None or r["nan_mismatch"] \
+                    or r["max_abs"] > mx or (r["frac_over_tol"] or 0.0) > fr:
+                bad.append(f"{name}: {r}")
+        assert not bad, "\n".join(bad)
 
-    def test_chunk0(rows0):
-        for name in TOL:
-            if name in rows0:
-                _check(rows0, name)
+    def test_kernels_chunk0(rows0):
+        _check_all(rows0)
+
+    def test_passes_chunk0(V):
+        if V.L is None:
+            pytest.skip("light dump absent")
+        _check_all({r["name"]: r for r in
+                    val_passes(V, Npz(chunk_paths(AOV)[0]), V.L)})
+
+    def test_lmg_synthetic(V):
+        rows = val_lmg_synthetic(V)
+        if not rows:
+            pytest.skip("needs torch + CUDA")
+        _check_all({r["name"]: r for r in rows})
+
+    def test_global_irr_mip_and_csm_raster(V):
+        rows = val_global(V) + val_csm_raster(V)
+        if not rows:
+            pytest.skip("world content / csm_build.npz absent")
+        if getattr(V, "csm_depth_vk", None) is not None:
+            z = Npz(chunk_paths(AOV)[0])
+            fg = z["fg"].astype(bool)
+            B, H, W = fg.shape
+            c = V.PL.k_gt_csm_shadow(V.env, z["wpos"], z["eye"], B, H, W,
+                                     depth=V.csm_depth_vk)
+            _cmp(rows, "csm_raster+shadow:csm", z["csm"], c.numpy(), mask=fg, tol=1e-3)
+        _check_all({r["name"]: r for r in rows})
 
 
 # ------------------------------------------------------------- __main__ ---
@@ -341,8 +543,13 @@ def main(argv):
         paths = [p for p in paths if any(w in os.path.basename(p) for w in want)]
     allrows = {}
     if "--global" in argv:
-        for r in val_global(V) + val_csm_raster(V):
+        for r in val_global(V) + val_csm_raster(V) + val_lmg_synthetic(V):
             allrows.setdefault(r["name"], []).append(r)
+    if L is not None and "--passes" in argv:
+        z0 = Npz(chunk_paths(AOV)[0])
+        for r in val_passes(V, z0, L):
+            allrows.setdefault(r["name"], []).append(r)
+        print("pass GPU ms (B=2):", {k: round(v, 3) for k, v in V.pass_ms.items()})
     for p in paths:
         z = Npz(p)
         light = L if (L is not None and os.path.basename(p) == "chunk0000.npz") else None

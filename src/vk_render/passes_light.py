@@ -33,9 +33,9 @@ Pass order and what each writes (AOV names):
   gt_baked         baked_probe, baked_probe_w, baked, baked_occ
   gt_baked_probe   (no-op marker: gt_baked runs the probe it depends on)
   gt_csm_shadow    csm
-  gt_compose       ndl, gt_rgb
+  gt_compose       ndl, env_spec (zeros, if no pass set it), gt_rgb
   lmg_family_shade lmg_rgb, lmg_alpha  (copy of gt_rgb when LMG is not live)
-  sun_specular     sun_spec, composed
+  sun_specular     composed (post_chain_tail.comp: sun GGX + emissive + unlit)
 """
 from __future__ import annotations
 
@@ -260,6 +260,11 @@ def lm_occ_page(env):
     4x less VRAM) or float32 if the source is float.  Returns (buf, Ho, Wo, u8)."""
     def make():
         p = env.g("GT_LM_OCC_U8")
+        src = env.args.gt_lm_occlusion
+        if p is None and isinstance(src, str) and src.endswith(".npy"):
+            q = np.load(src, mmap_mode="r")
+            if q.dtype == np.uint8:          # bytes; /255 in-kernel, 4x less VRAM
+                p = q
         if p is None:
             p = env.g("GT_LM_OCC")
         if p is None:
@@ -334,7 +339,7 @@ def k_gt_csm_shadow(env, wpos, eye, B, H, W, depth=None):
     a = env.args
     pw = list(a.gt_pcf_weights or (0.0625, 0.125, 0.25))
     m17, m18 = a.gt_csm_fade
-    df = a.gt_csm_distance_fade or (-19.0, 0.008219 / env.gf("S", 0.0254))
+    df = a.gt_csm_distance_fade or (-19.0, 0.008219 / _pyfloat(env, "S", 0.0254))
     sx = np.float32(1.0 / max(res - 1, 1))
     has_eye = eye is not None
     push = struct.pack(
@@ -369,6 +374,14 @@ def dfg_lut(env):
         v = env.g("GT_DFG_LUT")
         if v is None:
             v = env.g("gt_dfg_lut")
+        if v is None and callable(env.g("_gt_build_dfg_lut")):
+            # renderer namespace: build it with torch's own builder once
+            # (setup, not per frame) so the table is torch's bit for bit
+            v = env.g("_gt_build_dfg_lut")()
+            try:
+                env.G["GT_DFG_LUT"] = v
+            except TypeError:
+                pass
         if v is None:
             raise KeyError("gt_compose needs GT_DFG_LUT (64,64,2): the torch "
                            "_gt_build_dfg_lut() table (run gt_env_brdf once or "
@@ -412,38 +425,52 @@ def k_gt_compose(env, albedo, normal, view, rough, metal, b_irr, b_occ,
     return out
 
 
-def k_pc_ndl(env, normal, N, wet_scatter=None, ss=None):
+def k_post_chain_ndl(env, normal, N, wet_scatter=None, ss=None):
+    """40_post_chain.py:41-126 ndl (post_chain_ndl.comp, kernel wave 2)."""
     ctx = env.ctx
     out = ctx.empty((N,), "float32")
     flags = (1 if wet_scatter is not None else 0) | (2 if ss is not None else 0)
     d = env.dummy()
-    env.K("pc_ndl")(_groups(N), [as_buf(ctx, normal),
-                                 as_buf(ctx, wet_scatter) if flags & 1 else d,
-                                 as_buf(ctx, ss) if flags & 2 else d, out],
-                    struct.pack("<4f2I", *_v4(env.g("sun_dir")), N, flags))
+    env.K("post_chain_ndl")(_groups(N), [as_buf(ctx, normal),
+                                         as_buf(ctx, wet_scatter) if flags & 1 else d,
+                                         as_buf(ctx, ss) if flags & 2 else d, out],
+                            struct.pack("<4f2I", *_v4(env.g("sun_dir")), N, flags))
     return out
 
 
-def k_sun_specular(env, rgb, albedo, normal, view, rough, metal, ndl, N,
-                   wet_f0=None, pbr_mask=None, unlit=None):
-    """40_post_chain.py:765-792: rgb (in/out, -> composed), returns spec."""
+def k_gt_spec_cube(env, N):
+    """gt_spec_cube in production (CUBE/SH None): zeros (gt_spec_cube.comp)."""
+    if env.g("CUBE") is not None or env.g("SH") is not None:
+        raise SystemExit("REFUSED: vk gt_spec_cube ports only CUBE=SH=None")
+    out = env.ctx.empty((N, 3), "float32")
+    env.K("gt_spec_cube")(_groups(3 * N), [out], struct.pack("<I", 3 * N))
+    return out
+
+
+def k_post_chain_tail(env, rgb, albedo, normal, view, rough, metal, ndl, N,
+                      wet_f0=None, pbr_mask=None, emis=None, unlit=None):
+    """40_post_chain.py:765-839 (post_chain_tail.comp): legacy sun GGX lobe
+    + emissive + unlit mix; rgb in/out (lmg_rgb -> composed)."""
     ctx = env.ctx
     flags = ((1 if wet_f0 is not None else 0) | (2 if pbr_mask is not None else 0)
-             | (4 if unlit is not None else 0))
+             | (4 if emis is not None else 0) | (8 if unlit is not None else 0)
+             | (16 if view is not None else 0))
     d = env.dummy()
-    spec = ctx.empty((N, 3), "float32")
     rgb = as_buf(ctx, rgb)
-    env.K("sun_specular")(
+    env.K("post_chain_tail")(
         _groups(N),
-        [rgb, as_buf(ctx, albedo), as_buf(ctx, normal), as_buf(ctx, view),
+        [rgb, as_buf(ctx, albedo), as_buf(ctx, normal),
+         as_buf(ctx, view) if view is not None else d,
          as_buf(ctx, rough), as_buf(ctx, metal), as_buf(ctx, ndl),
          as_buf(ctx, wet_f0) if flags & 1 else d,
          as_buf(ctx, pbr_mask, np.uint8) if flags & 2 else d,
-         as_buf(ctx, unlit) if flags & 4 else d, spec],
-        struct.pack("<8f3I2f", *_v4(env.g("sun_dir")), *_v4(env.g("SUN_COLOR")),
+         as_buf(ctx, emis) if flags & 4 else d,
+         as_buf(ctx, unlit) if flags & 8 else d],
+        struct.pack("<8f3I3f", *_v4(env.g("sun_dir")), *_v4(env.g("SUN_COLOR")),
                     N, int(albedo.shape[-1]), flags,
-                    env.gf("SUN_ANGULAR_W", 0.04), float(env.args.spec_gain or 1.0)))
-    return rgb, spec
+                    env.gf("SUN_ANGULAR_W", 0.04), float(env.args.spec_gain or 1.0),
+                    float(env.args.emissive_gain if env.args.emissive_gain is not None else 1.0)))
+    return rgb
 
 
 def lmg_tables(env):
@@ -501,17 +528,21 @@ def k_lmg_family_shade(env, rgb, albedo, mid, uv, ndl, baked, fg, N,
 
 
 # -- screen-space ----------------------------------------------------------
+def _pyfloat(env, name, default):
+    """A renderer Python-float constant.  The torch code does its p22/p23
+    arithmetic in DOUBLE from the Python floats PROJ_NEAR/PROJ_FAR; a dump
+    stores them as float32, so recover the double from the shortest repr
+    (0.05f -> 0.05)."""
+    v = env.g(name)
+    if v is None:
+        return float(default)
+    if isinstance(v, float):
+        return v
+    return float(str(np.float32(np.asarray(_np(v)).reshape(-1)[0])))
+
+
 def _p22_p23(env):
-    n, f = env.gf("PROJ_NEAR", 0.05), env.gf("PROJ_FAR", 800.0)
-    # 45_sky.py / 13_part.py use the Python floats PROJ_NEAR/PROJ_FAR
-    n, f = float(np.float64(n)), float(np.float64(f))
-    G = env.G
-    try:
-        n0, f0 = G.get("PROJ_NEAR"), G.get("PROJ_FAR")
-        if isinstance(n0, float):
-            n, f = n0, f0
-    except AttributeError:
-        pass
+    n, f = _pyfloat(env, "PROJ_NEAR", 0.05), _pyfloat(env, "PROJ_FAR", 800.0)
     p22 = -(f + n) / (f - n)
     p23 = -2.0 * f * n / (f - n)
     return p22, p23
@@ -764,6 +795,8 @@ class _Passes:
     def E(self, st):
         if self.env is None or self.env.ctx is not st["ctx"]:
             self.env = LightEnv(st["ctx"], self.G)
+        if "aov_on" not in st:              # --vk-check compares st["aov"]
+            st["aov_on"] = bool(self.env.args.vk_check)
         return self.env
 
     # ---------------------------------------------------- lightmap_uv ----
@@ -910,8 +943,8 @@ class _Passes:
         env = self.E(st)
         B, H, W = _dims(st)
         N = B * H * W
-        ndl = k_pc_ndl(env, _get(st, "nrm", "gt_compose"), N,
-                       st.get("wet_scatter"), st.get("ss_shadow"))
+        ndl = k_post_chain_ndl(env, _get(st, "nrm", "gt_compose"), N,
+                               st.get("wet_scatter"), st.get("ss_shadow"))
         _put(st, "ndl", ndl, (B, H, W))
         if not env.args.gt_lighting:
             raise SystemExit("REFUSED: vk gt_compose ports only --gt-lighting 1")
@@ -926,10 +959,14 @@ class _Passes:
         dirocc = st.get("dirocc")
         if dirocc is None:
             raise SystemExit("REFUSED: vk gt_compose ports only the --dirocc gao")
+        env_spec = st.get("env_spec")
+        if env_spec is None:
+            env_spec = k_gt_spec_cube(env, N)
+            _put(st, "env_spec", env_spec, (B, H, W, 3))
         rgb = k_gt_compose(env, alb, st["nrm"], view, rough, metal,
                            _get(st, "baked", "gt_compose"), st["baked_occ"],
                            dirocc, _get(st, "csm", "gt_compose"),
-                           _get(st, "env_spec", "gt_compose"), N,
+                           env_spec, N,
                            ao=st.get("ao"), ss=st.get("ss_shadow"))
         _put(st, "gt_rgb", rgb, (B, H, W, 3))
 
@@ -976,13 +1013,10 @@ class _Passes:
         metal = st.get("metal")
         if metal is None:
             metal = np.zeros((B, H, W), np.float32)
-        rgb, spec = k_sun_specular(env, rgb, _get(st, "alb", "sun_specular"),
-                                   st["nrm"], _get(st, "view", "sun_specular"),
-                                   rough, metal, st["ndl"], N,
-                                   wet_f0=st.get("wet_f0"),
-                                   pbr_mask=st.get("own_o"),
-                                   unlit=st.get("unlit"))
-        _put(st, "sun_spec", spec, (B, H, W, 3))
+        rgb = k_post_chain_tail(env, rgb, _get(st, "alb", "sun_specular"),
+                                st["nrm"], st.get("view"), rough, metal, st["ndl"], N,
+                                wet_f0=st.get("wet_f0"), pbr_mask=st.get("own_o"),
+                                emis=st.get("emis"), unlit=st.get("unlit"))
         _put(st, "composed", rgb)
 
 

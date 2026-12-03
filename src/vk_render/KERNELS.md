@@ -881,3 +881,211 @@ frame under these flags.
    2. norm reduction order
    3. `alb**2.2` pow
    4. the tensor/scalar division fast path
+
+## Lighting parity (measured): validation wave, lighting half
+
+Every lighting kernel was fed the torch inputs of
+`ws-2:~/tardigrade-render/aov/inferno_p0_ego/` (4 chunks, frames 0-7,
+960x540) and the 2-frame capture dump `.../inferno_p0_ego_light/`
+(AOVS.md "Lighting validation captures"). The inputs go through the
+`passes_light.k_*` wrappers, and each output is compared with
+`parity.compare` against the matching AOV. Harness and gates:
+`tests/test_val_light.py`. To print the table, run
+`python src/vk_render/tests/test_val_light.py --global --passes`.
+
+### Torch semantics, measured (torch 2.14 / CUDA 13, RTX 5090, 1-8M samples, 100% unless noted)
+These results replace the wave-1 assumptions in "Cross-cutting findings".
+The helpers now implement them.
+
+| torch op | what CUDA actually computes | helper |
+|---|---|---|
+| `x.sum(-1)`, 3-wide | `(x0 + x2) + x1`. Left to right matches only 77%. | `dot3_t`, `ss_dot3`, `sum3_t` |
+| `x.sum(-1)`, 4-wide | `(x0 + x2) + (x1 + x3)` | gt_compose occ sum, dirocc_resolve |
+| `x.sum(-1)`, 2-wide | `x0 + x1` | |
+| `.norm(dim=-1)` (3 / 4 / 2) | the same orders on the squares, then IEEE sqrt | `nrm_t`, `ss_norm3`, `len3_t`, `norm4` |
+| `F.normalize`, `_nrm` | `x / norm.clamp(eps)` with IEEE division | `div_rn` |
+| `v @ w` (cuBLAS gemv, 3) | `fma(y, wy, x*wx) + z*wz` | `matvec3_t` (tmath) |
+| `einsum("ij,...j->...i")`, `einsum("bhwc,kc->bhwk")` | one fma chain from `x0*m0` | gt_csm_shadow next cascade, `einsum3_t` |
+| `t / t`, `1.0 / t`, `t.sqrt()` | IEEE-rounded | `div_rn`, `rcp_rn`, `sqrt_rn` (new, fmath.glsl) |
+| `s / t` (Python scalar / tensor) | `reciprocal(t) * float32(s)` | lmg `K / max(K, ln)` |
+| `t / s` (tensor / Python scalar) | `t * float32(1/s)` (CPU-scalar fast path) | as in wave 1 |
+| `x ** e`, e not in {0, ±.5, 1, 2, 3, -1, -2} (includes `**4`, `**5`, `**32`, `**2.2`) | libdevice `__nv_powf` | `powf_cuda` (new) |
+
+The plain GLSL forms on NVIDIA match torch less often:
+
+| GLSL form | bit-exact vs torch |
+|---|---|
+| `/` | 71.6% |
+| `1/x` | 86% |
+| `sqrt` | 83% |
+| `pow(x, 2.2)` | 17.8% (max 43 ulp) |
+| multiply chains for `**4`, `**5` | about 50% |
+
+`div_rn`, `rcp_rn` and `sqrt_rn` match 100%. `powf_cuda` matches 100% on
+[1e-6, 1000], with two exceptions:
+- About 1e-7 of samples differ by 1 ulp. The cause is the `rcp.approx`
+  seed: GLSL `1.0/x` is not guaranteed to compile to the bare MUFU.RCP.
+- Results in the denormal range differ, because Vulkan flushes them
+  (|Δ| < 1.2e-38). Example: `up**32` for up < 0.065.
+
+`powf_cuda` (fmath.glsl) is a line-by-line port of `__nv_powf` from
+libdevice.10.bc (non-ftz path), disassembled with `llvm-dis` (LLVM 21).
+The algorithm:
+1. A double-float log2: one `rcp.approx` seed, an FMA correction and two
+   polynomials.
+2. Multiply by y.
+3. A degree-6 polynomial exp2, then exponent scaling.
+
+Apart from the rcp seed, every op is an IEEE fma, mul or add, so the port
+is exact. These helpers now use it:
+- `pow22` and `encode_pow22` (color.glsl);
+- `pow4_t` and `pow5_t` (ggx.glsl);
+- `ss_pow32`;
+- `powf_t` and `pow_scalar_t` (tmath.glsl);
+- the weather pows.
+
+This also changes the non-lighting kernels that include those helpers:
+tone_encode, sky, and the surface and family kernels. Their owners should
+re-measure. The change can only move them toward torch.
+
+### Torch's own float64 promotion (the only residual left in the lighting chain)
+1. `RIPPLE` (45_sky.py:144) is `torch.tensor(<numpy float64>)`, so it is
+   float64.
+2. `weather_wet` reads it, so `cover`, `m9038`, `a_wet`, `r_wet` and
+   `f0_wet` become float64.
+3. render_window's `rough = _r` (and alb, via `_a`) are therefore float64
+   tensors.
+4. Torch evaluates everything downstream that reads `rough` in double:
+   the gt_direct specular, the gt_env_brdf LUT coordinate, the q1 `rb`
+   boost and the legacy sun lobe.
+
+Proof: torch's own gt_direct, run on the dumped float32 inputs, reproduces
+`direct_spec` on 86.28% of values with float32 rough and on 94.72% with
+float64 rough. The Vulkan kernel equals the float32 torch evaluation bit
+for bit (86.28%).
+
+The AOVs are float32 roundings of those double values, so a float32 port
+cannot be bit-exact there. The residual is at most 4e-6 relative:
+`direct_spec` 1.0e-6 abs, `gt_rgb` 1.0e-6, `composed` 2.4e-7. A one-line
+`.float()` on RIPPLE in torch would remove it. That was not done, because
+it changes the production frames.
+
+### Results (all 8 frames; max |Δ| / p99.9 |Δ|)
+| kernel : output | wave 1 (as merged) | after fixes |
+|---|---|---|
+| irr_mip_downsample : IRRMAP (from the 8192² f16 npy, 2 mips) | – | 0 / 0 |
+| lm_atlas : indirect | 0 / 0 | 0 / 0 |
+| gt_baked_probe : baked_probe | 3.5e-6 / 1.0e-6 (47.6% exact) | 0 / 0 |
+| gt_baked_probe : baked_probe_w | 0 / 0 | 0 / 0 |
+| gt_baked : baked, lm_u, lm_v | 0 / 0 | 0 / 0 |
+| gt_baked : baked_occ (bicubic GT_LM_OCC) | 7.5e-5 / 0 (4 px) | 0 / 0 |
+| gt_baked[mode lightmap] : baked_lm, baked_lm_occ | 0 ; 7.5e-5 | 0 / 0 |
+| gt_bicubic4 (standalone) | not run on its own: same `lm_bicubic`/`lm_tex2d` helpers as gt_baked, which are exact | – |
+| gt_csm_shadow (PCF, cascade fade blend, distance fade) : csm | 0 / 0 | 0 / 0 |
+| CSM depth raster (vkr rasterize + csm_bias.comp) : GT_CSM_DEPTH | – | 0.151 / 3.9e-7; 2.9e-4 of covered texels > 1e-6; 2 coverage diffs in 12.6M |
+| CSM raster → gt_csm_shadow : csm (end to end) | – | 0.5 / 0; 1.3e-4 of px > 1e-3 |
+| gt_direct : direct | 2.4e-7 (99.87% exact) | 0 / 0 |
+| gt_direct : direct_spec | 5.4e-6 / 3.7e-9 (84.7% exact) | 1.0e-6 / 1.9e-9 (= torch float32; see the float64 note) |
+| post_chain_ndl : ndl, lmg_ndl | wave-1 equivalent: 6e-8, 96.9% exact | 0 / 0 |
+| gt_spec_cube : env_spec (zeros in production) | – | 0 / 0 |
+| gt_compose : gt_rgb | 5.4e-6 / 1.2e-7 (22.5% exact) | 1.0e-6 / 6e-8 (62% exact, 98% ≤ 1 ulp; float64 note) |
+| post_chain_tail : composed | 9.2e-7 (79% exact) | 2.4e-7 / 6e-8 (float64 note) |
+| post_chain_tail : sun_spec·SUN_COLOR | 3.1e-7 | 1.6e-7 / 1.1e-8 (float64 note) |
+| frag_depth, dirocc_depth_target | 0 / 0 | 0 / 0 |
+| aoproxy_splat : dirocc_occ_rt | 1.2e-7 (99.57% exact) | 0 / 0 |
+| dirocc_resolve : dirocc | 3.0e-7 (91% exact) | 0 / 0 |
+| ss_shadow_target : rt | 9 texels flipped 0↔1 | 0 / 0 |
+| ss_shadow_read : ss_shadow | 0 / 0 | 0 / 0 |
+| weather_wet : alb | 1.8e-7 | 6e-8 / 6e-8 (91% exact, ≤ 2 ulp; float64 note) |
+| weather_wet : nrm, ao, f0, scatter; weather_wet_fwidth : rough | ≤ 1.2e-7 | 0 / 0 |
+| lmg_family_shade on the dump (no LMG pixel on any production camera, also in the `*_prod` dumps) | 0 / 0 | 0 / 0 |
+| lmg_family_shade vs the real torch function (ast-extracted), synthetic: 3 families, T_L1AO/T_L1NR/FAMTEX, 14.5k shaded px | – | 0 / 0 |
+| VK_PASSES lighting chain end to end (pre-lighting state in) : composed | – | 1.0e-6 / 8.9e-8; every intermediate (dirocc, ss_shadow, wet_*, baked*, csm, ndl) is 0 |
+
+### Bugs and precision fixes in this wave
+1. Reduction order of every 3- and 4-wide `.sum`/`.norm`. Wave 1 assumed
+   left to right. Fixed in ggx, ss_common, tmath, dirocc_resolve,
+   aoproxy_splat, gt_compose and the gt_csm_shadow distance.
+2. `matvec3_t` (post_chain_ndl, `normal @ sun_dir`) and the einsums
+   (gt_csm_shadow next-cascade projection, dirocc_resolve) now use the
+   measured fma placement.
+3. IEEE `div_rn`, `rcp_rn` and `sqrt_rn` at every torch tensor division,
+   reciprocal and sqrt in the lighting kernels and shared helpers:
+   - lm_bicubic `uv/texel` and `w1/g0`;
+   - probe `1/fade` and the box normalisation;
+   - the gt_direct D/V terms;
+   - env-BRDF `ms`;
+   - aoproxy;
+   - dirocc_resolve;
+   - the ss lin depth and `1/w`;
+   - smoothstep;
+   - lmg generic;
+   - post_chain_tail `a2/denom`.
+4. `powf_cuda` for every non-special `**` (see above).
+5. ss_shadow_target: `nz*0.5+0.5` was not `precise`, so it could be
+   fma-contracted.
+6. Host side: p22/p23 must come from the Python doubles 0.05 and 800. The
+   dump stores PROJ_NEAR as float32 (0.05000000074505806), which flipped
+   ss-shadow texels through the cancelling lin-depth remap.
+   `passes_light._pyfloat` recovers the double.
+7. gt_baked: a new push field `occ_u8`, so the push block is now 52 B.
+   GT_LM_OCC can be bound as the raw (8192,8192,4) uint8 page: 256 MiB
+   instead of 1 GiB. The `/255` is done in-kernel as `* float32(1/255)`,
+   which equals torch's `/ 255.0`.
+8. Dropped the duplicate kernels `pc_ndl` and `sun_specular`, which
+   repeated wave 2's `post_chain_ndl` and `post_chain_tail`; the passes
+   use wave 2's. The `sun_spec` AOV is checked by running post_chain_tail
+   with rgb = 0 and no emissive or unlit, which gives sun_spec·SUN_COLOR.
+
+### CSM depth-only raster (new: `csm_bias.comp` + `passes_light.build_csm_depth`)
+No core change was needed. Per cascade:
+1. clip = `(mats[i] @ vertices_h.T).T`. This is computed with
+   torch/cuBLAS when available, so the bits are torch's.
+2. `Context.rasterize(clip, f_use, 2048, 2048)`, with nvdiffrast
+   semantics.
+3. `csm_bias.comp`:
+   - coverage;
+   - `slope = max(|Δz| left, |Δz| up)` on the raw z (0 where uncovered);
+   - per-face bias class: 0 = none; 1 = depth-pass families,
+     `pass*slope`; 2 = material-bias families,
+     `clamp(db·2^-24 + ss·slope, cl)`;
+   - `1e9` where uncovered.
+
+The caster set, culling and per-face class are the torch build's. They
+are computed host side and captured in `csm_build.npz`.
+
+The residual is vkr's raster residual (BUILD.md):
+- 2.9e-4 of covered texels differ by more than 1e-6. At z-fight ties and
+  frustum-clipped edges the raster picks another caster, and the slope
+  bias at those texels follows.
+- 2 coverage flips.
+- After PCF, this moves the final csm on 1.3e-4 of pixels (max 0.5, one
+  PCF tap group).
+
+GPU time: 1.78 ms raster + 0.1 ms resolve/bias for all 3 cascades, once
+per run.
+
+### GPU time (RTX 5090, B = 2 frames at 960x540; per frame is about half)
+| kernel | ms per 2 frames |
+|---|---|
+| gt_baked_probe (116-volume loop) | 0.36 |
+| weather_wet | 0.08 |
+| ss_shadow_target | 0.07 |
+| gt_compose | 0.045 |
+| gt_baked | 0.042 |
+| post_chain_tail | 0.029 |
+| lm_atlas | 0.017 |
+| post_chain_ndl | 0.017 |
+| dirocc_resolve | 0.011 |
+| gt_csm_shadow | 0.011 |
+| weather_wet_fwidth | 0.011 |
+| gt_spec_cube | 0.009 |
+| ss_shadow_read | 0.008 |
+| lmg_family_shade | 0.008-0.015 |
+| frag_depth | 0.005 |
+| aoproxy_splat | 0.005 |
+| dirocc_depth_target | 0.003 |
+
+The whole lighting chain through VK_PASSES takes 0.77 ms per 2 frames,
+about 0.39 ms per frame. One-time costs: irr_mip_downsample 0.8 ms, CSM
+raster 1.9 ms.
