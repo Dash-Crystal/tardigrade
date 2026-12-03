@@ -1105,6 +1105,14 @@ parser.add_argument("--vk-check", action="store_true",
                          "BOTH backends, compare their AOVs and frames "
                          "with vk_render.parity and print the table. "
                          "Diagnostic; roughly doubles render cost.")
+parser.add_argument("--export-bundle", default=None, metavar="DIR",
+                    help="write a vkr scene bundle (manifest.json, static/, "
+                         "frames/, sched/; src/vk_render/CONTRACT.md) for "
+                         "this run instead of rendering: setup runs as "
+                         "usual, then the batch schedule is walked calling "
+                         "the same per-frame decision functions in the same "
+                         "order (stages/82_vk_export.py), and the process "
+                         "exits 0. Off by default; off is output-identical.")
 parser.add_argument("--encoder",
                     choices=("libx264", "h264_nvenc", "hevc_nvenc"),
                     default="libx264",
