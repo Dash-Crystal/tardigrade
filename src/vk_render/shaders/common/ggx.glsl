@@ -5,40 +5,36 @@
 //   gt_direct q0 + q1    stages/50_lighting_csm.py:588-731
 //   sun_diffuse          passes/lighting.py:165     amb + ndl * (col * atten)
 //
-// REDUCTION ORDER: torch `(a * b).sum(-1)` and `.norm(dim=-1)` over a
-// 3-wide last dim are written here as ((x0 + x1) + x2).  That is what the
-// CUDA reduce kernel does for an inner dim of 3 (one thread, sequential
-// accumulate from 0), but it is an assumption -- see KERNELS.md.
+// REDUCTION ORDER (MEASURED on torch 2.14 / CUDA, 1M random rows, 100%):
+// torch `.sum(-1)` and `.norm(dim=-1)` over a 3-wide last dim accumulate
+// as ((x0 + x2) + x1) -- ATen's vectorised reduce -- and the norm's sqrt
+// is IEEE (sqrt_rn).  Division is IEEE (div_rn); `x ** 4/5` is powf
+// (powf_cuda).  See KERNELS.md "Lighting parity".
 #ifndef VKR_COMMON_GGX_GLSL
 #define VKR_COMMON_GGX_GLSL
-#extension GL_GOOGLE_include_directive : enable
 #include "common/fmath.glsl"
 
-// MEASURED (wave 2, vk-val-geom): torch's CUDA reduce over a CONTIGUOUS
-// size-3 last dim accumulates (x0 + x2) + x1 (sum and norm alike; 0 of
-// 27,812 px differ, vs 7,088 for (x0+x1)+x2). A channels-planar input
-// (e.g. an einsum output, sky_pass) reduces (x0 + x1) + x2 instead.
 float dot3_t(vec3 a, vec3 b) {
     precise float p0 = a.x * b.x;
     precise float p1 = a.y * b.y;
     precise float p2 = a.z * b.z;
-    precise float s = (p0 + p2) + p1;     // contiguous-reduce order
+    precise float s = (p0 + p2) + p1;
     return s;
 }
 
 // torch _nrm(v, eps=1e-9): v / v.norm(dim=-1, keepdim=True).clamp(min=eps)
 vec3 nrm_t(vec3 v) {
-    // CUDA sqrtf and tensor/tensor are correctly rounded (wave 2 fix)
     float n = sqrt_rn(dot3_t(v, v));
     return div_rn(v, max(n, 1e-9));
 }
 
 // torch `x ** 5` / `x ** 4` with a Python int exponent goes to powf()
 // (only 2, 3, +-0.5, -1, -2 are special-cased).  powf on CUDA is <= 2 ulp;
-// Vulkan pow() is exp2(y*log2(x)) and much looser, so the products below
-// are used instead (each multiply is correctly rounded; ~2-3 ulp total).
-float pow5_t(float x) { precise float x2 = x * x; precise float r = x2 * x2 * x; return r; }
-float pow4_t(float x) { precise float x2 = x * x; precise float r = x2 * x2; return r; }
+// Vulkan pow() is exp2(y*log2(x)) and much looser.  Multiply chains were
+// used in wave 1 (50% bit-exact); powf_cuda (fmath.glsl) is libdevice's
+// powf op for op.
+float pow5_t(float x) { return powf_cuda(x, 5.0); }
+float pow4_t(float x) { return powf_cuda(x, 4.0); }
 
 // gt_direct(quality, n, l, v, f0, rough, light_rgb, atten, mat_ao=None)
 // with --gt-soft-terminator off (production; the soft branch is dead).
@@ -56,15 +52,16 @@ void gt_direct_t(int quality, vec3 n, vec3 l, vec3 v, vec3 f0, float rough,
     if (quality == 0) {
         precise float a4 = a2 * a2;
         precise float den = nh * nh * (a4 - 1.0) + 1.0;
-        precise float dv = a4 / max((den * den) * (lh * lh) * (a * 4.0 + 2.0), 1e-8);
+        float dv = div_rn(a4, max((den * den) * (lh * lh) * (a * 4.0 + 2.0), 1e-8));
         spec = f0 * (dv * ndl);
     } else {
-        precise float t = a2 / max(nh * nh * (a2 * a2 - 1.0) + 1.0, 1e-8);
+        float t = div_rn(a2, max(nh * nh * (a2 * a2 - 1.0) + 1.0, 1e-8));
         precise float k = (a + 1.0) * (a + 1.0) * 0.125;
         precise float ik = 1.0 - k;
         precise float nv = max(dot3_t(n, v), 0.0);
-        precise float dv = (t * t) / (4.0 * max(ndl * ik + k, 1e-4)
-                                      * max(nv * ik + k, 1e-4));
+        precise float dvn = t * t;
+        precise float dvd = (4.0 * max(ndl * ik + k, 1e-4)) * max(nv * ik + k, 1e-4);
+        float dv = div_rn(dvn, dvd);
         precise float p5 = pow5_t(max(1.0 - lh, 1e-6));
         precise vec3 fr = f0 + (1.0 - f0) * p5;
         spec = fr * (dv * ndl);

@@ -266,3 +266,24 @@ Same command, before (5ad9582) and after this change: 32/32 PNGs and the
 libx264 mp4 byte-identical, both with the new flags absent and with
 `--aov-dump` on; session sink (2 agents, `--session-out`) mp4s byte-identical
 with the default encoder.
+
+## Lighting validation captures (gated, added by the lighting validation wave)
+All of these are gated by `if AOV_ON:` or `--aov-dump`; nothing changes
+with the flags off.
+
+Dump: `ws-2:~/tardigrade-render/aov/inferno_p0_ego_light/`. It was made
+with the reference dump's command plus `--batch 2 --aov-frames 0:2`. Its
+existing AOVs are byte-identical to `inferno_p0_ego/chunk0000.npz`.
+
+| name | shape | where | meaning |
+|---|---|---|---|
+| wet_in_alb, wet_in_nrm, wet_in_rough, wet_in_ao, wet_in_hgt | (B,H,W,4), (B,H,W,3), then (B,H,W) | 80, before `weather_wet` | the weather block's inputs (`alb`, `nrm`, `_rgh_in`, `_ao_in`, `_hgt`) |
+| wet_alb, wet_rough, wet_nrm, wet_ao | | 80, after the `_h116` select | the weather outputs as render_window applies them |
+| aoproxy_sph (NS,4), aoproxy_box (NB,8) | geo | 80, dirocc block | the `AOPROXY_SET` the splat used: (centre, radius² in double); (centre, 0, ext, 0) |
+| gt_dfg_lut | (64,64,2) | 17, gt_compose | `GT_DFG_LUT` exactly as torch built it |
+| `csm_build.npz` (separate file) | | 50, gt_build_csm (when `--aov-dump` is set) | `vertices_h`, the caster faces `f_use`, the per-face bias class, the cascade `mats`, `res` and the bias args |
+
+`GT_LM_OCC` is not dumped. It is
+`content/worlds/de_inferno.direct_light_shadows.npy`, a uint8
+(8192,8192,4) page. `RIPPLE` is the deterministic procedural map
+(`tests/test_val_light.ripple_np`).

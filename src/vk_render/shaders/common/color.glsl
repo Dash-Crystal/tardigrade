@@ -7,18 +7,21 @@
 // fp16 this is far below one code value; parity must still be measured.
 #ifndef VKR_COMMON_COLOR_GLSL
 #define VKR_COMMON_COLOR_GLSL
+#include "common/fmath.glsl"
+// pow22 / encode_pow22 now use powf_cuda (libdevice powf, bit-exact vs
+// torch on 8M samples); see fmath.glsl.
 
 // torch: `x.clamp(min=0) ** 2.2` -- the renderer's sRGB->linear stand-in
 // (stages/40_post_chain.py: albedo_lin = alb ** 2.2).  The Python float
 // 2.2 becomes float32 2.2f (0x400CCCCD) inside the CUDA kernel.
-float pow22(float x) { return pow(x, 2.2); }
-vec3  pow22(vec3 x)  { return pow(x, vec3(2.2)); }
+float pow22(float x) { return powf_cuda(x, 2.2); }
+vec3  pow22(vec3 x)  { return powf_cuda(x, 2.2); }
 
 // torch: `x.clamp(0, 1) ** (1 / 2.2)`  (stages/72_scope.py `_encode`,
 // srgb_encode == "pow22").  1/2.2 is computed in float64 by Python and
 // then rounded to float32 = 0.45454546f.
 const float INV_GAMMA22 = 0.45454545454545453;
-vec3 encode_pow22(vec3 x) { return pow(clamp(x, 0.0, 1.0), vec3(INV_GAMMA22)); }
+vec3 encode_pow22(vec3 x) { return powf_cuda(clamp(x, 0.0, 1.0), INV_GAMMA22); }
 
 // TRUE sRGB encode (72_scope.py `_srgb_encode`) -- not on the production
 // path (srgb_encode = 'pow22'), kept for the post chain's 'true' arm.

@@ -52,6 +52,7 @@ layout(push_constant, std430) uniform PC {
 float csm_depth_fetch(int c, int y, int x) {
     return depth[(uint(c) * uint(pc.res) + uint(y)) * uint(pc.res) + uint(x)];
 }
+#include "common/fmath.glsl"
 #include "common/sun_csm.glsl"
 
 mat4 load_mat(int c) {
@@ -96,7 +97,11 @@ void main() {
         // torch uses einsum("ij,...j->...i") here (not cascade_project);
         // its summation order is cuBLAS/TensorIterator's -- see KERNELS.md.
         if (fade < 1.0 && found < pc.C - 1) {
-            vec4 p2 = cascade_project_t(wp, load_mat(found + 1));
+            // torch.einsum("ij,...j->...i", M, wh): one fma chain from x*M[:,0]
+            // (MEASURED 100%), not cascade_project's separate products.
+            mat4 m2 = load_mat(found + 1);
+            precise vec4 p2 = fma(vec4(1.0), m2[3], fma(vec4(wp.z), m2[2],
+                                   fma(vec4(wp.y), m2[1], wp.x * m2[0])));
             precise float r2 = clip01_t(p2.z + pc.fade.z);
             precise float u2 = p2.x * 0.5 + 0.5;
             precise float v2 = p2.y * 0.5 + 0.5;
@@ -112,8 +117,8 @@ void main() {
         uint b = i / pc.hw;
         vec3 e = vec3(eye[3u * b], eye[3u * b + 1u], eye[3u * b + 2u]);
         precise vec3 dd = wp - e;
-        precise float ss = (dd.x * dd.x + dd.y * dd.y) + dd.z * dd.z;
-        d = sqrt(ss);
+        precise float ss = (dd.x * dd.x + dd.z * dd.z) + dd.y * dd.y;  // .norm order
+        d = sqrt_rn(ss);
     }
     precise float k = clamp(d * pc.dist.y + pc.dist.x, 0.0, 1.0);
     precise float o = s + (1.0 - s) * k;

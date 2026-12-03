@@ -27,18 +27,18 @@ float pow_scalar_t(float x, float e) {
     if (e == 1.0) return x;
     if (e == 0.5) return sqrt_rn(x);
     if (e == -0.5) return inversesqrt(x);
-    if (e == -1.0) return 1.0 / x;
+    if (e == -1.0) return rcp_rn(x);
     if (e == 2.0) { precise float r = x * x; return r; }
     if (e == 3.0) { precise float r = x * x * x; return r; }
-    if (e == -2.0) { precise float r = 1.0 / (x * x); return r; }
+    if (e == -2.0) { precise float xx = x * x; return rcp_rn(xx); }
     return powf_t(x, e);
 }
 
 // `tensor ** tensor` (pow_tensor_tensor -> powf).  GLSL pow() is
 // undefined for x < 0 and for x == 0 with y <= 0, so the C99 powf
 // special cases that the torch code can reach are spelled out; the
-// generic case is powf_cuda (common/fmath.glsl), a transcription of
-// CUDA's powf, bit-exact with torch (wave 2; was GLSL pow, 1-130 ulp).
+// generic case is GLSL pow (exp2(y*log2 x) on NVIDIA -- a few ulp, NOT
+// powf's <= 2 ulp; see KERNELS.md).
 float powf_t(float x, float y) {
     if (y == 0.0) return 1.0;
     if (x == 1.0) return 1.0;
@@ -47,15 +47,10 @@ float powf_t(float x, float y) {
     if (x < 0.0) {
         // integral y: sign by parity; otherwise NaN (powf semantics)
         if (floor(y) != y) return uintBitsToFloat(0x7fc00000u);
-        return powf_cuda(x, y);
+        float r = powf_cuda(-x, y);
+        return (mod(y, 2.0) == 1.0) ? -r : r;
     }
-    // wave 2 (vk-val-geom): the transcribed CUDA powf, bit-exact with
-    // torch (fmath.glsl). `#define VKR_POWF_GLSL` restores GLSL pow.
-#ifdef VKR_POWF_GLSL
-    return pow(x, y);
-#else
     return powf_cuda(x, y);
-#endif
 }
 
 // ---------------------------------------------------------------------
@@ -97,23 +92,23 @@ float blend01_t(float x, float y, float f) { precise float r = x * (1.0 - f) + y
 vec3  blend01_t(vec3 x, vec3 y, float f)   { precise vec3 r = x * (1.0 - f) + y * f; return r; }
 
 // ---------------------------------------------------------------------
-// Reductions over a size-3 last dim -- same convention as
-// common/ggx.glsl: `.sum(-1)` / `.norm(-1)` sequential, no fma.
-// `@` (matmul against a 3-vector: normal @ sun_dir) goes to cuBLAS gemv;
-// ASSUMED to accumulate as fma(z, bz, fma(y, by, x*bx)).
+// Reductions over a size-3 last dim -- MEASURED (KERNELS.md "Lighting
+// parity"): `.sum(-1)` / `.norm(-1)` = (x0 + x2) + x1, no fma, IEEE sqrt;
+// size-2 = x0 + x1.  `@` against a 3-vector (cuBLAS gemv) =
+// fma(y, by, x*bx) + z*bz.
 // ---------------------------------------------------------------------
-// MEASURED (wave 2, vk-val-geom): torch's CUDA reduce over a CONTIGUOUS
-// size-3 last dim accumulates (x0 + x2) + x1 (sum and norm alike; 0 of
-// 27,812 px differ, vs 7,088 for (x0+x1)+x2). A channels-planar input
-// (e.g. an einsum output, sky_pass) reduces (x0 + x1) + x2 instead.
-float sum3_t(vec3 v) { precise float s = (v.x + v.z) + v.y; return s; }
+float sum3_t(vec3 v) { precise float s = (v.x + v.z) + v.y; return s; }   // measured
 float matvec3_t(vec3 a, vec3 b) {
+    // MEASURED (cuBLAS gemv, 1M rows, 100%): fma(y,by,x*bx) + z*bz
     precise float p = a.x * b.x;
-    return fma(a.z, b.z, fma(a.y, b.y, p));
+    precise float q = fma(a.y, b.y, p);
+    precise float r = a.z * b.z;
+    precise float s = q + r;
+    return s;
 }
 float len3_t(vec3 v) {
-    precise float s = (v.x * v.x + v.z * v.z) + v.y * v.y;   // contiguous order
-    return sqrt_rn(s);                    // CUDA sqrtf: correctly rounded
+    precise float s = (v.x * v.x + v.z * v.z) + v.y * v.y;   // measured
+    return sqrt_rn(s);
 }
 float len2_t(vec2 v) {
     precise float s = v.x * v.x + v.y * v.y;
