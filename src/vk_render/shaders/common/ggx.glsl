@@ -11,20 +11,26 @@
 // accumulate from 0), but it is an assumption -- see KERNELS.md.
 #ifndef VKR_COMMON_GGX_GLSL
 #define VKR_COMMON_GGX_GLSL
+#extension GL_GOOGLE_include_directive : enable
+#include "common/fmath.glsl"
 
+// MEASURED (wave 2, vk-val-geom): torch's CUDA reduce over a CONTIGUOUS
+// size-3 last dim accumulates (x0 + x2) + x1 (sum and norm alike; 0 of
+// 27,812 px differ, vs 7,088 for (x0+x1)+x2). A channels-planar input
+// (e.g. an einsum output, sky_pass) reduces (x0 + x1) + x2 instead.
 float dot3_t(vec3 a, vec3 b) {
     precise float p0 = a.x * b.x;
     precise float p1 = a.y * b.y;
     precise float p2 = a.z * b.z;
-    precise float s = (p0 + p1) + p2;
+    precise float s = (p0 + p2) + p1;     // contiguous-reduce order
     return s;
 }
 
 // torch _nrm(v, eps=1e-9): v / v.norm(dim=-1, keepdim=True).clamp(min=eps)
 vec3 nrm_t(vec3 v) {
-    precise float n = sqrt(dot3_t(v, v));
-    precise vec3 r = v / max(n, 1e-9);
-    return r;
+    // CUDA sqrtf and tensor/tensor are correctly rounded (wave 2 fix)
+    float n = sqrt_rn(dot3_t(v, v));
+    return div_rn(v, max(n, 1e-9));
 }
 
 // torch `x ** 5` / `x ** 4` with a Python int exponent goes to powf()

@@ -25,7 +25,7 @@ float powf_t(float x, float y);
 float pow_scalar_t(float x, float e) {
     if (e == 0.0) return 1.0;
     if (e == 1.0) return x;
-    if (e == 0.5) return sqrt(x);
+    if (e == 0.5) return sqrt_rn(x);
     if (e == -0.5) return inversesqrt(x);
     if (e == -1.0) return 1.0 / x;
     if (e == 2.0) { precise float r = x * x; return r; }
@@ -37,8 +37,8 @@ float pow_scalar_t(float x, float e) {
 // `tensor ** tensor` (pow_tensor_tensor -> powf).  GLSL pow() is
 // undefined for x < 0 and for x == 0 with y <= 0, so the C99 powf
 // special cases that the torch code can reach are spelled out; the
-// generic case is GLSL pow (exp2(y*log2 x) on NVIDIA -- a few ulp, NOT
-// powf's <= 2 ulp; see KERNELS.md).
+// generic case is powf_cuda (common/fmath.glsl), a transcription of
+// CUDA's powf, bit-exact with torch (wave 2; was GLSL pow, 1-130 ulp).
 float powf_t(float x, float y) {
     if (y == 0.0) return 1.0;
     if (x == 1.0) return 1.0;
@@ -47,10 +47,15 @@ float powf_t(float x, float y) {
     if (x < 0.0) {
         // integral y: sign by parity; otherwise NaN (powf semantics)
         if (floor(y) != y) return uintBitsToFloat(0x7fc00000u);
-        float r = pow(-x, y);
-        return (mod(y, 2.0) == 1.0) ? -r : r;
+        return powf_cuda(x, y);
     }
+    // wave 2 (vk-val-geom): the transcribed CUDA powf, bit-exact with
+    // torch (fmath.glsl). `#define VKR_POWF_GLSL` restores GLSL pow.
+#ifdef VKR_POWF_GLSL
     return pow(x, y);
+#else
+    return powf_cuda(x, y);
+#endif
 }
 
 // ---------------------------------------------------------------------
@@ -97,18 +102,22 @@ vec3  blend01_t(vec3 x, vec3 y, float f)   { precise vec3 r = x * (1.0 - f) + y 
 // `@` (matmul against a 3-vector: normal @ sun_dir) goes to cuBLAS gemv;
 // ASSUMED to accumulate as fma(z, bz, fma(y, by, x*bx)).
 // ---------------------------------------------------------------------
-float sum3_t(vec3 v) { precise float s = (v.x + v.y) + v.z; return s; }
+// MEASURED (wave 2, vk-val-geom): torch's CUDA reduce over a CONTIGUOUS
+// size-3 last dim accumulates (x0 + x2) + x1 (sum and norm alike; 0 of
+// 27,812 px differ, vs 7,088 for (x0+x1)+x2). A channels-planar input
+// (e.g. an einsum output, sky_pass) reduces (x0 + x1) + x2 instead.
+float sum3_t(vec3 v) { precise float s = (v.x + v.z) + v.y; return s; }
 float matvec3_t(vec3 a, vec3 b) {
     precise float p = a.x * b.x;
     return fma(a.z, b.z, fma(a.y, b.y, p));
 }
 float len3_t(vec3 v) {
-    precise float s = (v.x * v.x + v.y * v.y) + v.z * v.z;
-    return sqrt(s);
+    precise float s = (v.x * v.x + v.z * v.z) + v.y * v.y;   // contiguous order
+    return sqrt_rn(s);                    // CUDA sqrtf: correctly rounded
 }
 float len2_t(vec2 v) {
     precise float s = v.x * v.x + v.y * v.y;
-    return sqrt(s);
+    return sqrt_rn(s);
 }
 
 // torch.cross(a, b, dim=-1): (a1*b2 - a2*b1, a2*b0 - a0*b2, a0*b1 - a1*b0)

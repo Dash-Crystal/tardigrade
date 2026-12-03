@@ -198,8 +198,25 @@ def render_window(mvp, eye, fwd, tsec=None):
                              ("vc_attr", vcolor[used]),
                              ("vpaint_attr", VPAINT[used]
                               if VPAINT is not None else None),
-                             ("textures", textures)):
+                             ("textures", textures),
+                             ("vpos_attr", VS_VPOS[used])):
                 _aov(_an, _av, geo=True)
+            if args.sf_effects and FAM_EFFECTS >= 0 and FAMTEX is not None:
+                _cb = _sf_fog_cb()
+                _aov("sf_fogcb", torch.tensor(
+                    [float(_cb[_k]) for _k in (
+                        "m0x", "m0y", "m0z", "m0w", "m1x", "m1y", "m2w",
+                        "m3x", "m3y", "m3z", "m4x", "m4y", "m4z", "m4w",
+                        "m5x", "m5y", "m5z", "m5w", "m7x", "m7y", "m7z",
+                        "m7w", "m8x")]
+                    + [float(_c) for _c in FOG_COLOR]), geo=True)
+                _aov("FAMTEX", FAMTEX, geo=True)
+                _aov("T_SF_FX", torch.stack([T_SF_FXM1, T_SF_FXM2, T_SF_FXM3,
+                                             T_SF_FXTINT]), geo=True)
+                _aov("sf_fx_flags", torch.tensor(
+                    [int(bool(SF_COMBO["effects"][_k])) for _k in
+                     ("backfaces", "depth_feather", "tint_mask", "fog",
+                      "additive")]), geo=True)
 
         uv2_attr = uvs2[used]
         vc_attr = vcolor[used]
@@ -1716,6 +1733,11 @@ def render_window(mvp, eye, fwd, tsec=None):
                         (tsec[c0:c1].view(-1, 1, 1, 1)
                          if tsec is not None else None),
                         _ffe, SF_COMBO["effects"])
+                    if AOV_ON:
+                        for _an, _av in (("wp_e", wp_e), ("zl_e", _zl),
+                                         ("vcb", vcb), ("e_rgb", e_rgb),
+                                         ("e_a", e_a)):
+                            _aov(_an, _av)
                     on = (MAT_FAM[mid_b] == FAM_EFFECTS).float()
                     rgb_b = rgb_b * (1 - on.unsqueeze(-1)) \
                         + e_rgb * on.unsqueeze(-1)

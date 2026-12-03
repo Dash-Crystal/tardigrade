@@ -316,6 +316,14 @@ def pass_albedo(st):
         outs["fam_pix"] = None
     st.update(outs)
     st["fg_o"], st["depth_o"] = outs["fg"], outs["depth"]
+    # sf_effects' scene depth is _frag_depth(depth_o, fg_o) of the OPAQUE
+    # class (80_render_window.py:1707), so take it before mask_class
+    # updates depth/fg in place.
+    zl = ctx.empty(dims, "float32")
+    ctx.kernel("frag_depth")(groups=_groups(npix),
+                             buffers=[outs["depth"], outs["fg"], zl],
+                             push=struct.pack("<I", npix))
+    st["zl_o"] = zl
     _record(st, fg_o=outs["fg"], depth_o=outs["depth"], i_o=outs["i_o"],
             mid_o=outs["mid_o"])
 
@@ -354,6 +362,7 @@ def pass_blend_class(st):
     dims, npix = (B, H, W), B * H * W
     if st.get("tri_b") is None:
         _record(st, alb_blend=st["alb"], fg_blend=st["fg"], nrm_blend=st["nrm"])
+        _zfc(st)
         return
     rast, tri = st["rast_b"], st["tri_b"]
     mids = _np(_g(st, "tri_mid_b"), np.int32)
@@ -373,6 +382,7 @@ def pass_blend_class(st):
         push=struct.pack("<IiI", npix, T, remap))
     st["alb_b"] = alb_b
     _record(st, vp_b=vp.view(dims), alb_b=alb_b)
+    _sf_effects(st, rast, tri, mids, f_fam, alb_b, npix, dims)
     fam_pix = st.get("fam_pix")
     has_fam = f_fam is not None and fam_pix is not None
     nb = _buf(ctx, _g(st, "tri_norm_b"), np.float32)
@@ -383,15 +393,122 @@ def pass_blend_class(st):
         push=struct.pack("<II", npix, 1 if has_fam else 0))
     _record(st, alb_blend=st["alb"], fg_blend=st["fg"], nrm_blend=st["nrm"],
             fam_pix_blend=fam_pix, own_o_blend=st["own_o"])
+    _zfc(st)
+
+
+def _zfc(st):
+    """zfc_o = _frag_depth(depth, fg) on the composited depth/fg
+    (80_render_window.py:2636): the dirocc / ss-shadow / playermodel depth
+    buffer, raster orientation (passes_players reads st["zfc"])."""
+    ctx = st["ctx"]
+    B, H, W = _dims(st)
+    npix = B * H * W
+    zfc = ctx.empty((B, H, W), "float32")
+    ctx.kernel("frag_depth")(groups=_groups(npix),
+                             buffers=[st["depth"], st["fg"], zfc],
+                             push=struct.pack("<I", npix))
+    st["zfc"] = zfc
+    _record(st, zfc=zfc)
+
+
+# sf_effects_shade.comp b5 `cols`: EXT2 keys in kernel order
+_FX_COLS = (["sf_fx_opacity_scale", "sf_fx_fresnel_exp",
+             "sf_fx_fresnel_falloff", "sf_fx_fresnel_min",
+             "sf_fx_fresnel_max", "sf_fx_feather_dist",
+             "sf_fx_feather_falloff", "sf_fx_fade_dist", "sf_fx_fade_falloff",
+             "sf_fx_fade_min", "sf_fx_fade_max", "sf_fx_color_boost",
+             "sf_fx_has_tintmask", "sf_fx_has_mask1", "sf_fx_has_mask2",
+             "sf_fx_has_mask3"]
+            + [f"sf_fx_m{i}_{s}" for i in (1, 2, 3)
+               for s in ("pu", "pv", "su", "sv")])
+_FOG_KEYS = ("m0x", "m0y", "m0z", "m0w", "m1x", "m1y", "m2w", "m3x", "m3y",
+             "m3z", "m4x", "m4y", "m4z", "m4w", "m5x", "m5y", "m5z", "m5w",
+             "m7x", "m7y", "m7z", "m7w", "m8x")
+_FX_FLAGS = ("backfaces", "depth_feather", "tint_mask", "fog", "additive")
+
+
+def _ext2_cols(st, keys):
+    ext2 = _g(st, "EXT2", None)
+    if ext2 is None:                       # dump form: EXT2_NAMES/EXT2_COLS
+        ext2 = dict(zip([str(s) for s in _np(_g(st, "EXT2_NAMES"))],
+                        _np(_g(st, "EXT2_COLS"), np.int64).tolist()))
+    return np.array([int(ext2[k]) for k in keys], np.int32)
+
+
+def _fx_static(st):
+    """Per-run tables of sf_effects_shade (cached per context)."""
+    ctx = st["ctx"]
+
+    def make():
+        mat_fam = _np(_g(st, "MAT_FAM"), np.int32)
+        ext2 = _np(_g(st, "MAT_EXT2"), np.float32)
+        ttab = _g(st, "T_SF_FX", None)
+        if ttab is None:
+            ttab = np.stack([_np(_g(st, k), np.int32) for k in
+                             ("T_SF_FXM1", "T_SF_FXM2", "T_SF_FXM3",
+                              "T_SF_FXTINT")])
+        fogcb = _g(st, "sf_fogcb", None)
+        if fogcb is None:
+            cb = _g(st, "_sf_fog_cb")()
+            fogcb = np.array([float(cb[k]) for k in _FOG_KEYS]
+                             + [float(c) for c in _g(st, "FOG_COLOR")],
+                             np.float32)
+        flags = _g(st, "sf_fx_flags", None)
+        if flags is None:
+            sc = _g(st, "SF_COMBO")["effects"]
+            flags = [int(bool(sc[k])) for k in _FX_FLAGS]
+        fam = _np(_g(st, "FAMTEX"), np.uint8)
+        bits = sum(int(f) << i for i, f in enumerate(_np(flags).tolist()))
+        return {"mat_fam": ctx.buffer(mat_fam), "ext2": ctx.buffer(ext2),
+                "cols": ctx.buffer(_ext2_cols(st, _FX_COLS)),
+                "ttab": ctx.buffer(_np(ttab, np.int32)),
+                "famtex": ctx.buffer(fam.view(np.uint32).reshape(fam.shape[:3])),
+                "fogcb": ctx.buffer(_np(fogcb, np.float32)),
+                "TF": int(fam.shape[1]), "nmat": int(mat_fam.shape[0]),
+                "ncol": int(ext2.shape[1]), "flags": bits}
+    return _cached(ctx, "fx_static", make)
+
+
+def _sf_effects(st, rast, tri, mids, f_fam, alb_b, npix, dims):
+    """csgo_effects on the blend class (80_render_window.py:1700-1722):
+    rewrites alb_b in place on effects pixels, before shade_blend."""
+    fe = int(_g(st, "FAM_EFFECTS", -1))
+    if not (_flag(st, "sf_effects", False) and fe >= 0 and f_fam is not None
+            and (f_fam == fe).any()):
+        return
+    if int(_flag(st, "sf_tools_vis", 0) or 0) != 0:
+        raise SystemExit("REFUSED: vulkan sf_effects: --sf-tools-vis is not "
+                         "ported")
+    ctx = st["ctx"]
+    B, H, W = dims
+    fx = _fx_static(st)
+    vcb = _interp(ctx, rast, _g(st, "vc_attr"), tri, npix, dims)
+    wpe = _interp(ctx, rast, _g(st, "vpos_attr"), tri, npix, dims)
+    tsec = st.get("tsec")
+    tsec = np.zeros(B, np.float32) if tsec is None else _np(tsec, np.float32)
+    n, f = float(_g(st, "PROJ_NEAR", 0.05)), float(_g(st, "PROJ_FAR", 800.0))
+    p22, p23 = -(f + n) / (f - n), -2 * f * n / (f - n)
+    S = float(_g(st, "S", 0.0254))
+    ctx.kernel("sf_effects_shade")(groups=_groups(npix), buffers=[
+        rast, _buf(ctx, _g(st, "tri_norm_b"), np.float32),
+        ctx.buffer(_np(mids, np.int32)), fx["mat_fam"], fx["ext2"],
+        fx["cols"], fx["ttab"], fx["famtex"], st["uv_b"], wpe, vcb,
+        st["zl_o"], ctx.buffer(_np(st["eye"], np.float32)[:B]),
+        ctx.buffer(_np(st["fwd"], np.float32)[:B]), ctx.buffer(tsec[:B]),
+        fx["fogcb"], alb_b],
+        push=struct.pack("<IIIIiiIfff", npix, H * W, fx["ncol"], fx["nmat"],
+                         fx["TF"], fe, fx["flags"],
+                         np.float32(1) / np.float32(S),
+                         np.float32(2.0 / p23), np.float32((p22 - 1.0) / p23)))
+    _record(st, wp_e=wpe, vcb=vcb, zl_e=st["zl_o"], alb_b_fx=alb_b)
 
 
 def _warn_census(st, f_fam):
-    """sf_effects / water_fancy blend branches are not ported (KERNELS.md):
-    say so once per family when such faces are in the visible blend set."""
+    """water_fancy blend branch is not wired (KERNELS.md): say so once when
+    such faces are in the visible blend set."""
     if f_fam is None:
         return
-    for flag, fid in (("sf_effects", "FAM_EFFECTS"),
-                      ("water_fancy", "FAM_WATER_FANCY")):
+    for flag, fid in (("water_fancy", "FAM_WATER_FANCY"),):
         f = int(_g(st, fid, -1))
         if f >= 0 and _flag(st, flag, False) and (f_fam == f).any() \
                 and fid not in _STATE["warned"]:
