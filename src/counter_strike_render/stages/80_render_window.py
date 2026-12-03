@@ -2628,6 +2628,17 @@ def render_window(mvp, eye, fwd, tsec=None):
                     _aov("dirocc_occ_rt", _occ_rt)
                     _aov("dirocc_dep_rt", _dep_rt)
                     _aov("dirocc_n_ref", n_ref)
+                    if args.aoproxy_splat and AOPROXY_SET is not None:
+                        # proxy set the splat used (rad^2 in double, as
+                        # aoproxy_splat squares the Python float)
+                        _aov("aoproxy_sph", np.array(
+                            [list(_p["center"]) + [float(_p.get("radius", 1.0)) ** 2]
+                             for _p in AOPROXY_SET.get("spheres", [])],
+                            dtype=np.float64).reshape(-1, 4), geo=True)
+                        _aov("aoproxy_box", np.array(
+                            [list(_p["center"]) + [0.0] + list(_p["ext"]) + [0.0]
+                             for _p in AOPROXY_SET.get("boxes", [])],
+                            dtype=np.float64).reshape(-1, 8), geo=True)
                 dirocc_o = dirocc_resolve(_occ_rt, _dep_rt, zfc_o, n_ref, fg)
                 _has76 = fg
                 if fam_pix is not None:
@@ -2669,6 +2680,12 @@ def render_window(mvp, eye, fwd, tsec=None):
                     else torch.ones_like(zfc_o)
                 _rgh_in = rough if rough is not None \
                     else torch.full_like(zfc_o, args.roughness)
+                if AOV_ON:
+                    for _an, _av in (("wet_in_alb", alb), ("wet_in_nrm", nrm),
+                                     ("wet_in_rough", _rgh_in),
+                                     ("wet_in_ao", _ao_in),
+                                     ("wet_in_hgt", _hgt)):
+                        _aov(_an, _av)
                 _a, _r, _n, _ao, wet_f0_o, wet_sc_o = weather_wet(
                     wpos, n_ref, vc_o[..., 2], _vcw, _hgt, _ao_in, _rgh_in,
                     alb[..., :3], fg, tsec[c0:c1])
@@ -2723,6 +2740,10 @@ def render_window(mvp, eye, fwd, tsec=None):
                 # The mask is what says WHICH families are wet. Without it
                 # the honest answer is not "all of them" -- it is that this
                 # block cannot act, so it does not.
+                if AOV_ON:
+                    for _an, _av in (("wet_alb", _a), ("wet_rough", _r),
+                                     ("wet_nrm", _n), ("wet_ao", _ao)):
+                        _aov(_an, _av)
                 if fam_pix is None:
                     _weather_needs_famside()
                 else:

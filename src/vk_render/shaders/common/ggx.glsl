@@ -20,6 +20,16 @@ float dot3_t(vec3 a, vec3 b) {
     return s;
 }
 
+// torch `v @ w` for a (...,3) tensor and a (3,) vector: a matmul that
+// lands in cuBLAS gemv.  Assumed to accumulate as one FMA chain from 0
+// (see KERNELS.md, verified on the dump: `ndl`).
+float matvec3_t(vec3 a, vec3 b) {
+    precise float s = a.x * b.x;
+    s = fma(a.y, b.y, s);
+    s = fma(a.z, b.z, s);
+    return s;
+}
+
 // torch _nrm(v, eps=1e-9): v / v.norm(dim=-1, keepdim=True).clamp(min=eps)
 vec3 nrm_t(vec3 v) {
     precise float n = sqrt(dot3_t(v, v));

@@ -239,6 +239,36 @@ def gt_build_csm(alpha_cut=None, tag=""):
           f"(psrs §4.1); running --cullmode-12 {args.cullmode_12}",
           flush=True)
     f_use = faces0[sel].int().contiguous()
+    if getattr(args, "aov_dump", None):
+        # AOV capture (vk_render/AOVS.md "CSM build inputs"): the exact
+        # caster set and per-face bias class this build rasterises, so the
+        # Vulkan depth-only raster can be checked in isolation. Gated on
+        # --aov-dump; reads only, never alters the build.
+        _cls = torch.ones(len(f_use), dtype=torch.uint8, device=device)
+        if GT_FAM_OF_FACE is not None:
+            _fs = GT_FAM_OF_FACE[sel]
+            _mb = torch.zeros_like(_fs, dtype=torch.bool)
+            for _f in GT_FAM_DEPTHPASS:
+                _mb |= (_fs == _f)
+            _ma = torch.zeros_like(_fs, dtype=torch.bool)
+            for _f in GT_FAM_MATBIAS:
+                _ma |= (_fs == _f)
+            if GT_FDEPTHBIAS_OF_FACE is not None:
+                _ma = _ma & GT_FDEPTHBIAS_OF_FACE[sel]
+            _cls = torch.where(_ma, torch.full_like(_cls, 2),
+                               torch.where(_mb, torch.ones_like(_cls),
+                                           torch.zeros_like(_cls)))
+        os.makedirs(args.aov_dump, exist_ok=True)
+        np.savez(os.path.join(args.aov_dump, "csm_build.npz"),
+                 vertices_h=vertices_h.float().cpu().numpy(),
+                 f_use=f_use.cpu().numpy(), bias_cls=_cls.cpu().numpy(),
+                 mats=torch.stack(mats).float().cpu().numpy(),
+                 res=np.int32(res),
+                 bias_pass=np.float32(args.gt_depth_bias_pass),
+                 bias_mat=np.array(args.gt_depth_bias_material,
+                                   dtype=np.float64),
+                 disable_depth_bias=np.int32(bool(args.disable_depth_bias)))
+        del _cls
     # #27, the SHADOW-PASS instance of the same zero-geometry class.
     #
     # The audit for #27 looked for empty-list cat/stack sites and this one is

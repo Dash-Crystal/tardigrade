@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// sun_specular.comp -- the fitted sun GGX lobe that `_post_chain` adds
+// AFTER gt_compose / lmg_family_shade, plus the tail of the chain up to
+// the `composed` AOV.  Production (--gt-lighting 1) still runs it: see
+// CONTRACT.md, composed = lmg_rgb + sun_spec * SUN_COLOR.
+//
+// Ports stages/40_post_chain.py (view is not None in production):
+//   :765  h   = _nrm(sun_dir + view)
+//   :766  ndh = (normal*h).sum(-1).clamp(0, 1)
+//   :768  vdh = (view*h).sum(-1).clamp(1e-4, 1)
+//   :769  rough_f = sun_roughness_floor(rough, SUN_ANGULAR_W)
+//               = rough*(rough > w) + w*(w >= rough)  (passes/lighting.py:430)
+//   :770  f0  = f0d*(1-metal) + clamp(linear,0,1)*metal,
+//               f0d = wet_f0 (flags bit0) else 0.04
+//   :772  f   = f0 + (1-f0) * (1-vdh)**5
+//   :773  spec = sun_specular_ggx(f, rough_f, ndh, vdh, ndl) * spec_gain
+//               (passes/lighting.py:481-484:
+//                a2 = (r*r)*(r*r); d = ((ndh*ndh)*(a2-1))+1;
+//                denom = ((d*d)*(vdh*vdh))*((r*4)+2);
+//                f * (a2/denom) * ndl)
+//   :781  spec = spec * pbr_mask           (pbr_mask = own_o; flags bit1)
+//   :782  rgb  = rgb + spec * SUN_COLOR
+//   :787  emissive: None in production (not ported)
+//   :792  unlit (flags bit2): rgb = rgb*(1-u) + linear*u
+// `linear` = albedo[...,:3].clamp(0)**2.2 (40:93), recomputed here with the
+// same pow22 as gt_compose.comp.  `ndl` is pc_ndl.comp's output.
+//
+// Bindings (std430, set 0):
+//   0 rgb     float32 (N,3)  in: lmg_rgb (gt_compose/lmg output); out: composed
+//   1 albedo  float32 (N,alb_c)
+//   2 normal  float32 (N,3)
+//   3 view    float32 (N,3)
+//   4 rough   float32 (N)
+//   5 metal   float32 (N)
+//   6 ndl     float32 (N)
+//   7 wet_f0  float32 (N)     iff flags & 1
+//   8 pbr     uint8 words (N) iff flags & 2 (byte count padded to 4)
+//   9 unlit   float32 (N)     iff flags & 4
+//   10 spec   float32 (N,3)  out: the `sun_spec` AOV (after pbr_mask)
+// Push: sun_dir, sun_color vec4; n, alb_c, flags; ang_w = SUN_ANGULAR_W;
+//       spec_gain = args.spec_gain.
+// Dispatch: ceil(N/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0)  buffer B0 { float rgbb[]; };
+layout(std430, set = 0, binding = 1)  readonly buffer B1 { float albedo[]; };
+layout(std430, set = 0, binding = 2)  readonly buffer B2 { float nrmb[]; };
+layout(std430, set = 0, binding = 3)  readonly buffer B3 { float viewb[]; };
+layout(std430, set = 0, binding = 4)  readonly buffer B4 { float roughb[]; };
+layout(std430, set = 0, binding = 5)  readonly buffer B5 { float metalb[]; };
+layout(std430, set = 0, binding = 6)  readonly buffer B6 { float ndlb[]; };
+layout(std430, set = 0, binding = 7)  readonly buffer B7 { float wf0[]; };
+layout(std430, set = 0, binding = 8)  readonly buffer B8 { uint pbrw[]; };
+layout(std430, set = 0, binding = 9)  readonly buffer B9 { float unlitb[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer B10 { float speco[]; };
+
+layout(push_constant, std430) uniform PC {
+    vec4 sun_dir;
+    vec4 sun_color;
+    uint n;
+    uint alb_c;
+    uint flags;
+    float ang_w;
+    float spec_gain;
+} pc;
+
+#include "common/fmath.glsl"
+#include "common/ggx.glsl"
+#include "common/color.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint ab = i * pc.alb_c;
+    vec3 alb = vec3(albedo[ab], albedo[ab + 1u], albedo[ab + 2u]);
+    vec3 linear = pow22(max(alb, vec3(0.0)));
+    vec3 n = vec3(nrmb[3u*i], nrmb[3u*i+1u], nrmb[3u*i+2u]);
+    vec3 v = vec3(viewb[3u*i], viewb[3u*i+1u], viewb[3u*i+2u]);
+    float rough = roughb[i], metal = metalb[i];
+
+    precise vec3 hs = pc.sun_dir.xyz + v;
+    vec3 h = nrm_t(hs);
+    float ndh = clamp(dot3_t(n, h), 0.0, 1.0);
+    float vdh = clamp(dot3_t(v, h), 1e-4, 1.0);
+    float w = pc.ang_w;
+    precise float rf = rough * ((rough > w) ? 1.0 : 0.0)
+                     + w * ((w >= rough) ? 1.0 : 0.0);
+    float f0d = ((pc.flags & 1u) != 0u) ? wf0[i] : 0.04;
+    precise vec3 f0 = f0d * (1.0 - metal) + clamp(linear, 0.0, 1.0) * metal;
+    float p5 = pow5_t(1.0 - vdh);
+    precise vec3 f = f0 + (1.0 - f0) * p5;
+    precise float a2 = (rf * rf) * (rf * rf);
+    precise float d = ((ndh * ndh) * (a2 - 1.0)) + 1.0;
+    precise float den = ((d * d) * (vdh * vdh)) * ((rf * 4.0) + 2.0);
+    float q = div_rn(a2, den);
+    precise vec3 spec = (f * q) * ndlb[i];
+    spec = spec * pc.spec_gain;
+    if ((pc.flags & 2u) != 0u) {
+        float m = float((pbrw[i >> 2] >> (8u * (i & 3u))) & 0xffu);
+        spec = spec * m;
+    }
+    vec3 rgb = vec3(rgbb[3u*i], rgbb[3u*i+1u], rgbb[3u*i+2u]);
+    precise vec3 o = rgb + spec * pc.sun_color.xyz;
+    if ((pc.flags & 4u) != 0u) {
+        float u = unlitb[i];
+        precise vec3 o2 = o * (1.0 - u) + linear * u;
+        o = o2;
+    }
+    rgbb[3u*i] = o.x; rgbb[3u*i+1u] = o.y; rgbb[3u*i+2u] = o.z;
+    speco[3u*i] = spec.x; speco[3u*i+1u] = spec.y; speco[3u*i+2u] = spec.z;
+}
