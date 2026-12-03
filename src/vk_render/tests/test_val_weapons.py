@@ -186,12 +186,9 @@ def test_weapon_clip_raster(ctx, v):
                   f"{int(cov_r.sum())} px, {n_id} px id differ, coverage diff "
                   f"{cov_diff} px, max|duv| (same id) {duv:.2e}")
             assert clip_bits
-            # The C4 is many coplanar parts (screen, keypad, decals): depth
-            # ties are the vkr raster residual (BUILD.md), measured 10 of
-            # 2926 px (0.34%) on ac; the e2e test attributes every weapon
-            # pixel off by > 4/255 to one of these id mismatches.
-            lim = max(8, 0.005 * cov_r.sum())
-            assert n_id <= lim and cov_diff <= lim and duv <= 1e-6
+            # vkr raster is cudaraster-exact (da076aa): ids must match.
+            lim = 0
+            assert n_id <= lim and cov_diff <= lim and duv == 0.0
 
 
 @pytest.mark.parametrize("v", VIEWS)
@@ -304,7 +301,8 @@ def test_weapon_e2e_gpu_side(ctx, v):
               f"{int((d[wm] > 4).sum())}, max|d| {int(d[wm].max()) if n else 0}; "
               f"weapon px per slot {[c.tolist() for c in wcounts]}")
         assert m["gate"] and m["coverage_iou"] > 0.998
+        assert n == 0 or int(d[wm].max()) <= 1     # <= 1 code on weapons
     if tot["wpx"]:
         print(f"[{v}] weapon px total {tot['wpx']}, exact "
               f"{tot['exact'] / tot['wpx']:.5f}, >4/255 {tot['gt4']}")
-        assert tot["gt4"] / tot["wpx"] < 0.005
+        assert tot["gt4"] == 0
