@@ -91,6 +91,8 @@ class Context : private TsSink {
 public:
     Context(int device_index, std::string spv_dir);
     ~Context();
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
 
     std::string device_name() const { return dev_->props.deviceName; }
     std::string device_uuid() const { return dev_->uuid_hex; }

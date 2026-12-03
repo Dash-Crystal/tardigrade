@@ -1,0 +1,23 @@
+#version 460
+// face_gather.comp -- dst[i, :] = src[ids[i], :] for rows of C 32-bit words.
+// The native lod_select builds each chunk's per-class face tables
+// (tri_o = LOD_FACES[faces][mode == 0], tri_mat_o = LOD_MAT[...], ...) from the
+// device-resident static/LOD_* tables and the chunk's face id list
+// (sched/vis_ranges expanded, split by LOD_MODE). Pure copy: exact.
+//
+// Buffers: b0 src uint words, b1 ids int32 (n), b2 dst uint words (n, C)
+// Push: n, C.   Dispatch: ceil(n*C/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Ids { int ids[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PC { uint n; uint C; } pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.n * pc.C) return;
+    uint i = g / pc.C, k = g - i * pc.C;
+    dst[g] = src[uint(ids[i]) * pc.C + k];
+}

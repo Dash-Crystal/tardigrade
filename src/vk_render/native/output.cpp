@@ -31,7 +31,8 @@ FrameWriter::~FrameWriter() { try { close(); } catch (...) {} }
 
 void FrameWriter::open_sink(Sink& s) {
     std::vector<std::string> a;
-    for (auto& t : argv_) {
+    if (!s.argv.empty()) a = s.argv;
+    else for (auto& t : argv_) {
         std::string x = subst(t, "{w}", std::to_string(w_));
         x = subst(x, "{h}", std::to_string(h_));
         x = subst(x, "{fps}", std::to_string(fps_));
@@ -55,16 +56,16 @@ void FrameWriter::open_sink(Sink& s) {
     s.fd = p[1];
 }
 
-void FrameWriter::push(int frame, std::vector<uint8_t> rgb) {
+void FrameWriter::push(int sink, int frame, std::vector<uint8_t> rgb) {
     std::unique_lock<std::mutex> l(mu_);
     cv_space_.wait(l, [&] { return q_.size() < maxq_; });
-    q_.emplace_back(frame, std::move(rgb));
+    q_.push_back({sink, frame, std::move(rgb)});
     cv_.notify_one();
 }
 
 void FrameWriter::loop() {
     for (;;) {
-        std::pair<int, std::vector<uint8_t>> item;
+        Item item;
         {
             std::unique_lock<std::mutex> l(mu_);
             cv_.wait(l, [&] { return done_ || !q_.empty(); });
@@ -74,12 +75,12 @@ void FrameWriter::loop() {
             cv_space_.notify_one();
         }
         auto t0 = std::chrono::steady_clock::now();
-        int f = item.first;
-        for (auto& s : sinks_) {
-            if (f < s.f0 || f >= s.f1) continue;
+        int f = item.frame;
+        if (item.sink >= 0 && item.sink < (int)sinks_.size()) {
+            Sink& s = sinks_[item.sink];
             if (s.fd < 0) open_sink(s);
-            const uint8_t* d = item.second.data();
-            size_t n = item.second.size();
+            const uint8_t* d = item.rgb.data();
+            size_t n = item.rgb.size();
             while (n) {
                 ssize_t k = write(s.fd, d, n);
                 if (k <= 0) { fprintf(stderr, "vkr_render: encoder pipe for %s closed\n", s.path.c_str()); break; }
@@ -89,7 +90,7 @@ void FrameWriter::loop() {
         if (!png_.empty()) {
             char name[64];
             snprintf(name, sizeof name, "/f%05d.png", f);
-            stbi_write_png((png_ + name).c_str(), w_, h_, 3, item.second.data(), w_ * 3);
+            stbi_write_png((png_ + name).c_str(), w_, h_, 3, item.rgb.data(), w_ * 3);
         }
         written++;
         write_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

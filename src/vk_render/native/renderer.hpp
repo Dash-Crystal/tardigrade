@@ -74,7 +74,8 @@ struct St {
     int B = 0, H = 0, W = 0;
     bool check = false;                        // AOV capture on
     bool empty_view = false;
-    const ChunkInfo* chunk = nullptr;
+    int chunk_index = -1;                      // sched/chunks row (inner chunk)
+    int call = -1;                             // sched/calls row (batch)
     bool has(const std::string& k) const { auto it = t.find(k); return it != t.end() && bool(it->second); }
     Tensor get(const std::string& k) const { auto it = t.find(k); return it == t.end() ? Tensor{} : it->second; }
     Tensor need(const std::string& k, const char* who) const {

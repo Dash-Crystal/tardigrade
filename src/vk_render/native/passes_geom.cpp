@@ -13,7 +13,10 @@ static constexpr float FAR = 1e9f;
 static bool py_eq(const json& a, const json& b) {
     if (a.is_null() || b.is_null()) return a.is_null() && b.is_null();
     if ((a.is_number() || a.is_boolean()) && (b.is_number() || b.is_boolean()))
-        return a.get<double>() == b.get<double>();
+    {
+        auto num = [](const json& j) { return j.is_boolean() ? (j.get<bool>() ? 1.0 : 0.0) : j.get<double>(); };
+        return num(a) == num(b);
+    }
     return a == b;
 }
 
@@ -280,7 +283,21 @@ static void pass_hdr_store(Renderer& R, St& st) {
 static void pass_tone_encode(Renderer& R, St& st) {
     Tensor hdr = st.need("hdr", "tone_encode");
     uint64_t n = hdr.numel();
-    Tensor lf = R.stat("tone_lut_f"), lu = R.stat("tone_lut_u8");
+    // passes_geom.tone_lut(): exact _tone_encode for every float16 in [0, 1]
+    // (torch runs the tail in float64: pow with the double 1/2.2, trunc(x*255))
+    static std::vector<float> lfv;
+    static std::vector<uint8_t> luv;
+    if (lfv.empty()) {
+        for (uint32_t h = 0; h <= 0x3C00; h++) {
+            uint32_t e = (h >> 10) & 31, mnt = h & 1023;
+            double x = e == 0 ? std::ldexp((double)mnt, -24) : std::ldexp(1.0 + mnt / 1024.0, (int)e - 15);
+            double y = std::pow(x, 1 / 2.2);
+            lfv.push_back((float)y);
+            luv.push_back((uint8_t)(y * 255));
+        }
+    }
+    Tensor lf = R.stat_host("tone_lut_f", {(int64_t)lfv.size()}, DType::F32, lfv.data(), lfv.size() * 4);
+    Tensor lu = R.stat_host("tone_lut_u8", {(int64_t)luv.size()}, DType::U8, luv.data(), luv.size());
     Tensor out = R.scratch("geom.post_encode_u8", hdr.shape, DType::U8);
     bool chk = R.checking();
     Tensor outf = chk ? R.scratch("geom.encoded", hdr.shape) : hdr;

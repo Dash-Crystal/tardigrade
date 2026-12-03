@@ -1,6 +1,7 @@
 // C++ port of src/vk_render/passes_light.py (the `_Passes` methods and the k_*
 // wrappers they call), in VK_PASSES order.
 #include <cmath>
+#include <functional>
 
 #include "renderer.hpp"
 
@@ -60,14 +61,38 @@ static void dirocc(Renderer& R, St& st) {
     if (!R.B.truthy("dirocc")) return;
     if (!R.B.truthy("aoproxy_splat")) throw std::runtime_error("REFUSED: vk dirocc ports only --aoproxy-splat 1");
     Tensor wpos = st.need("wpos", "dirocc");
-    if (!R.has_stat("aoproxy_sph") || !R.has_stat("aoproxy_box"))
-        throw std::runtime_error("dirocc needs AOPROXY_SET (bundle static aoproxy_sph / aoproxy_box)");
-    const NpyArray& sph = R.B.stat("aoproxy_sph");
-    const NpyArray& box = R.B.stat("aoproxy_box");
-    int nsph = sph.numel() ? (int)sph.dim(0) : 0, nbox = box.numel() ? (int)box.dim(0) : 0;
-    Tensor sphb = nsph ? R.stat("aoproxy_sph") : R.stat_host("aoproxy_sph0", {1, 4}, DType::F32, std::vector<float>(4, 0.f).data(), 16);
-    Tensor boxb = nbox ? R.stat("aoproxy_box") : R.stat_host("aoproxy_box0", {1, 8}, DType::F32, std::vector<float>(8, 0.f).data(), 32);
-    Tensor basis = R.has_stat("aoproxy_basis") ? R.stat("aoproxy_basis") : R.stat("DIROCC_B");
+    // aoproxy_arrays(AOPROXY_SET): spheres (c, radius^2 in double), boxes (c, 0, ext, 0)
+    json ap = R.B.g("AOPROXY_SET");
+    if (!ap.is_object())
+        throw std::runtime_error("dirocc needs AOPROXY_SET (built by the warm-up's first chunk; exported in globals)");
+    std::vector<float> sv, bv;
+    std::vector<double> sd, bd;
+    for (auto& p : ap.value("spheres", json::array())) {
+        for (auto& c : p.at("center")) sd.push_back(c.get<double>());
+        double r = p.contains("radius") ? p["radius"].get<double>() : 1.0;
+        sd.push_back(r * r);
+    }
+    for (auto& p : ap.value("boxes", json::array())) {
+        for (auto& c : p.at("center")) bd.push_back(c.get<double>());
+        bd.push_back(0.0);
+        for (auto& c : p.at("ext")) bd.push_back(c.get<double>());
+        bd.push_back(0.0);
+    }
+    for (double x : sd) sv.push_back((float)x);
+    for (double x : bd) bv.push_back((float)x);
+    int nsph = (int)sv.size() / 4, nbox = (int)bv.size() / 8;
+    if (!nsph) sv.assign(4, 0.f);
+    if (!nbox) bv.assign(8, 0.f);
+    Tensor sphb = R.stat_host("aoproxy_sph", {std::max(nsph, 1), 4}, DType::F32, sv.data(), sv.size() * 4);
+    Tensor boxb = R.stat_host("aoproxy_box", {std::max(nbox, 1), 8}, DType::F32, bv.data(), bv.size() * 4);
+    Tensor basis;
+    if (ap.contains("basis") && !ap["basis"].is_null()) {
+        std::vector<float> b;
+        std::function<void(const json&)> fl = [&](const json& j) {
+            if (j.is_array()) for (auto& x : j) fl(x); else b.push_back((float)j.get<double>()); };
+        fl(ap["basis"]);
+        basis = R.stat_host("aoproxy_basis", {(int64_t)b.size()}, DType::F32, b.data(), b.size() * 4);
+    } else basis = R.stat("DIROCC_B");
     int S = (int)R.B.gi("DIROCC_S", 2);
     int DH = (int)R.B.gi("DIROCC_H", (H + S - 1) / S), DW = (int)R.B.gi("DIROCC_W", (W + S - 1) / S);
     double p22, p23;
@@ -282,11 +307,14 @@ static void gt_csm_shadow(Renderer& R, St& st) {
     uint64_t N = npx(st);
     std::vector<float> mats;
     std::vector<double> ext;
-    for (int i = 0; R.B.has_g("GT_CSM_MVP" + std::to_string(i)); i++) {
-        auto m = R.B.gv("GT_CSM_MVP" + std::to_string(i));
-        for (double v : m) mats.push_back((float)v);
-        ext.push_back(R.B.gf("GT_CSM_EXT" + std::to_string(i), 0));
-    }
+    json gc = R.B.g("GT_CSM");          // [(mat (4,4), ext), ...]
+    if (gc.is_array())
+        for (auto& e : gc) {
+            std::function<void(const json&)> fl = [&](const json& j) {
+                if (j.is_array()) for (auto& x : j) fl(x); else mats.push_back((float)j.get<double>()); };
+            fl(e.at(0));
+            ext.push_back(e.at(1).get<double>());
+        }
     Tensor out = R.scratch("light.csm", d3(st));
     if (ext.empty()) {
         R.cl->fill(*out.buf, 0x3F800000u, 0, out.nbytes());

@@ -1,4 +1,5 @@
-# vk_render core: Python extension `_vkr` + package `vkr` + SPIR-V for every shader.
+# vk_render: core library `vkr_core`, Python extension `_vkr` + package `vkr`,
+# native driver `vkr_render`, and SPIR-V for every shader.
 #
 # No root, no system Vulkan SDK: Vulkan-Headers, volk, VMA and glslang are fetched;
 # nanobind comes from the configuring Python (`python -m nanobind --cmake_dir`) and
@@ -25,7 +26,7 @@ FetchContent_Declare(vulkan_headers
 FetchContent_Declare(volk
   GIT_REPOSITORY https://github.com/zeux/volk.git
   GIT_TAG ${VKR_SDK_TAG} GIT_SHALLOW TRUE
-  SOURCE_SUBDIR _populate_only)   # sources only: volk.c is compiled into _vkr
+  SOURCE_SUBDIR _populate_only)   # sources only: volk is compiled into vkr_core
 FetchContent_Declare(vma
   GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
   GIT_TAG ${VKR_VMA_TAG} GIT_SHALLOW TRUE
@@ -92,17 +93,52 @@ else()
   FetchContent_MakeAvailable(nanobind)
 endif()
 
-# ---------------------------------------------------------------- _vkr
-nanobind_add_module(_vkr NB_STATIC
+# ---------------------------------------------------------------- vkr_core
+# ONE core library (Context, Buffer, Kernel, CmdList, the nvdiffrast raster),
+# two front ends: the nanobind module `_vkr` and the native driver `vkr_render`.
+add_library(vkr_core STATIC
   core/vkr_core.cpp
-  core/vkr_python.cpp
   core/third_party_impl.cpp)
-target_include_directories(_vkr PRIVATE
+target_include_directories(vkr_core PUBLIC
   ${volk_SOURCE_DIR} ${vma_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/core)
-target_link_libraries(_vkr PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
-target_compile_definitions(_vkr PRIVATE VK_NO_PROTOTYPES)
+target_link_libraries(vkr_core PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
+target_compile_definitions(vkr_core PUBLIC VK_NO_PROTOTYPES)
+add_dependencies(vkr_core vkr_shaders)
+
+# ---------------------------------------------------------------- _vkr
+nanobind_add_module(_vkr NB_STATIC core/vkr_python.cpp)
+target_link_libraries(_vkr PRIVATE vkr_core)
 set_target_properties(_vkr PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${VKR_PKG_DIR})
-add_dependencies(_vkr vkr_shaders)
+
+# ---------------------------------------------------------------- vkr_render
+# Native per-frame driver (CONTRACT.md "Native driver"): scene bundle in,
+# mp4(s) / PNGs / AOV npz out, no Python per frame.
+set(VKR_JSON_TAG v3.11.3 CACHE STRING "nlohmann/json tag")
+FetchContent_Declare(nlohmann_json
+  GIT_REPOSITORY https://github.com/nlohmann/json.git
+  GIT_TAG ${VKR_JSON_TAG} GIT_SHALLOW TRUE)
+set(JSON_BuildTests OFF CACHE INTERNAL "")
+set(JSON_Install OFF CACHE INTERNAL "")
+FetchContent_Declare(stb
+  GIT_REPOSITORY https://github.com/nothings/stb.git
+  GIT_TAG master GIT_SHALLOW TRUE
+  SOURCE_SUBDIR _populate_only)
+FetchContent_MakeAvailable(nlohmann_json stb)
+
+add_executable(vkr_render
+  native/main.cpp native/bundle.cpp native/npy.cpp native/renderer.cpp native/output.cpp
+  native/passes_frame.cpp native/passes_geom.cpp native/passes_surf.cpp
+  native/passes_light.cpp native/passes_players.cpp)
+target_include_directories(vkr_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/native ${stb_SOURCE_DIR})
+target_link_libraries(vkr_render PRIVATE vkr_core nlohmann_json::nlohmann_json Threads::Threads)
+# Host float math must follow Python/numpy op by op (push constants, player
+# vertex placement = export_bundle.player_vertices, "no FMA"): no contraction.
+target_compile_options(vkr_render PRIVATE -ffp-contract=off)
+target_compile_definitions(vkr_render PRIVATE
+  VKR_DEFAULT_SPV_DIR="${VKR_SPV_DIR}"
+  VKR_SHADER_SRC_DIR="${VKR_SHADER_SRC_DIR}")
+set_target_properties(vkr_render PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+find_package(Threads REQUIRED)
 
 # Python package: vkr/*.py copied next to the extension so build/python is importable.
 file(GLOB VKR_PY CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vkr/*.py)

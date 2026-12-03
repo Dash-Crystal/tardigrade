@@ -121,11 +121,10 @@ static Tensor ttab_buf(Renderer& R, const std::vector<std::string>& names) {
     for (auto& n : names) { key += "." + n; auto t = tab(R, n, M); v.insert(v.end(), t.begin(), t.end()); }
     return R.stat_host(key, {(int64_t)names.size(), M}, DType::I32, v.data(), v.size() * 4);
 }
-static const json& sf_combo(Renderer& R, const std::string& fam) {
-    static const json empty = json::object();
-    const json& c = R.B.g("SF_COMBO");
+static json sf_combo(Renderer& R, const std::string& fam) {
+    json c = R.B.g("SF_COMBO");
     if (c.is_object() && c.contains(fam)) return c[fam];
-    return empty;
+    return json::object();
 }
 static bool cb(const json& c, const char* k) { return c.contains(k) && json_truthy(c[k]); }
 static std::vector<float> v3(Renderer& R, const std::string& n) {
@@ -134,14 +133,27 @@ static std::vector<float> v3(Renderer& R, const std::string& n) {
     for (size_t i = 0; i < 3 && i < v.size(); i++) o[i] = (float)v[i];
     return o;
 }
-static Tensor fogcb(Renderer& R) { return R.stat("sf_fogcb"); }
+// fog_cb(): _sf_fog_cb() (exported as the callable's result) + FOG_COLOR,
+// float32 of each double -> the 26-float SSBO of common/sf_fog.glsl
+static Tensor fogcb(Renderer& R) {
+    std::vector<float> v;
+    json d = R.B.g("_sf_fog_cb");
+    for (auto k : {"m0x", "m0y", "m0z", "m0w", "m1x", "m1y", "m2w", "m3x", "m3y", "m3z", "m4x", "m4y",
+                   "m4z", "m4w", "m5x", "m5y", "m5z", "m5w", "m7x", "m7y", "m7z", "m7w", "m8x"}) {
+        if (!d.is_object() || !d.contains(k)) throw std::runtime_error("vkr_render: _sf_fog_cb result lacks " + std::string(k));
+        v.push_back((float)d[k].get<double>());
+    }
+    for (double c : R.B.gv("FOG_COLOR")) v.push_back((float)c);
+    if (v.size() != 26) throw std::runtime_error("vkr_render: fog cb needs FOG_COLOR (3)");
+    return R.stat_host("fogcb", {26}, DType::F32, v.data(), v.size() * 4);
+}
 
 static void refuse_sf(Renderer& R, const std::string& fam) {
     const json& t = R.B.a("sf_tools_vis");
     if (!(t.is_null() || (t.is_number() && t.get<double>() == 0) || (t.is_string() && t == "0")))
         throw std::runtime_error("REFUSED: vk families do not port --sf-tools-vis");
     if (fam == "vertexlit") {
-        auto& c = sf_combo(R, "vertexlit");
+        json c = sf_combo(R, "vertexlit");
         for (auto k : {"decal", "self_illum", "additive", "opaque_fade"})
             if (cb(c, k)) throw std::runtime_error(std::string("REFUSED: sf_vertexlit_shade does not port ") + k);
     }
@@ -295,7 +307,7 @@ void blend_families(Renderer& R, St& st) {
         // (80:1707), taken by passes_geom.albedo before mask_class
         Tensor zl = st.need("zl_o", who);
         refuse_sf(R, "effects");
-        auto& c = sf_combo(R, "effects");
+        json c = sf_combo(R, "effects");
         uint32_t flags = (cb(c, "backfaces") ? 1 : 0) | (cb(c, "depth_feather") ? 2 : 0) |
                          (cb(c, "tint_mask") ? 4 : 0) | (cb(c, "fog") ? 8 : 0) | (cb(c, "additive") ? 16 : 0);
         R.run("sf_effects_shade", groups(N),
@@ -314,7 +326,7 @@ void blend_families(Renderer& R, St& st) {
         memcpy(dv, it->second.bytes.data(), 24);
         int n_iter = (int)dv[0], ssr_n = (int)dv[1];
         if (dv[2] > 0) throw std::runtime_error("REFUSED: water_fancy_shade does not port the rain loop");
-        const json& ov = a.g("WATER_OV");
+        json ov = a.g("WATER_OV");
         if (ov.is_object()) for (auto& [k, v] : ov.items()) if (json_truthy(v))
             throw std::runtime_error("REFUSED: water_fancy_shade does not port WATER_OV overrides");
         int M = nmat(R);
@@ -379,7 +391,7 @@ static void pass_sfam(Renderer& R, St& st) {
     }
     if (vl) {
         refuse_sf(R, "vertexlit");
-        auto& c = sf_combo(R, "vertexlit");
+        json c = sf_combo(R, "vertexlit");
         std::string baked = c.contains("baked") && c["baked"].is_string() ? c["baked"].get<std::string>() : "lightmap";
         if (baked != "lightmap" && baked != "auto")
             throw std::runtime_error("REFUSED: sf_vertexlit_shade ports baked=lightmap only");

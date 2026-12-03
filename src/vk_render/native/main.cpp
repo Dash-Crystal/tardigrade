@@ -48,7 +48,7 @@ static const std::set<std::string> kGeoNames = {
     "tri_has2_b", "tri_params_b", "tri_norm_b", "tri_mid_b", "lod_idx", "lod_lvl"};
 
 struct BatchRec {
-    int index = -1, f0 = 0, f1 = 0;
+    int index = -1, f0 = 0, f1 = 0, row0 = 0;
     std::vector<Capture> caps;
     std::vector<std::pair<int, int>> rows;     // world_rows (batch-relative)
     std::shared_ptr<vkr::Buffer> frame_rb;
@@ -77,7 +77,7 @@ static void usage() {
             "                  [--stats-json PATH] [--repeat K]\n");
 }
 
-static void write_aov(const std::string& dir, BatchRec& br) {
+static void write_aov(const std::string& dir, BatchRec& br, Bundle&) {
     // last capture of a name within a chunk wins (Python dict semantics); chunk
     // arrays concatenate on the batch axis; geometry is name, name@1, ...
     std::map<std::string, std::map<int, Capture*>> by;
@@ -132,7 +132,7 @@ static void write_aov(const std::string& dir, BatchRec& br) {
         shape[0] = lead;
         w.add(name, c0->dt, shape, all.data(), all.size());
     }
-    int32_t f0 = br.f0, ch = br.index;
+    int32_t f0 = br.row0, ch = br.index;
     w.add("frame0", DType::I32, {}, &f0, 4);
     std::vector<int32_t> rows;
     for (auto& r : br.rows) { rows.push_back(r.first); rows.push_back(r.second); }
@@ -143,7 +143,7 @@ static void write_aov(const std::string& dir, BatchRec& br) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { usage(); return 2; }
-    std::string bdir = argv[1], aov_dir, png_dir, out_override, stats_path;
+    std::string bdir = argv[1], aov_dir, png_dir, out_override, out_dir, stats_path;
     int device = 0, fa = -1, fb = -1, slots = 2, repeat = 1;
     bool no_video = false;
     if (const char* e = getenv("VKR_DEVICE")) device = atoi(e);
@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
         } else if (a == "--aov-dump") aov_dir = next();
         else if (a == "--png-dir") png_dir = next();
         else if (a == "--out") out_override = next();
+        else if (a == "--out-dir") out_dir = next();
         else if (a == "--slots") slots = std::max(1, std::stoi(next()));
         else if (a == "--no-video") no_video = true;
         else if (a == "--stats-json") stats_path = next();
@@ -174,15 +175,19 @@ int main(int argc, char** argv) {
         std::string spv = getenv("VKR_SPV_DIR") ? getenv("VKR_SPV_DIR") : VKR_DEFAULT_SPV_DIR;
         vkr::Context ctx(device, spv);
         fprintf(stderr, "vkr_render: device %d %s uuid %s; bundle %s: %d frames %dx%d (render %dx%d), "
-                        "batch %d, inner chunk %d\n",
+                        "%zu calls (batch %d), %zu inner chunks, %s output\n",
                 device, ctx.device_name().c_str(), ctx.device_uuid().c_str(), bdir.c_str(),
-                bundle.nframes, bundle.Wo, bundle.Ho, bundle.W, bundle.H, bundle.batch, bundle.chunk);
+                bundle.F, bundle.Wo, bundle.Ho, bundle.W, bundle.H, bundle.calls.size(), bundle.batch,
+                bundle.chunks.size(), bundle.kind.c_str());
 
         PassReg& reg = registry();
         register_frame(reg); register_geom(reg); register_surf(reg);
         register_light(reg); register_players(reg);
-        std::vector<std::string> passes = bundle.m.contains("passes")
-            ? bundle.m["passes"].get<std::vector<std::string>>() : kDefaultPasses;
+        // pass order: the manifest's VK_PASSES order (names), else the default
+        std::vector<std::string> passes;
+        if (bundle.m.contains("passes"))
+            for (auto& p : bundle.m["passes"]) passes.push_back(p.is_string() ? p.get<std::string>() : p.at("name").get<std::string>());
+        if (passes.empty()) passes = kDefaultPasses;
         std::string missing;
         for (auto& p : passes) if (!reg.fns.count(p)) missing += " " + p;
         if (!missing.empty()) throw std::runtime_error("REFUSED: vkr_render has no port of passes:" + missing);
@@ -201,36 +206,41 @@ int main(int argc, char** argv) {
         if (!png_dir.empty()) mkdir(png_dir.c_str(), 0775);
         Renderer R(ctx, bundle, opt);
 
-        // ---- output sinks ---------------------------------------------------
+        // ---- output sinks (manifest outputs; session = one mp4 per agent) ------
         std::vector<Sink> sinks;
         if (!no_video) {
-            auto& o = bundle.m.contains("output") ? bundle.m["output"] : json::object();
-            if (!out_override.empty()) sinks.push_back({out_override});
-            else if (o.contains("agents")) {
-                for (auto& ag : o["agents"]) {
-                    Sink s;
-                    s.path = ag.at("path");
-                    s.f0 = ag.at("frames")[0]; s.f1 = ag.at("frames")[1];
-                    sinks.push_back(s);
+            for (auto& o : bundle.sinks) {
+                Sink s;
+                s.path = o.path;
+                s.argv = o.argv;
+                std::string np = o.path;
+                if (!out_override.empty() && bundle.kind != "session") np = out_override;
+                if (!out_dir.empty()) np = out_dir + "/" + o.path.substr(o.path.find_last_of('/') + 1);
+                if (np != o.path) {
+                    for (auto& x : s.argv) if (x == o.path) x = np;
+                    s.path = np;
                 }
-            } else if (o.contains("out")) sinks.push_back({o["out"].get<std::string>()});
+                if (s.argv.empty())
+                    s.argv = {"ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                              "-s", std::to_string(bundle.Wo) + "x" + std::to_string(bundle.Ho), "-r",
+                              std::to_string(bundle.fps), "-i", "-", "-c:v", "libx264", "-pix_fmt",
+                              "yuv420p", "-crf", "18", s.path};
+                auto sl = s.path.find_last_of('/');
+                if (sl != std::string::npos) mkdir(s.path.substr(0, sl).c_str(), 0775);
+                sinks.push_back(s);
+            }
         }
-        std::vector<std::string> enc = {"ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo",
-                                        "-pix_fmt", "rgb24", "-s", "{w}x{h}", "-r", "{fps}", "-i", "-",
-                                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "{out}"};
-        if (bundle.m.contains("encoder") && bundle.m["encoder"].contains("argv"))
-            enc = bundle.m["encoder"]["argv"].get<std::vector<std::string>>();
-        FrameWriter writer(bundle.Wo, bundle.Ho, bundle.fps, enc, sinks, png_dir);
+        FrameWriter writer(bundle.Wo, bundle.Ho, bundle.fps, {}, sinks, png_dir);
+        bool hud = bundle.m.contains("hud") && bundle.m["hud"].value("drawn", false);
 
-        // ---- batches ----------------------------------------------------------
+        // ---- calls (batches) -------------------------------------------------
         std::vector<std::unique_ptr<vkr::CmdList>> cls;
         for (int s = 0; s < slots; s++) cls.push_back(std::make_unique<vkr::CmdList>(ctx));
         std::vector<BatchRec> pending(slots);
         Stats stats;
         int frames_done = 0;
         double t_wait = 0, t_record = 0;
-        int Fend = bundle.frame0 + bundle.nframes;
-        int A = fa < 0 ? bundle.frame0 : fa, Bend = fb < 0 ? Fend : std::min(fb, Fend);
+        int A = fa < 0 ? 0 : fa, Bend = fb < 0 ? bundle.F : std::min(fb, bundle.F);
 
         auto harvest = [&](int s) {
             BatchRec& br = pending[s];
@@ -246,25 +256,43 @@ int main(int argc, char** argv) {
             for (int f = br.f0; f < br.f1; f++) {
                 if (f < A || f >= Bend) continue;
                 const uint8_t* p = (const uint8_t*)br.frame_rb->mapped + fbytes * (f - br.f0);
-                writer.push(f, std::vector<uint8_t>(p, p + fbytes));
+                std::vector<uint8_t> rgb(p, p + fbytes);
+                if (hud) {     // session sink: HUD pixels painted after the renderer
+                    int hb = bundle.frame_val<int32_t>("hud_px_begin", f), hc = bundle.frame_val<int32_t>("hud_px_count", f);
+                    const uint8_t* col = bundle.frame_row("hud_color", f);
+                    const int32_t* px = bundle.sched("hud_px").as<int32_t>();
+                    for (int i = hb; i < hb + hc; i++) {
+                        int y = px[2 * i], x = px[2 * i + 1];
+                        if (y >= 0 && y < bundle.Ho && x >= 0 && x < bundle.Wo)
+                            memcpy(&rgb[(size_t(y) * bundle.Wo + x) * 3], col, 3);
+                    }
+                }
+                bool pad = bundle.frame_val<uint8_t>("pad", f) != 0;
+                int agent = bundle.frame_val<int32_t>("agent", f);
+                int sink = -1;
+                if (!pad) for (size_t i = 0; i < bundle.sinks.size() && i < sinks.size(); i++)
+                    if (bundle.sinks[i].agent == agent) sink = (int)i;
+                if (!pad || !png_dir.empty()) writer.push(pad ? -1 : sink, f, std::move(rgb));
                 frames_done++;
             }
-            if (opt.aov) write_aov(aov_dir, br);
+            if (opt.aov) write_aov(aov_dir, br, bundle);
             br = BatchRec{};
         };
 
         auto t_start = std::chrono::steady_clock::now();
         int k = 0;
         for (int rep = 0; rep < repeat; rep++)
-        for (int b0 = bundle.frame0; b0 < Fend; b0 += bundle.batch) {
-            int b1 = std::min(b0 + bundle.batch, Fend);
+        for (int ci_call = 0; ci_call < (int)bundle.calls.size(); ci_call++) {
+            const CallInfo& call = bundle.calls[ci_call];
+            int b0 = call.f0, b1 = call.f0 + call.n;
             if (b1 <= A || b0 >= Bend) continue;
             int s = k % slots;
             harvest(s);                                   // this slot's previous batch
             auto tr0 = std::chrono::steady_clock::now();
             BatchRec& br = pending[s];
-            br.index = (b0 - bundle.frame0) / bundle.batch;
+            br.index = ci_call;
             br.f0 = b0; br.f1 = b1;
+            br.row0 = call.row_begin;
             vkr::CmdList& cl = *cls[s];
             cl.begin();
             R.begin_slot(s, &cl, &br.caps);
@@ -279,8 +307,7 @@ int main(int argc, char** argv) {
                 struct { const char* name; size_t elem; std::vector<int64_t> sh; } cams[] = {
                     {"mvp", 64, {n, 4, 4}}, {"eye", 12, {n, 3}}, {"fwd", 12, {n, 3}}, {"tsec", 4, {n}}};
                 for (auto& c : cams) {
-                    std::vector<uint8_t> v = bundle.has_frame(c.name) ? rows(c.name, st.c0, st.c1, c.elem)
-                                                                      : std::vector<uint8_t>(n * c.elem, 0);
+                    std::vector<uint8_t> v = rows(c.name, st.c0, st.c1, c.elem);
                     st.t[c.name] = R.upload(pre + c.name, c.sh, DType::F32, v.data());
                     HostArr h; h.bytes = v; h.shape = c.sh; h.dt = DType::F32;
                     st.h[c.name] = h;
@@ -289,19 +316,21 @@ int main(int argc, char** argv) {
             St bst;
             bst.c0 = b0; bst.c1 = b1; bst.bc0 = b0; bst.B = Bn; bst.H = bundle.H; bst.W = bundle.W;
             bst.check = opt.aov;
+            bst.call = ci_call;
             R.chunk_index = -1;
             setup_cam(bst, "drv.b_");
             for (auto& p : passes)
                 if (std::count(kBatchPre.begin(), kBatchPre.end(), p)) { cl.label = p; reg.fns[p](R, bst); }
             Tensor enc_all = R.scratch("drv.enc_all", {Bn, bundle.Ho, bundle.Wo, 3}, DType::U8);
             Tensor zfc_all = R.scratch("drv.zfc_all", {Bn, bundle.H, bundle.W});
-            int ci = 0;
-            for (int c0 = b0; c0 < b1; c0 += bundle.chunk, ci++) {
-                int c1 = std::min(c0 + bundle.chunk, b1);
+            for (int ci = 0; ci < call.chunk_count; ci++) {
+                const ChunkRec& ch = bundle.chunks.at(call.chunk_begin + ci);
+                int c0 = ch.f0, c1 = ch.f1;
                 St st;
                 st.c0 = c0; st.c1 = c1; st.bc0 = b0; st.B = c1 - c0; st.H = bundle.H; st.W = bundle.W;
                 st.check = opt.aov;
-                for (auto& c : bundle.chunks) if (c.c0 == c0 && c.c1 == c1) st.chunk = &c;
+                st.chunk_index = call.chunk_begin + ci;
+                st.call = ci_call;
                 R.chunk_index = ci;
                 setup_cam(st, "drv.c_");
                 bool empty = false;
@@ -320,11 +349,12 @@ int main(int argc, char** argv) {
                 int nb = c1 - c0;
                 size_t eb = size_t(bundle.Ho) * bundle.Wo * 3, zb = size_t(bundle.H) * bundle.W * 4;
                 if (empty) {
-                    fprintf(stderr, "occupancy: frames %d..%d see ZERO world faces (valid empty view, background only)\n", c0, c1 - 1);
+                    // torch: BLACK frame (no sky, no post chain), +inf depth
                     cl.fill(*enc_all.buf, 0, (c0 - b0) * eb, nb * eb);
                     cl.fill(*zfc_all.buf, 0x7F800000u, (c0 - b0) * zb, nb * zb);
                 } else {
                     Tensor e = st.need("post_encode_u8", "driver"), z = st.need("zfc", "driver");
+                    cl.hold(e.buf); cl.hold(z.buf);
                     cl.copy(*e.buf, 0, *enc_all.buf, (c0 - b0) * eb, nb * eb);
                     cl.copy(*z.buf, 0, *zfc_all.buf, (c0 - b0) * zb, nb * zb);
                     br.rows.push_back({c0 - b0, c1 - b0});
@@ -333,8 +363,13 @@ int main(int argc, char** argv) {
             R.chunk_index = -1;
             bst.t["post_encode_u8"] = enc_all;
             bst.t["zfc"] = zfc_all;
-            for (auto& p : passes)
-                if (std::count(kBatchPost.begin(), kBatchPost.end(), p)) { cl.label = p; reg.fns[p](R, bst); }
+            for (auto& p : passes) {
+                if (!std::count(kBatchPost.begin(), kBatchPost.end(), p)) continue;
+                // quirk: if EVERY chunk of a call is empty the playermodel pass is skipped
+                if (p == "playermodels" && br.rows.empty()) continue;
+                cl.label = p;
+                reg.fns[p](R, bst);
+            }
             Tensor frame = bst.has("frame") ? bst.t["frame"] : (bst.has("pre_blur_u8") ? bst.t["pre_blur_u8"] : enc_all);
             br.frame_rb = R.readback("frame", frame.nbytes());
             cl.copy(*frame.buf, 0, *br.frame_rb, 0, frame.nbytes());
@@ -351,6 +386,7 @@ int main(int argc, char** argv) {
         double wall = std::chrono::duration<double, std::milli>(t_gpu_done - t_start).count();
         double wall_all = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         int n = std::max(frames_done, 1);
+        (void)kDefaultPasses;
         fprintf(stderr, "vkr_render: %d frames in %.1f ms = %.2f fps (render loop; incl. writer drain %.2f fps)\n",
                 frames_done, wall, 1000.0 * frames_done / wall, 1000.0 * frames_done / wall_all);
         fprintf(stderr, "vkr_render: GPU %.3f ms/frame (timestamps); host record %.3f ms/frame, "

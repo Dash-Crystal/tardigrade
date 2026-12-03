@@ -1,0 +1,35 @@
+#version 460
+// world_clip.comp -- clip = torch.einsum("bij,nj->bni", mvp, VS_VPOS_H)
+// (80_render_window.py:166), over ALL world vertices (the native driver keeps
+// faces on global vertex ids; render_window's unique() compaction changes no
+// raster value, CONTRACT.md "Bundle v1 as implemented").
+// Bit-exact with cuBLAS' result for K=4 (measured on ws-2, 8M components,
+// 0 mismatches): an FMA chain in j order starting from the j=0 product,
+//   c_i = fma(m_i3, v3, fma(m_i2, v2, fma(m_i1, v1, m_i0 * v0))).
+//
+// Buffers: b0 vpos_h vec4 (N), b1 mvp float (B,4,4) row-major, b2 clip vec4 (B,N)
+// Push: N, B.   Dispatch: ceil(B*N/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer V { vec4 v[]; };
+layout(std430, set = 0, binding = 1) readonly buffer M { float m[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer C { vec4 clip[]; };
+
+layout(push_constant) uniform PC { uint N; uint B; } pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.N * pc.B) return;
+    uint b = g / pc.N, n = g - b * pc.N;
+    vec4 p = v[n];
+    precise vec4 o;
+    for (uint i = 0u; i < 4u; i++) {
+        uint r = b * 16u + i * 4u;
+        precise float acc = m[r] * p.x;
+        acc = fma(m[r + 1u], p.y, acc);
+        acc = fma(m[r + 2u], p.z, acc);
+        acc = fma(m[r + 3u], p.w, acc);
+        o[i] = acc;
+    }
+    clip[g] = o;
+}
