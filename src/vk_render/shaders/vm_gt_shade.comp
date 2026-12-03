@@ -1,0 +1,204 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// vm_gt_shade.comp -- the playermodel / third-person weapon surface shade.
+//
+// Ports vm_gt_shade(uv4, nrm_g, tan_g, view, covered, tex, wpos)
+// stages/65_weapon.py:337-460, as called per material by
+// stages/75_playermodel.py:176-183 (characters) and :265-273 (weapons),
+// with its callees inlined:
+//   vm_sample            stages/68_legs.py:523  (wrap, texel-centre bilinear)
+//   _octa_normal         stages/68_legs.py:77 -> passes/weapon.py:149
+//   tangent_frame_normal passes/weapon.py:188
+//   gt_direct            stages/50_lighting_csm.py:593 (common/ggx.glsl),
+//                        atten = 1 (NO shadowing), l = sun_dir,
+//                        light_rgb = SUN_COLOR
+//   sample_volume        stages/04_part.py:30 (grid_sample trilinear,
+//                        align_corners=True, padding border)
+// and the per-material composite of the caller:
+//   acc_rgb = where(mk, rgb, acc_rgb); acc_a = where(mk, alpha=1, acc_a)
+// rgb = max((diff + irr*ao) * C*(1-metal) + spec*ao, 0)
+//
+// Pages: every slot is the float32 page torch samples (pm_pages /
+// _slot_pages output, i.e. uint8/255 or the STATED (2,2,C) constant),
+// concatenated in one buffer.  ptab[(m*4 + s)*4 + {0,1,2,3}] =
+// (float offset, Ht, Wt, C) for material m, slot s in
+// {0 colour, 1 mask, 2 normal, 3 ao}; channels used: colour 0..2,
+// mask 0..1, normal 0..1, ao 0.
+//
+// Buffers (set 0, std430):
+//   b0  matpix  int32   (N)      material id per pixel, < 0 = not drawn
+//   b1  uv      float32 (N,2)
+//   b2  nrm     float32 (N,3)    interpolated geometric normal
+//   b3  tan     float32 (N,3)    interpolated tangent
+//   b4  view    float32 (N,3)    unit vector to the eye
+//   b5  wpos    float32 (N,3)
+//   b6  pages   float32 (...)
+//   b7  ptab    int32   (M,4,4)
+//   b8  vol     float32 (3,D,Hv,Wv)  VOL[0] (ignored unless has_vol)
+//   b9  acc_rgb float32 (N,3)    out where matpix >= 0
+//   b10 acc_a   float32 (N)      out where matpix >= 0 (alpha = 1)
+// Push (92 B): sun_dir, sun_color, sun_ambient (vec4 each, xyz used),
+//   vol_lo (xyz = VOL_LO, w = VOL_INV), n, quality (args.shader_quality),
+//   has_vol, vol_d, vol_h, vol_w (VOL.shape[2:5]).
+// Dispatch: ceil(N / 256) x 1 x 1.
+#include "common/pm_vec.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer MatPix { int matpix[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Uv { float uvb[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Nrm { float nrmb[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Tan { float tanb[]; };
+layout(std430, set = 0, binding = 4) readonly buffer View { float viewb[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Wpos { float wposb[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Pages { float pages[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Ptab { int ptab[]; };
+layout(std430, set = 0, binding = 8) readonly buffer Vol { float vol[]; };
+layout(std430, set = 0, binding = 9) writeonly buffer AccRgb { float acc_rgb[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer AccA { float acc_a[]; };
+
+layout(push_constant) uniform PC {
+    vec4 sun_dir;
+    vec4 sun_color;
+    vec4 sun_ambient;
+    vec4 vol_lo;
+    uint n;
+    int quality;
+    uint has_vol;
+    int vol_d;
+    int vol_h;
+    int vol_w;
+} pc;
+
+const float OCTA_BIAS = 1.00392162799835205078125;   // passes/weapon.py:140
+
+// python floor-mod for the texel index: (x0.long() % Wt)
+int pymod(int a, int m) { int r = a % m; return r < 0 ? r + m : r; }
+
+float texel(int off, int Wt, int C, int y, int x, int c) {
+    return pages[off + (y * Wt + x) * C + c];
+}
+
+// vm_sample (68_legs.py:523): u = (uv.x % 1)*Wt - 0.5, x0 = floor(u),
+// fx = u - x0, x0 %= Wt, x1 = (x0+1) % Wt, likewise v;
+// (a*(1-fx) + b*fx)*(1-fy) + (c*(1-fx) + d*fx)*fy, each op eager.
+vec4 vm_sample(int m, int s, vec2 uv, int nch) {
+    int e = (m * 4 + s) * 4;
+    int off = ptab[e], Ht = ptab[e + 1], Wt = ptab[e + 2], C = ptab[e + 3];
+    precise float uu = (uv.x - floor(uv.x)) * float(Wt);
+    precise float u = uu - 0.5;
+    precise float vv = (uv.y - floor(uv.y)) * float(Ht);
+    precise float v = vv - 0.5;
+    float xf = floor(u), yf = floor(v);
+    precise float fx = u - xf;
+    precise float fy = v - yf;
+    int x0 = pymod(int(xf), Wt), y0 = pymod(int(yf), Ht);
+    int x1 = (x0 + 1) % Wt, y1 = (y0 + 1) % Ht;
+    vec4 o = vec4(0.0);
+    for (int c = 0; c < nch; ++c) {
+        float a = texel(off, Wt, C, y0, x0, c);
+        float bb = texel(off, Wt, C, y0, x1, c);
+        float cc = texel(off, Wt, C, y1, x0, c);
+        float d = texel(off, Wt, C, y1, x1, c);
+        precise float top = a * (1.0 - fx) + bb * fx;
+        precise float bot = cc * (1.0 - fx) + d * fx;
+        precise float r = top * (1.0 - fy) + bot * fy;
+        o[c] = r;
+    }
+    return o;
+}
+
+float vol_at(int c, int z, int y, int x) {
+    return vol[((c * pc.vol_d + z) * pc.vol_h + y) * pc.vol_w + x];
+}
+
+// align_corners=True unnormalize + border clip (ATen GridSampler.cuh)
+float gs_src(float coord, int size) {
+    precise float a = (coord + 1.0) * 0.5;      // (coord + 1) / 2 (exact /2)
+    precise float s = a * float(size - 1);
+    return clamp(s, 0.0, float(size - 1));
+}
+
+// sample_volume(wpos) stages/04_part.py:30-41
+vec3 sample_volume(vec3 wpos) {
+    precise vec3 g = (wpos - pc.vol_lo.xyz) * pc.vol_lo.w;
+    vec3 dd = max(vec3(float(pc.vol_d - 1), float(pc.vol_h - 1), float(pc.vol_w - 1)), vec3(1.0));
+    vec3 nn;
+    for (int k = 0; k < 3; ++k) {
+        precise float q = div_rn(g[k], dd[k]) * 2.0;
+        nn[k] = clamp(q - 1.0, -1.0, 1.0);
+    }
+    // grid = (n2, n1, n0): x -> W (vol_w), y -> H (vol_h), z -> D (vol_d)
+    float ix = gs_src(nn.z, pc.vol_w);
+    float iy = gs_src(nn.y, pc.vol_h);
+    float iz = gs_src(nn.x, pc.vol_d);
+    float fx0 = floor(ix), fy0 = floor(iy), fz0 = floor(iz);
+    int x0 = int(fx0), y0 = int(fy0), z0 = int(fz0);
+    precise float wx1 = ix - fx0, wx0 = (fx0 + 1.0) - ix;
+    precise float wy1 = iy - fy0, wy0 = (fy0 + 1.0) - iy;
+    precise float wz1 = iz - fz0, wz0 = (fz0 + 1.0) - iz;
+    // tnw, tne, tsw, tse, bnw, bne, bsw, bse (ATen order)
+    precise float w[8] = float[](wx0 * wy0 * wz0, wx1 * wy0 * wz0,
+                                 wx0 * wy1 * wz0, wx1 * wy1 * wz0,
+                                 wx0 * wy0 * wz1, wx1 * wy0 * wz1,
+                                 wx0 * wy1 * wz1, wx1 * wy1 * wz1);
+    vec3 o;
+    for (int c = 0; c < 3; ++c) {
+        precise float acc = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            int xx = x0 + (k & 1), yy = y0 + ((k >> 1) & 1), zz = z0 + ((k >> 2) & 1);
+            if (xx >= 0 && xx < pc.vol_w && yy >= 0 && yy < pc.vol_h && zz >= 0 && zz < pc.vol_d)
+                acc = fma(vol_at(c, zz, yy, xx), w[k], acc);
+        }
+        o[c] = acc;
+    }
+    return o;
+}
+
+vec3 ld3(uint i, int which) {
+    if (which == 0) return vec3(nrmb[3u*i], nrmb[3u*i+1u], nrmb[3u*i+2u]);
+    if (which == 1) return vec3(tanb[3u*i], tanb[3u*i+1u], tanb[3u*i+2u]);
+    if (which == 2) return vec3(viewb[3u*i], viewb[3u*i+1u], viewb[3u*i+2u]);
+    return vec3(wposb[3u*i], wposb[3u*i+1u], wposb[3u*i+2u]);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    int m = matpix[i];
+    if (m < 0) return;
+    vec2 uv = vec2(uvb[2u*i], uvb[2u*i+1u]);
+    vec3 C = vm_sample(m, 0, uv, 3).xyz;
+    float ao = vm_sample(m, 3, uv, 1).x;
+    vec4 M = vm_sample(m, 1, uv, 2);
+    float rough = clamp(M.x, 0.03, 1.0);
+    float metal = clamp(M.y, 0.0, 1.0);
+    vec4 Nt = vm_sample(m, 2, uv, 2);
+    // octa_normal_decode (passes/weapon.py:149-161)
+    precise float oa = (Nt.x + Nt.y) - OCTA_BIAS;
+    precise float ob = Nt.x - Nt.y;
+    precise float oz = (1.0 - abs(oa)) - abs(ob);
+    vec3 nts = nrm_eps_t(vec3(oa, ob, oz), 0.0);
+    // tangent frame (65_weapon.py:385-389)
+    vec3 Ng = nrm_eps_t(ld3(i, 0), 1e-8);
+    vec3 tg = ld3(i, 1);
+    precise float ngt = dot3_t(Ng, tg);
+    precise vec3 T0 = tg - Ng * ngt;
+    vec3 T = nrm_eps_t(T0, 1e-8);
+    vec3 Bt = cross_t(Ng, T);
+    precise vec3 wv = T * nts.x + Bt * nts.y + Ng * nts.z;
+    vec3 Wn = nrm_eps_t(wv, 0.0);
+    // f0 = 0.04*(1-metal) + clamp(C,0,1)*metal
+    precise float im = 1.0 - metal;
+    precise vec3 f0 = 0.04 * im + clamp(C, 0.0, 1.0) * metal;
+    vec3 diff, spec;
+    gt_direct_t(pc.quality, Wn, pc.sun_dir.xyz, ld3(i, 2), f0, rough,
+                pc.sun_color.xyz, 1.0, pc.sun_ambient.xyz, diff, spec);
+    precise vec3 ind = vec3(0.0);
+    if (pc.has_vol != 0u) ind = sample_volume(ld3(i, 3)) * ao;
+    precise vec3 dalb = C * im;
+    precise vec3 rgb = (diff + ind) * dalb + spec * ao;
+    rgb = max(rgb, vec3(0.0));
+    acc_rgb[3u*i] = rgb.x; acc_rgb[3u*i+1u] = rgb.y; acc_rgb[3u*i+2u] = rgb.z;
+    acc_a[i] = 1.0;
+}

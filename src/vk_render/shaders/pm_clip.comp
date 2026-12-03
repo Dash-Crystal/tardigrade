@@ -1,0 +1,44 @@
+#version 460
+// pm_clip.comp -- world-space player vertices -> clip space.
+//
+// Ports stages/75_playermodel.py:150-151 (and the weapon twin :245-246):
+//   hom  = torch.cat([posw, ones], -1)                    (B, V, 4)
+//   clip = torch.einsum("bij,bnj->bni", mvp.float(), hom) (B, V, 4)
+// The einsum is a cuBLAS batched GEMM (K = 4). Its accumulation order is
+// not specified; this uses the sequential FMA chain over j = 0..3
+// (fma(m3, 1, fma(m2, z, fma(m1, y, m0 * x)))). Differences are <= 1 ulp
+// of clip and are absorbed by the raster's 1/16-px snap (measured in
+// tests/test_val_players.py).
+//
+// Buffers (set 0, std430):
+//   b0 pos  float32 (B, V, 3)    posw from pm_place_batch (world metres)
+//   b1 mvp  float32 (B, 4, 4)    row-major, clip = mvp @ [p, 1]
+//   b2 clip float32 (B, V, 4)    out
+// Push: V, B.  Dispatch: ceil(B*V / 256) x 1 x 1.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Pos { float pos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Mvp { float mvp[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Clip { vec4 clip[]; };
+
+layout(push_constant) uniform PC {
+    uint V;
+    uint B;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.V * pc.B) return;
+    uint b = i / pc.V;
+    float x = pos[3u * i], y = pos[3u * i + 1u], z = pos[3u * i + 2u];
+    vec4 o;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint m = 16u * b + 4u * r;
+        precise float a = mvp[m] * x;
+        a = fma(mvp[m + 1u], y, a);
+        a = fma(mvp[m + 2u], z, a);
+        a = a + mvp[m + 3u];
+        o[r] = a;
+    }
+    clip[i] = o;
+}

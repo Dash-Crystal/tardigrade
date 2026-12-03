@@ -1,0 +1,142 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// pm_resolve.comp -- the playermodel pass between raster and shading:
+// world depth test + attribute interpolation + per-pixel material/slot.
+//
+// Ports stages/75_playermodel.py (team loop) :153-175 and :184-197, plus
+// the identical weapon block :248-264, :274-280:
+//   covered = rast[...,3] > 0
+//   zfc     = _frag_depth(rast[...,2], covered)    13_part.py:221
+//           = where(covered, clamp(z*0.5 + 0.5, 0, 1), 1)
+//   keep    = covered & (zfc < zbuf)
+//   uvp     = dr.interpolate(uv4, rast, tri)       (uv4 = uv_src repeated
+//             per slot, so vertex v reads uv_src[v % nv]; channels 0..1)
+//   wposp / nrmp / tanp = dr.interpolate(attr (B,V,3), rast, tri)
+//   view    = eye[b] - wposp;  view / view.norm().clamp(min=1e-8)
+//   matpix  = mat_of_tri[(id-1) % ntri1]          (material per pixel)
+//   zbuf    = where(keep, zfc, zbuf)
+//   slot    = (id-1) // ntri1 ; bincount over keep -> per-entity px
+// Interpolation uses interpolate.comp's formula (nvdiffrast fwd,
+// fma(b2,a2,fma(b1,a1,b0*a0)), b2 = (1-b0)-b1) on the frame's own
+// attribute row (attr is per frame here, (B,V,C), like dr.interpolate
+// with a batched attribute tensor).
+//
+// Buffers (set 0, std430):
+//   b0  rast    float32 (B,H,W,4)   ctx.rasterize output (bottom-up)
+//   b1  posw    float32 (B,V,3)
+//   b2  nrmw    float32 (B,V,3)
+//   b3  tanw    float32 (B,V,3)
+//   b4  uv      float32 (nv,UVC)    the bundle's uv (first 2 channels used)
+//   b5  tri     int32   (T,3)       slot-repeated topology
+//   b6  mot     int32   (ntri1)     mat_of_tri
+//   b7  eye     float32 (B,3)
+//   b8  zin     float32 (B,H,W)     depth so far (world zfc / previous mesh)
+//   b9  zout    float32 (B,H,W)     out: where(keep, zfc, zin) (may alias zin)
+//   b10 matpix  int32   (B,H,W)     out: material id where keep, else -1
+//   b11 uvp     float32 (B,H,W,2)   out (written where keep)
+//   b12 wposp   float32 (B,H,W,3)   out
+//   b13 nrmp    float32 (B,H,W,3)   out
+//   b14 tanp    float32 (B,H,W,3)   out
+//   b15 view    float32 (B,H,W,3)   out
+//   b16 counts  uint32  (B,nslots)  in/out: += keep pixels per (frame, slot)
+// Push: npix = B*H*W, hw = H*W, V, nv, ntri1, nslots, uvc.
+// Dispatch: ceil(npix / 256) x 1 x 1.
+#include "common/pm_vec.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PosW { float posw[]; };
+layout(std430, set = 0, binding = 2) readonly buffer NrmW { float nrmw[]; };
+layout(std430, set = 0, binding = 3) readonly buffer TanW { float tanw[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Uv { float uvs[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Tri { int tri[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Mot { int mot[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 8) buffer Zin { float zin[]; };
+layout(std430, set = 0, binding = 9) buffer Zout { float zout[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer MatPix { int matpix[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer UvP { float uvp[]; };
+layout(std430, set = 0, binding = 12) writeonly buffer WposP { float wposp[]; };
+layout(std430, set = 0, binding = 13) writeonly buffer NrmP { float nrmp[]; };
+layout(std430, set = 0, binding = 14) writeonly buffer TanP { float tanp[]; };
+layout(std430, set = 0, binding = 15) writeonly buffer ViewP { float viewp[]; };
+layout(std430, set = 0, binding = 16) buffer Counts { uint counts[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint hw;
+    uint V;
+    uint nv;
+    uint ntri1;
+    uint nslots;
+    uint uvc;
+} pc;
+
+float lerp3(float b0, float b1, float b2, float a0, float a1, float a2) {
+    precise float v = fma(b2, a2, fma(b1, a1, b0 * a0));
+    return v;
+}
+
+vec3 interp_attr3(uint base, uvec3 vi, float b0, float b1, float b2, int which) {
+    vec3 o;
+    for (uint c = 0u; c < 3u; ++c) {
+        float a0, a1, a2;
+        if (which == 0) {
+            a0 = posw[base + 3u * vi.x + c]; a1 = posw[base + 3u * vi.y + c]; a2 = posw[base + 3u * vi.z + c];
+        } else if (which == 1) {
+            a0 = nrmw[base + 3u * vi.x + c]; a1 = nrmw[base + 3u * vi.y + c]; a2 = nrmw[base + 3u * vi.z + c];
+        } else {
+            a0 = tanw[base + 3u * vi.x + c]; a1 = tanw[base + 3u * vi.y + c]; a2 = tanw[base + 3u * vi.z + c];
+        }
+        o[c] = lerp3(b0, b1, b2, a0, a1, a2);
+    }
+    return o;
+}
+
+void st3(uint p, vec3 v, int which) {
+    if (which == 0) { wposp[3u*p] = v.x; wposp[3u*p+1u] = v.y; wposp[3u*p+2u] = v.z; }
+    else if (which == 1) { nrmp[3u*p] = v.x; nrmp[3u*p+1u] = v.y; nrmp[3u*p+2u] = v.z; }
+    else if (which == 2) { tanp[3u*p] = v.x; tanp[3u*p+1u] = v.y; tanp[3u*p+2u] = v.z; }
+    else { viewp[3u*p] = v.x; viewp[3u*p+1u] = v.y; viewp[3u*p+2u] = v.z; }
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    vec4 r = rast[p];
+    int tid = int(r.w);
+    float zprev = zin[p];
+    bool covered = tid > 0;
+    // _frag_depth: z*0.5 + 0.5 as two eager ops, then clamp(0, 1)
+    precise float zh = r.z * 0.5;
+    precise float zfc = clamp(zh + 0.5, 0.0, 1.0);
+    bool keep = covered && (zfc < zprev);
+    zout[p] = keep ? zfc : zprev;
+    if (!keep) {
+        matpix[p] = -1;
+        return;
+    }
+    uint t = uint(tid - 1);
+    uint b = p / pc.hw;
+    matpix[p] = mot[t % pc.ntri1];
+    atomicAdd(counts[b * pc.nslots + min(t / pc.ntri1, pc.nslots - 1u)], 1u);
+
+    uvec3 vi = uvec3(uint(tri[3u*t]), uint(tri[3u*t+1u]), uint(tri[3u*t+2u]));
+    precise float b0 = r.x;
+    precise float b1 = r.y;
+    precise float b2 = 1.0 - b0 - b1;
+    // uv: uv4 = uv_src.repeat(nslots, 1)  ->  uv_src[v % nv]
+    uvec3 vu = vi % pc.nv;
+    for (uint c = 0u; c < 2u; ++c) {
+        uvp[2u*p + c] = lerp3(b0, b1, b2, uvs[pc.uvc * vu.x + c],
+                              uvs[pc.uvc * vu.y + c], uvs[pc.uvc * vu.z + c]);
+    }
+    uint base = b * pc.V * 3u;
+    vec3 wp = interp_attr3(base, vi, b0, b1, b2, 0);
+    st3(p, wp, 0);
+    st3(p, interp_attr3(base, vi, b0, b1, b2, 1), 1);
+    st3(p, interp_attr3(base, vi, b0, b1, b2, 2), 2);
+    precise vec3 vw = vec3(eye[3u*b], eye[3u*b+1u], eye[3u*b+2u]) - wp;
+    st3(p, nrm_eps_t(vw, 1e-8), 3);
+}
