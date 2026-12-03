@@ -17,12 +17,10 @@ through `tools/e2e_run.sh`, then checks:
 
   * test_surf_fam_window: the surf_fam camera (tests/data/surf_fam.camera.json,
     the only window drawing water / vertexlit / black_unlit /
-    lightmappedgeneric): lod/culling EQUAL; frames 1-3 pass the gate.
-    Frame 0 is xfail-documented: a 76-px region on a coplanar
-    reversed-winding duplicate surface (material 297) where the Vulkan
-    raster breaks the exact depth tie differently from cudaraster
-    (BUILD.md raster residual); every pass is exact off raster-id-mismatch
-    pixels (KERNELS.md "End-to-end").
+    lightmappedgeneric): lod/culling EQUAL; all 4 frames pass the gate and
+    the raster AOVs (rast_o/k/b) are identical to torch's. Frame 0 used to
+    fail on a coplanar reversed-winding duplicate surface (material 297);
+    the cudaraster-exact raster (BUILD.md) resolves that tie as nvdiffrast.
 
 If passes_surf.py is absent the run adds the DEBUG option
 `--vk-torch-fallback surface_pbr,sfam`; the test says so in its output.
@@ -148,7 +146,7 @@ def test_surf_fam_window():
     g = dict((int(f), v) for f, v, _ in re.findall(
         r"VKCHECK gate f(\d+): (PASS|FAIL) psnr (\S+)", log))
     assert len(g) == 4, g
-    assert all(g[i] == "PASS" for i in (1, 2, 3)), g
-    if g[0] != "PASS":
-        pytest.xfail("f0: coplanar reversed-winding duplicate surface, raster "
-                     "depth-tie residual (BUILD.md); not a pass divergence")
+    assert all(v == "PASS" for v in g.values()), g
+    # the raster classes are bit-identical to torch's (cudaraster-exact raster)
+    for m in re.finditer(r"^(rast_[okb])(?:@\d+)?\s+(\S+)", log, re.M):
+        assert m.group(2) == "0.0000", m.group(0)

@@ -227,14 +227,14 @@ def _random_tris(rng, T, scale, wlo, zr=1.3, cr=1.2):
 
 
 # (name, T, scale, w_low, z_range, min identical-id fraction on covered px).
-# Thresholds sit just below the measured values (BUILD.md): random interpenetrating
-# triangles are adversarial for depth ties; meshes with shared edges match ~exactly.
+# The default path reproduces cudaraster's visibility exactly (u32 depth planes, tie
+# rule, clipper; BUILD.md), so every case is required to be bit-identical.
 SYNTH = [
-    ("inside_overlapping", 300, 0.6, 0.5, 0.9, 0.995),
-    ("big_overlapping_clipped_xy_z", 300, 1.0, 0.5, 1.3, 0.997),
-    ("small", 20000, 0.05, 0.5, 1.3, 0.99),
-    ("subpixel", 200000, 0.004, 0.5, 1.3, 0.95),
-    ("behind_camera_w_neg", 2000, 1.5, -1.0, 1.3, 0.98),
+    ("inside_overlapping", 300, 0.6, 0.5, 0.9, 1.0),
+    ("big_overlapping_clipped_xy_z", 300, 1.0, 0.5, 1.3, 1.0),
+    ("small", 20000, 0.05, 0.5, 1.3, 1.0),
+    ("subpixel", 200000, 0.004, 0.5, 1.3, 1.0),
+    ("behind_camera_w_neg", 2000, 1.5, -1.0, 1.3, 1.0),
 ]
 
 
@@ -248,9 +248,44 @@ def test_raster_parity_synthetic(ctx, name, T, scale, wlo, zr, min_match):
     ref, got = _rast_pair(ctx, dr, pos, tri, 270, 480)
     s = raster_stats(ref, got)
     print(name, s)
-    assert s["id_match"] >= min_match
-    assert s["max_duv"] <= 1e-4 and s["max_dz"] <= 1e-4
+    assert s["id_match"] >= min_match and s["cov_mismatch"] == 0
+    assert s["max_duv"] == 0.0 and s["max_dz"] == 0.0
     assert s["zero_outside"]
+
+
+def _dup_tris(rng, T, orders):
+    c = rng.uniform(-1.1, 1.1, (T, 1, 2))
+    xy = c + rng.normal(0, 0.5, (T, 3, 2))
+    w = rng.uniform(0.4, 2.0, (T, 3, 1))
+    z = rng.uniform(-0.95, 0.95, (T, 3, 1))
+    v = np.concatenate([xy * w, z * w, w], -1).reshape(1, -1, 4).astype(np.float32)
+    base = np.arange(T * 3, dtype=np.int32).reshape(T, 3)
+    return v, np.concatenate([base[:, o] for o in orders]).astype(np.int32)
+
+
+@pytest.mark.parametrize("orders", [
+    [[0, 1, 2], [0, 2, 1]],                                              # reversed-winding pairs
+    [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [2, 1, 0], [1, 0, 2]],  # every rotation/winding
+], ids=["reversed_winding_pairs", "six_orders_shuffled"])
+def test_raster_parity_coplanar_duplicates(ctx, orders):
+    """Coplanar duplicates (double-sided meshes) tie EXACTLY in cudaraster's u32 depth
+    plane only when the plane is computed from the same snapped vertices in the same
+    order after its area-sign swap, and the tie then goes to the later triangle. The
+    old float-depth path matched 48% / 18% here; the surf_fam f0 gate failure was this."""
+    dr = _nvdr()
+    if dr is None:
+        pytest.skip("nvdiffrast/CUDA not available")
+    rng = np.random.default_rng(len(orders))
+    pos, tri = _dup_tris(rng, 400, orders)
+    if len(orders) > 2:
+        tri = tri[rng.permutation(len(tri))]
+    tri = np.ascontiguousarray(tri)
+    ref, got = _rast_pair(ctx, dr, pos, tri, 270, 480)
+    s = raster_stats(ref, got)
+    print("dups", len(orders), s)
+    assert s["id_match"] == 1.0 and s["cov_mismatch"] == 0
+    assert s["max_duv"] == 0.0 and s["max_dz"] == 0.0
+    assert ctx.raster_overflow() == 0
 
 
 def test_raster_parity_isolated_subpixel_exact(ctx):
@@ -290,7 +325,8 @@ def test_raster_parity_mesh_batch(ctx):
     ref, got = _rast_pair(ctx, dr, pos, tri, 270, 480)
     s = raster_stats(ref, got)
     print("mesh", s)
-    assert s["id_match"] >= 0.9999 and s["max_duv"] <= 1e-4 and s["max_dz"] <= 1e-4
+    assert s["id_match"] == 1.0 and s["cov_mismatch"] == 0
+    assert s["max_duv"] == 0.0 and s["max_dz"] == 0.0
 
 
 # ------------------------------------------------------------------ world parity
@@ -368,10 +404,6 @@ def test_raster_parity_world(ctx):
     print(f"nvdiffrast {min(wall) * 1e3 / len(rows):.3f} ms/frame (wall, synced); "
           f"vkr raster {min(tm['raster']):.3f} + resolve {min(tm['raster_resolve']):.3f} ms "
           f"= {vk_ms / len(rows):.3f} ms/frame (GPU timestamps)")
-    assert s["id_match"] >= 0.999
-    assert s["cov_mismatch"] <= 16
-    eq = (ref[..., 3] == got[..., 3]) & (ref[..., 3] > 0)
-    duv = np.abs(ref[..., :2] - got[..., :2])[eq]
-    assert duv.max() <= 1e-4
-    dz = np.abs(ref[..., 2] - got[..., 2])[eq]
-    assert np.quantile(dz, 0.99999) <= 1e-5   # max is a handful of degenerate slivers (BUILD.md)
+    # cudaraster-exact visibility: the whole (u, v, z/w, id) output is bit-identical.
+    assert s["id_match"] == 1.0 and s["cov_mismatch"] == 0
+    assert np.array_equal(ref, got)

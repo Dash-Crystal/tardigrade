@@ -12,6 +12,12 @@ float div_rn(float a, float b) {
     precise float q = a * r;
     precise float e = fma(-b, q, a);
     precise float o = fma(e, r, q);
+    // Special operands: the correction step turns IEEE results into NaN
+    // (x/0: e = fma(-0, inf, x) = NaN; x/inf and inf/x likewise), while CUDA's
+    // div.rn gives +-inf / +-0. The plain quotient q carries the IEEE value there
+    // (and is NaN exactly when the true result is: 0/0, inf/inf, NaN operands).
+    // Seen in raster_resolve on a zero-area pixel: torch saturated inf to 1.
+    if (isnan(o) && !isnan(q)) return q;
     return o;
 }
 vec3 div_rn(vec3 a, float b) {

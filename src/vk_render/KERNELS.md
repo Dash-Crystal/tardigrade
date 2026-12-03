@@ -1427,6 +1427,21 @@ fallback.
 - The fix belongs in the core raster: either evaluate depth from a
   winding-canonical plane, or emulate cudaraster's u32 depth planes.
 
+**Update (vk-raster-ties): fixed.** The raster now emulates cudaraster's u32
+depth planes, tie rule and clipper (BUILD.md "How Context.rasterize reproduces
+it"). rast_o/k/b are identical to torch's in every window. Results:
+
+| window | gate | PSNR (min..max) | worst % px > 4/255 | max \|d\| |
+|---|---|---|---|---|
+| p0_ego_prod | 8/8 | 98.3..103.1 | 0 % | 1 |
+| p0_gow_prod | 8/8 | 95.6..98.0 | 0 % | 1 |
+| p0_sm64_prod | 8/8 | 95.1..100.5 | 0 % | 1 |
+| p0_ac_prod | 8/8 | 95.7..97.5 | 0 % | 1 |
+| surf_fam | **4/4** | 98.3..110.0 | 0 % | 1 |
+
+The remaining 1-code differences are torch's float64 weather path (RIPPLE).
+The raster triangle-id row above (0.024-0.24 %) is now 0 %.
+
 **Speed.** p0_ego full path (ticks 0-886, 444 frames, batch 24,
 --lod-per-frame, video only), RTX 5090:
 - The torch backend runs at 9 fps.
