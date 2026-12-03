@@ -32,7 +32,8 @@
 //   b2 fg_f   uint8   (B,H,W)    fg.flip(1)  (torch bool)
 //   b3 rgb    float32 (B,H,W,3)  IN/OUT, already flipped (top-down)
 // Push: B, H, W, N, cos_z, sin_z (float32 of math.cos/sin(115 deg)),
-//       sky_level, write_all (1 = write sky to EVERY pixel, i.e. emit the
+//       sky_level, gemm (1 when torch inverted a BATCH OF ONE: see mat_vec),
+//       write_all (1 = write sky to EVERY pixel, i.e. emit the
 //       bare sky_pass() output for parity; 0 = production composite).
 // Dispatch: ceil(B*H*W/256).
 #define VKR_SQRT_RN
@@ -54,6 +55,7 @@ layout(push_constant) uniform PC {
     float sin_z;
     float sky_level;
     uint write_all;
+    uint gemm;
 } pc;
 
 // torch.linspace(start, end, steps)[i] on CUDA (ATen RangeFactories.cu):
@@ -69,7 +71,28 @@ float linspace_at(float start, float end, uint steps, uint i) {
     return fma(-step, float(steps - i - 1u), end);
 }
 
+// The einsum's code path depends on torch's batch size (measured on
+// inferno_p0_*_prod, where --lod-per-frame makes every _post_chain call a
+// batch of one): B == 1 goes to a cuBLAS GEMM -> sequential fma chain
+// i0*v0 -> fma(i1,v1,.) -> fma(i2,v2,.) -> fma(i3,v3,.), CONTIGUOUS output,
+// so the norm below then reduces (x*x + z*z) + y*y; B >= 2 gives plain
+// products summed left to right in a channels-planar output whose norm
+// reduces (x*x + y*y) + z*z. push.gemm selects; both bit-exact.
+vec4 mat_vec_gemm(uint b, vec4 v) {
+    vec4 o;
+    for (int i = 0; i < 4; ++i) {
+        uint r = b * 16u + uint(i) * 4u;
+        precise float acc = inv[r + 0u] * v.x;
+        acc = fma(inv[r + 1u], v.y, acc);
+        acc = fma(inv[r + 2u], v.z, acc);
+        acc = fma(inv[r + 3u], v.w, acc);
+        o[i] = acc;
+    }
+    return o;
+}
+
 vec4 mat_vec(uint b, vec4 v) {
+    if (pc.gemm != 0u) return mat_vec_gemm(b, v);
     // einsum("bij,hwj->bhwi"), K = 4. MEASURED (inferno_p0_ego_geom, wave 2):
     // torch evaluates it as separately rounded products summed left to
     // right, NO fma: ((i0*v0 + i1*v1) + i2*v2) + i3*v3 -- bit-exact on all
@@ -115,7 +138,7 @@ void main() {
     precise float sx2 = dd.x * dd.x;
     precise float sy2 = dd.y * dd.y;
     precise float sz2 = dd.z * dd.z;
-    precise float ss = (sx2 + sy2) + sz2;
+    precise float ss = (pc.gemm != 0u) ? (sx2 + sz2) + sy2 : (sx2 + sy2) + sz2;
     float nrm = max(sqrt_rn(ss), 1e-12);
     vec3 d = div_rn(dd, nrm);
 

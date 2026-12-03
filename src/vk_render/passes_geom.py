@@ -539,14 +539,21 @@ def pass_sky_pass(st):
     mvp = mvp if torch.is_tensor(mvp) else torch.from_numpy(_np(mvp, np.float32))
     if not mvp.is_cuda and torch.cuda.is_available():
         mvp = mvp.cuda()
-    inv = torch.linalg.inv(mvp[:B].float())          # same op as 45_sky.py:33
+    # same op as 45_sky.py:33 on the same batch shape. render_window sets
+    # SKY_MVP = the whole batch's mvp (80:17) and _post_chain takes
+    # SKY_MVP[:B_chunk]; with --lod-per-frame every inner chunk is ONE
+    # frame, so torch draws every frame's sky with frame 0's camera and a
+    # batch-1 inverse. Reproduced (measured on inferno_p0_*_prod).
+    tb = 1 if _flag(st, "lod_per_frame", False) else B   # torch's batch
+    inv = torch.linalg.inv(mvp[:tb].float()).expand(B, 4, 4)
     invb = ctx.buffer(inv.detach().cpu().numpy().astype(np.float32))
     th = float(_flag(st, "sky_cube_zrot", 115.0)) * 3.141592653589793 / 180.0
     import math
-    push = lambda wa: struct.pack("<IIIifffI", B, H, W, N,
+    push = lambda wa: struct.pack("<IIIifffII", B, H, W, N,
                                   np.float32(math.cos(th)),
                                   np.float32(math.sin(th)),
-                                  np.float32(float(_g(st, "SKY_LEVEL"))), wa)
+                                  np.float32(float(_g(st, "SKY_LEVEL"))), wa,
+                                  1 if tb == 1 else 0)
     if _checking(st):
         sky = ctx.empty((B, H, W, 3), "float32")
         ctx.kernel("sky_pass")(groups=_groups(npix),
