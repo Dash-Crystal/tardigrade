@@ -180,6 +180,11 @@ HostArr host_from(const NpyArray& a);
 std::vector<int32_t> gather_i32(const int32_t* table, size_t ntab, const int32_t* idx, size_t n);
 void flip_rows(Renderer& R, const Tensor& src, const Tensor& dst, int Bn, int H, size_t row_bytes);
 Tensor frag_depth(Renderer& R, const std::string& key, const Tensor& depth, const Tensor& fg);
+// gt_csm_shadow (50_lighting_csm.py) at arbitrary world positions: fills `out`
+// (B*H*W floats) and returns false (out = 1) when the bundle has no cascades.
+// Shared by the world pass and the playermodel pass (FIXES.md #6).
+bool csm_shadow_into(Renderer& R, const Tensor& wpos, const Tensor& eye, int H, int W,
+                     uint64_t N, const Tensor& out);
 Tensor interp(Renderer& R, const std::string& key, const Tensor& rast, const Tensor& attr,
               const Tensor& tri);
 
