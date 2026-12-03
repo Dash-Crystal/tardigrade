@@ -1,0 +1,853 @@
+# --- 82: scene-bundle export for the native driver (--export-bundle DIR) ---
+#
+# src/vk_render/CONTRACT.md "Native driver": Python keeps setup and every
+# per-frame DECISION, C++ (vkr_render) does every per-frame GPU step. This
+# stage runs after setup (all of 00..81) when --export-bundle is given, walks
+# the SAME call schedule 90_selftestsb would (warm-up call first, then the
+# batch schedule incl. session agents and --lod-per-frame inner chunks), and
+# calls the SAME decision functions in the same order as render_window and
+# playermodel_pass: cluster_visibility / occlusion_refine / LOD bucketize per
+# inner chunk, pm_entities_for_frame -> pm_script (stateful, frame order) ->
+# pm_slot_geom (pose cache) -> placement, pm_weapon_geom, row_flash_alpha,
+# the session HUD. It records what they decide instead of rendering, writes
+# the bundle (src/vk_render/export_bundle.py) and exits 0.
+#
+# INERT WITHOUT THE FLAG: everything below is inside `if args.export_bundle`,
+# so a run without it defines nothing and executes nothing here.
+
+if args.export_bundle:
+    from vk_render import export_bundle as _xb   # noqa: E402
+
+    _XB = {
+        "frames": [],        # per rendered frame dicts (schedule order)
+        "row2f": {},         # absolute row -> frame index
+        "calls": [],         # [begin, n, chunk0, nchunks, draw0, ndraws]
+        "chunks": [],        # [call, row0, row1, roff, rcnt, empty, nvis, nfaces]
+        "chunk_t": [],       # vertex/uv-stage time per chunk (float64)
+        "ranges": [],        # per chunk (R,2) int64 [face_begin, count]
+        "draws": [],         # [call, kind, bundle, nslots]
+        "inst_i": [],        # [frame, draw, slot, pose, ent_j, team]
+        "inst_f": [],        # [cos, sin, x, y, z]
+        "bundles": [],       # [{kind, name, src, poses: [(p,n,t)], hash: {}}]
+        "bundle_ix": {},     # (kind, name) -> index
+        "pose_memo": {},     # id(tensor) -> (tensor, pose id)
+        "hud_px": [],        # per frame (N,2) int32 (y, x)
+        "check": {"calls": 0, "draws": 0, "max_abs": 0.0, "mismatch": 0},
+        "record": False,
+        "call": -1,
+    }
+    _XB_TEAM = {"ct": 0, "t": 1}
+
+    def _xb_level_tables():
+        """The per-level face tables of render_window's LOD gather,
+        concatenated over levels (level lv's faces start at LOD_FACE0[lv]).
+        Face ids stay GLOBAL vertex ids (render_window remaps them through
+        torch.unique per chunk; that compaction does not change any
+        rasterized value, see manifest world.notes)."""
+        face0 = [0]
+        for lf in level_faces:
+            face0.append(face0[-1] + int(lf.shape[0]))
+        tabs = {}
+        for nm, lst in (("LOD_FACES", level_faces), ("LOD_MAT", level_mat),
+                        ("LOD_NORM", level_norm), ("LOD_MODE", level_mode),
+                        ("LOD_CUT", level_cut), ("LOD_MAT2", level_mat2),
+                        ("LOD_HAS2", level_has2), ("LOD_SEC", level_sec),
+                        ("LOD_PARAMS", level_params),
+                        ("LOD_MATID", level_matid)):
+            tabs[nm] = torch.cat([t.detach().cpu() for t in lst])
+        return face0, tabs
+
+    _XB_FACE0, _ = None, None
+
+    def _xb_vis_ranges(idx, lvl):
+        """[face_begin, count] runs (global into LOD_FACES) reproducing
+        render_window's concatenation order: levels ascending, clusters
+        ascending within a level (80_render_window.py:44-66). Zero-count
+        clusters dropped, touching runs merged."""
+        parts_b, parts_n = [], []
+        for lv in range(n_levels):
+            sel = idx[lvl == lv]
+            if not len(sel):
+                continue
+            parts_b.append((level_begin[lv][sel] + _XB_FACE0[lv]).cpu())
+            parts_n.append(level_counts[lv][sel].cpu())
+        if not parts_b:
+            return np.zeros((0, 2), np.int64), 0
+        b = torch.cat(parts_b).numpy().astype(np.int64)
+        n = torch.cat(parts_n).numpy().astype(np.int64)
+        keep = n > 0
+        b, n = b[keep], n[keep]
+        if not len(b):
+            return np.zeros((0, 2), np.int64), 0
+        brk = np.ones(len(b), bool)
+        brk[1:] = b[1:] != (b[:-1] + n[:-1])
+        starts = np.nonzero(brk)[0]
+        rb = b[starts]
+        ends = np.append(starts[1:], len(b))
+        rn = np.array([n[s:e].sum() for s, e in zip(starts, ends)],
+                      np.int64) if len(starts) < 4096 else \
+            np.add.reduceat(n, starts)
+        return np.stack([rb, rn], 1), int(n.sum())
+
+    def _xb_bundle(kind, name, base):
+        key = (kind, name)
+        bi = _XB["bundle_ix"].get(key)
+        if bi is None:
+            bi = len(_XB["bundles"])
+            _XB["bundle_ix"][key] = bi
+            _XB["bundles"].append({"kind": kind, "name": name, "poses": [],
+                                   "hash": {}})
+            _xb_pose(bi, base)              # pose 0 = the base source
+        return bi
+
+    def _xb_pose(bi, trip):
+        """Pose id of a (pos, nrm, tan) triple, deduplicated by content.
+        The tensor objects are kept alive in the memo so an id() can never
+        be reused by a different array."""
+        k = tuple(id(t) for t in trip)
+        hit = _XB["pose_memo"].get(k)
+        if hit is not None:
+            return hit[1]
+        arrs = [np.ascontiguousarray(
+            t.detach().float().cpu().numpy() if torch.is_tensor(t)
+            else np.asarray(t, np.float32)) for t in trip]
+        h = hashlib.sha1(b"".join(a.tobytes() for a in arrs)).hexdigest()
+        B_ = _XB["bundles"][bi]
+        pid = B_["hash"].get(h)
+        if pid is None:
+            pid = len(B_["poses"])
+            B_["poses"].append(arrs)
+            B_["hash"][h] = pid
+        _XB["pose_memo"][k] = (trip, pid)
+        return pid
+
+    def _xb_record_draw(kind_i, bi, nslots, sel, geo_pos, geo_nrm, geo_tan,
+                        b0, B):
+        call = _XB["call"]
+        d = len(_XB["draws"])
+        _XB["draws"].append([call, kind_i, bi, nslots])
+        for i in range(B):
+            f = _XB["row2f"][b0 + i]
+            for k, (j, e) in enumerate(sel[i]):
+                if geo_pos is not None and geo_pos[i] is not None \
+                        and geo_pos[i][k] is not None:
+                    pid = _xb_pose(bi, (geo_pos[i][k], geo_nrm[i][k],
+                                        geo_tan[i][k]))
+                else:
+                    pid = 0
+                th = math.radians(float(e["yaw"]))
+                _XB["inst_i"].append([f, d, k, pid, j,
+                                      _XB_TEAM.get(str(e.get("team")), -1)])
+                _XB["inst_f"].append([np.float32(math.cos(th)),
+                                      np.float32(math.sin(th)),
+                                      np.float32(float(e["x"])),
+                                      np.float32(float(e["y"])),
+                                      np.float32(float(e["z"]))])
+        return d
+
+    def _xb_check_draw(d, B, b0, ref):
+        """Bit-exact check: the placed (pos, nrm, tan) rebuilt from the
+        records (pose + instance, torch's float32 op order) == torch's own
+        pm_place_batch / pm_rotate_dirs_batch / pm_place output."""
+        call, kind_i, bi, nslots = _XB["draws"][d]
+        poses = _XB["bundles"][bi]["poses"]
+        S32 = np.float32(S)
+        for w, what in enumerate(("pos", "nrm", "tan")):
+            want = ref[w].detach().float().cpu().numpy().reshape(B, nslots, -1, 3)
+            nv = want.shape[2]
+            got = np.zeros_like(want)
+            for ii, ff in zip(_XB["inst_i"], _XB["inst_f"]):
+                if ii[1] != d:
+                    continue
+                i = ii[0] - _XB["row2f"][b0]
+                src = poses[ii[3]][w]
+                c, s, x, y, z = ff
+                a0, a1, a2 = src[:, 0], src[:, 1], src[:, 2]
+                r0 = a2 * s + a0 * c
+                r2 = a2 * c - a0 * s
+                if what == "pos":
+                    got[i, ii[2], :, 0] = (r0 + y) * S32
+                    got[i, ii[2], :, 1] = (a1 + z) * S32
+                    got[i, ii[2], :, 2] = (r2 + x) * S32
+                else:
+                    got[i, ii[2], :, 0] = r0
+                    got[i, ii[2], :, 1] = a1
+                    got[i, ii[2], :, 2] = r2
+            diff = np.abs(got.astype(np.float64) - want.astype(np.float64))
+            mx = float(diff.max()) if diff.size else 0.0
+            _XB["check"]["max_abs"] = max(_XB["check"]["max_abs"], mx)
+            if not np.array_equal(got.view(np.uint32) & 0x7FFFFFFF,
+                                  want.view(np.uint32) & 0x7FFFFFFF) \
+                    and mx > 0:
+                _XB["check"]["mismatch"] += 1
+                print(f"EXPORT player check MISMATCH draw {d} {what}: "
+                      f"max|d| {mx:.3g}", flush=True)
+        _XB["check"]["draws"] += 1
+
+    def _xb_players(B, b0):
+        """playermodel_pass's CPU side (75_playermodel.py:17-150, :232-246)
+        with the same calls in the same order; records instead of drawing."""
+        if not args.playermodels:
+            return
+        _pm_load()
+        per_frame, ticks = [], []
+        for i in range(B):
+            ents, tick, _why = pm_entities_for_frame(b0 + i)
+            per_frame.append(ents)
+            ticks.append(tick)
+        if not any(per_frame):
+            return
+        for i in range(B):
+            pm_script(per_frame[i], ticks[i])
+        rec = _XB["record"]
+        used = sorted({e.get("_bundle") for f in per_frame for e in f
+                       if e.get("_bundle")})
+        for team in used:
+            sel = [[(j, e) for j, e in enumerate(f)
+                    if e.get("_bundle") == team] for f in per_frame]
+            nslots = max(len(s) for s in sel)
+            if nslots == 0:
+                continue
+            b = PM_BUNDLES[team]
+            ents_of = [[e for _j, e in s] for s in sel]
+            geo = [pm_slot_geom(team, b, ents_of[i], nslots)
+                   for i in range(B)]
+            nv = int(b["pos"].shape[0])
+            if int(b["tri"].shape[0]) * nslots == 0 or nslots * nv == 0:
+                continue
+            if not rec:
+                continue
+            p_src, n_src, t_src = (b["pos"].to(device), b["nrm"].to(device),
+                                   b["tan"].to(device))
+            bi = _xb_bundle("team", team, (b["pos"], b["nrm"], b["tan"]))
+            d = _xb_record_draw(0, bi, nslots, sel,
+                                [g[0] for g in geo], [g[1] for g in geo],
+                                [g[2] for g in geo], b0, B)
+            ref = (pm_place_batch(p_src, ents_of, B, nslots,
+                                  per_slot_all=[g[0] for g in geo]),
+                   pm_rotate_dirs_batch(n_src, ents_of, B, nslots,
+                                        per_slot_all=[g[1] for g in geo]),
+                   pm_rotate_dirs_batch(t_src, ents_of, B, nslots,
+                                        per_slot_all=[g[2] for g in geo]))
+            _xb_check_draw(d, B, b0, ref)
+        for wname in sorted({e.get("_weapon") for f in per_frame for e in f
+                             if e.get("_weapon")}):
+            wsel = [[(j, e) for j, e in enumerate(f)
+                     if e.get("_weapon") == wname] for f in per_frame]
+            wslots = max(len(s) for s in wsel)
+            if not wslots:
+                continue
+            wb = PM_WBUNDLES[wname]
+            wnv = wb["loc"].shape[0]
+            if int(wb["tri"].shape[0]) * wslots == 0:
+                continue
+            wents = [[e for _j, e in s] for s in wsel]
+            wgeo = [pm_weapon_geom(wname, wb, wents[i], wslots)
+                    for i in range(B)]
+            if not any(g[0] for g in wgeo):
+                continue
+            if not rec:
+                continue
+            wzero = torch.zeros((wnv, 3), device=device, dtype=torch.float32)
+            bi = _xb_bundle("weapon", wname, (wzero, wzero, wzero))
+            d = _xb_record_draw(1, bi, wslots, wsel,
+                                [g[0] for g in wgeo], [g[1] for g in wgeo],
+                                [g[2] for g in wgeo], b0, B)
+            ref = (torch.stack([pm_place(wzero, wents[i], wslots,
+                                         per_slot=wgeo[i][0])
+                                for i in range(B)]),
+                   torch.stack([pm_rotate_dirs(wzero, wents[i], wslots,
+                                               per_slot=wgeo[i][1])
+                                for i in range(B)]),
+                   torch.stack([pm_rotate_dirs(wzero, wents[i], wslots,
+                                               per_slot=wgeo[i][2])
+                                for i in range(B)]))
+            _xb_check_draw(d, B, b0, ref)
+
+    def _xb_window(mvp, eye, fwd, tsec):
+        """render_window's decision skeleton (80_render_window.py:15-102,
+        :3311-3360, 40_post_chain.py:880-884)."""
+        rec = _XB["record"]
+        B = int(mvp.shape[0])
+        b0 = int(VS_FRAME0[0])
+        call = _XB["call"]
+        per_frame_visible = cluster_visibility(mvp)
+        _ck = 1 if args.lod_per_frame else CHUNK
+        chunk0 = len(_XB["chunks"])
+        any_real = False
+        if rec:
+            mvp_c, eye_c, fwd_c = (mvp.detach().float().cpu().numpy(),
+                                   eye.detach().float().cpu().numpy(),
+                                   fwd.detach().float().cpu().numpy())
+            ts_c = (tsec.detach().float().cpu().numpy() if tsec is not None
+                    else np.zeros(B, np.float32))
+        for c0 in range(0, B, _ck):
+            c1 = min(c0 + _ck, B)
+            vis = per_frame_visible[c0:c1]
+            if args.occlusion:
+                vis = occlusion_refine(mvp[c0:c1], vis)
+            visible = vis.any(dim=0)
+            idx = visible.nonzero().squeeze(1)
+            if args.no_lod:
+                lvl = torch.zeros(len(idx), dtype=torch.long, device=device)
+            else:
+                dist = (centers[idx] - eye[c0:c1].mean(dim=0)).norm(dim=1)
+                lvl = torch.bucketize(dist, lod_dist[1:], right=True)
+            empty = not any(bool((lvl == lv).any()) for lv in range(n_levels))
+            any_real = any_real or not empty
+            if not rec:
+                continue
+            rng, nfaces = _xb_vis_ranges(idx, lvl)
+            roff = sum(len(r) for r in _XB["ranges"])
+            _XB["ranges"].append(rng)
+            ci = len(_XB["chunks"])
+            _XB["chunks"].append([call, b0 + c0, b0 + c1, roff, len(rng),
+                                  int(empty), int(len(idx)), nfaces])
+            _XB["chunk_t"].append(float((VS_FRAME0[0] + c0) * VS_DT))
+            # the sky camera torch uses for these frames: SKY_MVP[:Bc] of
+            # the WHOLE call's mvp (render_window sets SKY_MVP = mvp, and
+            # _post_chain slices it by the CHUNK's batch), inverted with the
+            # chunk's batch shape on the render device -- 45_sky.py:30.
+            sky_m = mvp[:c1 - c0]
+            sky_inv = torch.linalg.inv(sky_m.float()).cpu().numpy()
+            sky_m = sky_m.detach().float().cpu().numpy()
+            for k in range(c1 - c0):
+                r = b0 + c0 + k
+                _XB["row2f"][r] = len(_XB["frames"])
+                _XB["frames"].append(dict(
+                    row=r, call=call, chunk=ci, empty=int(empty),
+                    mvp=mvp_c[c0 + k], eye=eye_c[c0 + k], fwd=fwd_c[c0 + k],
+                    tsec=ts_c[c0 + k], sky_mvp=sky_m[k], sky_inv=sky_inv[k],
+                    tick=int(rows[r].get("tick", -1)) if 0 <= r < len(rows)
+                    else -1,
+                    agent=int(ROW_AGENT[r]), fidx=int(ROW_FIDX[r]),
+                    pad=int(bool(ROW_PAD[r]))))
+        if rec:
+            _XB["calls"].append([b0, B, chunk0, len(_XB["chunks"]) - chunk0,
+                                 len(_XB["draws"]), 0])
+        # playermodel_pass runs only when some inner chunk drew world
+        # geometry (80_render_window.py:3336-3352) -- and only then does
+        # pm_script advance.
+        if any_real:
+            _xb_players(B, b0)
+        if rec:
+            _XB["calls"][-1][5] = len(_XB["draws"]) - _XB["calls"][-1][4]
+            for i in range(B):
+                r = b0 + i
+                fr = _XB["frames"][_XB["row2f"][r]]
+                fr["flash"] = (float(row_flash_alpha(rows[r]))
+                               if 0 <= r < len(rows) else 0.0)
+            _XB["check"]["calls"] += 1
+
+    def _xb_hud(sw, sh):
+        """Per-frame HUD pixels exactly as hud_apply draws them in the
+        session sink (89_hud.py): the same segment builder and the same
+        _hud_draw_segments on a blank frame, read back as the set of
+        painted pixels. Frames the sink does not HUD get none."""
+        col = np.zeros((len(_XB["frames"]), 3), np.uint8)
+        px = []
+        for fi, fr in enumerate(_XB["frames"]):
+            if SESSION is None or not args.session_out or fr["pad"]:
+                px.append(np.zeros((0, 2), np.int32))
+                continue
+            ai, f0 = fr["agent"], fr["fidx"]
+            doc = _hud_doc(ai)
+            if doc is None:
+                px.append(np.zeros((0, 2), np.int32))
+                continue
+            blank = torch.zeros((1, sh, sw, 3), dtype=torch.uint8)
+            if doc.get("scheme") == "ac":
+                segs, color = _hud_ac_rows(doc, f0, 1, sw, sh), HUD_AMBER
+            else:
+                segs, _ab = _hud_cs2_rows(doc.get("rows", []), f0, 1, sw, sh)
+                color = HUD_GREEN
+            painted = _hud_draw_segments(blank, segs,
+                                         torch.full((3,), 255,
+                                                    dtype=torch.uint8))
+            yx = painted[0].any(-1).nonzero().numpy().astype(np.int32)
+            px.append(yx)
+            col[fi] = color.numpy()
+        return px, col
+
+    def _xb_schedule():
+        """90_selftestsb.py:787-800, verbatim."""
+        if SESSION is not None and args.unclamped_session_batches:
+            return [(b, min(args.batch, len(rows) - b))
+                    for b in range(0, len(rows), args.batch)]
+        if SESSION is not None:
+            return [(a0 + o, min(args.batch, n - o))
+                    for (a0, n) in AGENT_SPAN
+                    for o in range(0, n, args.batch)]
+        return [(b, min(args.batch, len(rows) - b))
+                for b in range(0, len(rows), args.batch)]
+
+    def _xb_outputs():
+        """The sinks 90_selftestsb would open, with the exact ffmpeg argv."""
+        if SESSION is not None and not args.benchmark and not args.session_out:
+            raise SystemExit(
+                "REFUSING: --session renders many agents and --out names ONE "
+                "mp4 (90_selftestsb.py:291); pass --session-out DIR.")
+        out = {"png": None}
+        if args.png_dir:
+            out["png"] = {"dir": args.png_dir, "every": int(args.png_every),
+                          "name": ("{dir}/a{agent:02d}/f{fidx:05d}.png"
+                                   if SESSION is not None
+                                   else "{dir}/f{frame:05d}.png")}
+        bench = bool(args.benchmark) or SESSION is not None
+        sw, sh = (globals().get("FSR_OUT_PRE") or (args.width, args.height))
+        if SESSION is not None and args.session_out:
+            import imageio_ffmpeg as _iff
+            agl = SESSION["agents"] if isinstance(SESSION, dict) else SESSION
+            ags = []
+            for ai, a in enumerate(agl):
+                fr = [i for i in range(len(rows))
+                      if ROW_AGENT[i] == ai and not ROW_PAD[i]]
+                path = f"{args.session_out}/{str(a.get('id', ai))}.mp4"
+                ags.append({
+                    "index": ai, "id": str(a.get("id", ai)), "path": path,
+                    "n": len(fr), "rows": [fr[0], fr[-1] + 1] if fr else [0, 0],
+                    "hud_json": a.get("hud_json"),
+                    "argv": [_iff.get_ffmpeg_exe(), "-v", "error", "-y",
+                             "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{sw}x{sh}", "-r", str(args.fps),
+                             "-i", "-", *_encoder_argv([]),
+                             "-pix_fmt", "yuv420p", path]})
+            out.update(kind="session", agents=ags, size=[sw, sh])
+        elif not bench:
+            try:
+                import imageio_ffmpeg as _iff
+                ffbin = _iff.get_ffmpeg_exe()
+            except ImportError:
+                ffbin = "ffmpeg"
+            out.update(kind="single", path=args.out, size=[args.width,
+                                                           args.height],
+                       rows=[0, len(rows)],
+                       argv=[ffbin, "-hide_banner", "-loglevel", "error",
+                             "-y", "-f", "rawvideo", "-pixel_format",
+                             "rgb24", "-video_size",
+                             f"{args.width}x{args.height}",
+                             "-framerate", str(min(args.fps, 60)), "-i", "-",
+                             *_encoder_argv(["-c:v", "libx264", "-preset",
+                                             "fast", "-crf", "18"]),
+                             "-pix_fmt", "yuv420p", args.out])
+        else:
+            out.update(kind="none", size=[sw, sh])
+        return out, sw, sh
+
+    # Names the pass modules read that are DECISIONS (replaced by per-frame
+    # records), per-run report state (not rendering inputs), or exported
+    # through a dedicated section rather than as a raw namespace value.
+    _XB_DECISIONS = {
+        "pm_entities_for_frame": "sched/pm_inst_* (entities placed per frame)",
+        "pm_script": "sched/pm_inst_* pose ids (clip + phase chosen, frame order)",
+        "pm_slot_geom": "static/pm.*.pose_* + sched/pm_inst_i[:,3]",
+        "pm_place_batch": "sched/pm_inst_f (cos, sin, x, y, z) + players.S",
+        "pm_rotate_dirs_batch": "sched/pm_inst_f (cos, sin)",
+        "pm_place": "sched/pm_inst_f (weapons)",
+        "pm_rotate_dirs": "sched/pm_inst_f (weapons)",
+        "pm_weapon_geom": "static/pm.weapon.*.pose_*",
+        "pm_pages": "static/pm.team.*.page*",
+        "pm_weapon_pages": "static/pm.weapon.*.page*",
+        "_pm_load": "players section",
+        "PM_BUNDLES": "players.bundles",
+        "PM_WBUNDLES": "players.bundles (kind weapon)",
+        "row_flash_alpha": "frames/flash",
+        "rows": "frames/* (per-row records)",
+        "VS_FRAME0": "frames/row, sched/calls[:,0]",
+        "frame_print": "report only",
+        "_vm_frame_report": "report only (viewmodel ABSENT line)",
+        "PM_EVENT_COUNT": "report only", "ANIM_DRIVEN": "report only",
+        "PM_ANIM_MOVED": "report only", "PM_CLIPS_NOTE": "report only",
+        "PM_WEAPON_NOTE": "report only", "PM_WEAPON_PX": "report only",
+        "_weather_needs_famside": "report only (prints the weather gap)",
+        "args": "manifest args", "torch": "python module", "device": "CUDA device",
+        "SKY_MVP": "frames/sky_mvp + frames/sky_inv",
+    }
+
+    def _xb_globals(W, reads):
+        """Every namespace key some pass module reads (+ world geometry),
+        serialized; derived values (callables the passes invoke) evaluated
+        with the renderer's own function."""
+        names = set()
+        for r in reads.values():
+            names.update(r["ns"])
+        G = globals()
+        out, derived = {}, {}
+        for n in sorted(names):
+            if n in _XB_DECISIONS:
+                continue
+            if n not in G:
+                out[n] = None            # absent in this run, as in the ns
+                continue
+            v = G[n]
+            if n == "_gt_build_dfg_lut" and G.get("GT_DFG_LUT") is None:
+                derived["GT_DFG_LUT"] = "_gt_build_dfg_lut()"
+                out["GT_DFG_LUT"] = W.tree("static", "GT_DFG_LUT", v())
+                out[n] = {"callable": n, "result": "GT_DFG_LUT"}
+                continue
+            if n == "_sf_fog_cb" and callable(v):
+                try:
+                    res = v()
+                except Exception as e:                      # noqa: BLE001
+                    res = {"error": repr(e)}
+                derived["_sf_fog_cb()"] = "dict, as passes_geom._fx_static reads it"
+                out[n] = {"callable": n, "result": W.tree("static",
+                                                          "_sf_fog_cb", res)}
+                continue
+            if n == "_aoproxy_set_for" and callable(v):
+                out[n] = {"callable": n, "gap": (
+                    "AOPROXY_SET is built by torch from the FIRST CHUNK'S "
+                    "per-pixel wpos; not exportable without rendering"
+                    + ("" if not args.dirocc else " -- AND --dirocc IS ON"))}
+                continue
+            if n in out:
+                continue
+            out[n] = W.tree("static", n, v)
+        return out, derived
+
+    def _xb_world(W):
+        """Static world geometry the (unported) cluster_visibility /
+        lod_select passes and the raster read."""
+        global _XB_FACE0
+        face0, tabs = _xb_level_tables()
+        _XB_FACE0 = face0
+        g = {}
+        for nm, t in tabs.items():
+            g[nm] = W.tree("static", nm, t)
+        del tabs
+        g["LOD_FACE0"] = W.tree("static", "LOD_FACE0",
+                                np.array(face0, np.int64))
+        for nm in ("VS_VPOS_H", "uvs", "uvs2", "vcolor", "VPAINT", "lmattr",
+                   "centers", "radii", "centers_h", "lod_dist",
+                   "level_begin", "level_counts", "n_levels", "CHUNK",
+                   "VS_ON", "UVSTAGE_ON", "VS_DT"):
+            g[nm] = W.tree("static", nm, globals().get(nm))
+        if args.occlusion:
+            for nm in ("vertices_h", "occ_used", "occluder_faces",
+                       "corners_h", "HIZ_H", "HIZ_W"):
+                g[nm] = W.tree("static", nm, globals().get(nm))
+        if UVSTAGE_ON:
+            # render_window:126-147 per chunk on uvs[used]; every op there
+            # is per-vertex, so evaluating it on ALL vertices once and
+            # indexing by `used` is the identical value. foliage_uv_animation
+            # depends on the chunk time and is NOT folded in (gap).
+            _selv = torch.ones(len(uvs), dtype=torch.long, device=device)
+            if args.secondary_uv == "material":
+                _sv = torch.zeros(len(vertices), device=device)
+                for _c in range(3):
+                    _sv[faces0[:, _c]] = face_sec_0
+                _selv = (_sv + 1).long()
+            elif args.secondary_uv != "off":
+                _selv = torch.full((len(uvs),), int(args.secondary_uv),
+                                   dtype=torch.long, device=device)
+            g["UV_SEL_ALL"] = W.tree("static", "UV_SEL_ALL", _selv)
+            g["UV_ATTR_ALL"] = W.tree("static", "UV_ATTR_ALL",
+                                      vsx.secondary_uv(uvs, uvs2, _selv,
+                                                       None))
+        return g
+
+    def _xb_players_static(W):
+        """Per bundle: topology, uv, material of triangle, texture pages
+        (pm_pages / pm_weapon_pages, as passes_players.Mesh uploads them)
+        and the unique pose stack (pose 0 = base)."""
+        out = []
+        for bi, Bd in enumerate(_XB["bundles"]):
+            kind, name = Bd["kind"], Bd["name"]
+            b = PM_BUNDLES[name] if kind == "team" else PM_WBUNDLES[name]
+            tag = f"pm.{kind}.{name}"
+            pages = []
+            for mi in range(len(b["materials"])):
+                pg = (pm_pages(name, mi) if kind == "team"
+                      else pm_weapon_pages(name, mi))
+                pages.append(W.tree("static", f"{tag}.page{mi}", pg))
+            P = Bd["poses"]
+            poses = {}
+            for w, what in enumerate(("pos", "nrm", "tan")):
+                poses[what] = W.put("static", f"{tag}.pose_{what}",
+                                    np.stack([p[w] for p in P]))
+            out.append({
+                "kind": kind, "name": name,
+                "nv": int(P[0][0].shape[0]),
+                "ntri": int(b["tri"].shape[0]),
+                "nmat": len(b["materials"]),
+                "n_poses": len(P),
+                "tri": W.put("static", f"{tag}.tri", b["tri"]),
+                "uv": W.put("static", f"{tag}.uv", b["uv"]),
+                "mat_of_tri": W.put("static", f"{tag}.mat_of_tri",
+                                    b["mat_of_tri"]),
+                "pages": pages, "poses": poses,
+                "pose0": ("bind (bundle pos/nrm/tan)" if kind == "team"
+                          else "zeros (no socket pose)")})
+        return out
+
+    def _xb_pass_table(reads):
+        """VK_PASSES in pipeline order, the module that fills each entry, and
+        the formula inputs (ns keys + args) it reads."""
+        owner = {}
+        for mod, r in reads.items():
+            for p in r["passes"]:
+                owner.setdefault(p, mod)
+        out = []
+        for name in VK_PASSES:
+            mod = owner.get(name)
+            ent = {"name": name, "module": mod,
+                   "status": "ported" if mod else "unported"}
+            if mod:
+                ent["reads_ns"] = reads[mod]["ns"]
+                ent["reads_args"] = reads[mod]["args"]
+            out.append(ent)
+        return out
+
+    def _xb_push_constants(reads):
+        """Push-constant values that are pure functions of run constants,
+        computed with the pass modules' own formulas (python double, then
+        float32 at the pack). Everything else is given by its formula
+        inputs (globals + args) under passes[i].reads_*."""
+        pc = {}
+        if globals().get("SKY_CUBE") is not None:
+            th = float(getattr(args, "sky_cube_zrot", 115.0) or 115.0) \
+                * 3.141592653589793 / 180.0
+            pc["sky_pass"] = {
+                "layout": "<IIIifffII B,H,W,N,cos,sin,SKY_LEVEL,write_aov,tb1",
+                "N": int(SKY_CUBE.shape[1]),
+                "cos": float(np.float32(math.cos(th))),
+                "sin": float(np.float32(math.sin(th))),
+                "SKY_LEVEL": float(np.float32(float(SKY_LEVEL))),
+                "tb1": 1 if args.lod_per_frame else 0,
+                "note": "inverse = frames/sky_inv (torch's own CUDA inverse "
+                        "of SKY_MVP[:Bc]); passes_geom expands it over B"}
+        if args.playermodels:
+            def v3(x):
+                return [float(t) for t in np.asarray(
+                    _xb.to_np(x), np.float32).reshape(-1)[:3]]
+            VOL = globals().get("VOL")
+            pc["playermodels.vm_gt_shade"] = {
+                "layout": "<4f4f4f4f6i sun_dir,0 SUN_COLOR,0 SUN_AMBIENT,0 "
+                          "VOL_LO,VOL_INV N,quality,has_vol,D,H,W",
+                "sun_dir": v3(sun_dir), "SUN_COLOR": v3(SUN_COLOR),
+                "SUN_AMBIENT": v3(SUN_AMBIENT),
+                "VOL_LO": (v3(VOL_LO) if VOL is not None else [0.0] * 3),
+                "VOL_INV": (float(np.float32(VOL_INV)) if VOL is not None
+                            else 0.0),
+                "quality": int(args.shader_quality),
+                "has_vol": int(VOL is not None),
+                "vol_dhw": ([int(s) for s in VOL.shape[2:5]]
+                            if VOL is not None else [0, 0, 0])}
+        return pc
+
+    def _xb_run():
+        t_start = time.time()
+        root = args.export_bundle
+        if os.path.exists(os.path.join(root, "manifest.json")):
+            raise SystemExit(f"REFUSED: --export-bundle {root} already holds "
+                             f"a bundle; give an empty directory")
+        print(f"EXPORT BUNDLE -> {root}", flush=True)
+        W = _xb.BundleWriter(root)
+        reads = _xb.all_pass_reads()
+        outputs, sw, sh = _xb_outputs()
+        world = _xb_world(W)
+        t_static = time.time()
+
+        # ---- the walk: warm-up call (state only), then the schedule ----
+        warm = min(args.batch, len(rows))
+        sched = _xb_schedule()
+        WARMING_UP[0] = True
+        _XB["record"], _XB["call"] = False, -1
+        _xb_window(mvps[:warm], eyes[:warm], FWD[:warm], TIME_S[:warm])
+        WARMING_UP[0] = False
+        _XB["record"] = True
+        for index, (begin, bsz) in enumerate(sched):
+            VS_FRAME0[0] = begin
+            _XB["call"] = index
+            _xb_window(mvps[begin:begin + bsz], eyes[begin:begin + bsz],
+                       FWD[begin:begin + bsz], TIME_S[begin:begin + bsz])
+        t_walk = time.time()
+
+        G, derived = _xb_globals(W, reads)
+        G.update(world)
+        players = {"S": float(np.float32(S)),
+                   "bundles": _xb_players_static(W),
+                   "draw_order": "per call: teams sorted by name, then "
+                                 "weapons sorted by name (75_playermodel.py)",
+                   "formula": "29_part.py:455-483 in float32, no FMA: "
+                              "r0=a2*s+a0*c; r2=a2*c-a0*s; pos=((r0+y)*S, "
+                              "(a1+z)*S, (r2+x)*S); nrm/tan=(r0,a1,r2) on the "
+                              "pose's nrm/tan; slots without an instance = 0"}
+
+        # ---- frames/ ----
+        Fr = _XB["frames"]
+        F = len(Fr)
+        hud_px, hud_col = _xb_hud(sw, sh)
+        ib = np.zeros(F, np.int64)
+        ic = np.zeros(F, np.int64)
+        inst_i = np.array(_XB["inst_i"], np.int64).reshape(-1, 6)
+        if len(inst_i):
+            order = np.argsort(inst_i[:, 0], kind="stable")
+            inst_i = inst_i[order]
+            inst_f = np.array(_XB["inst_f"], np.float32).reshape(-1, 5)[order]
+            cnt = np.bincount(inst_i[:, 0], minlength=F)
+            ic[:] = cnt
+            ib[1:] = np.cumsum(cnt)[:-1]
+        else:
+            inst_f = np.zeros((0, 5), np.float32)
+        hb = np.zeros(F, np.int64)
+        hc = np.array([len(p) for p in hud_px], np.int64)
+        if F:
+            hb[1:] = np.cumsum(hc)[:-1]
+        stackf = lambda k, dt: np.array([fr[k] for fr in Fr], dt)  # noqa: E731
+        fdesc = {}
+        for k, dt, note in (
+                ("row", np.int64, "absolute row (camera pose) index"),
+                ("tick", np.int64, "demo tick of the row"),
+                ("call", np.int64, "render_window call (sched/calls)"),
+                ("chunk", np.int64, "inner world chunk (sched/chunks)"),
+                ("empty", np.uint8, "1 = chunk sees ZERO world faces: torch "
+                                    "emits a BLACK uint8 frame (no sky, no "
+                                    "post chain) and +inf depth"),
+                ("agent", np.int64, "session agent (0 single)"),
+                ("fidx", np.int64, "frame index within the agent's video"),
+                ("pad", np.uint8, "padding row (rendered, never written)"),
+                ("mvp", np.float32, "(4,4) clip = mvp @ [p,1]"),
+                ("eye", np.float32, "(3,) metres"),
+                ("fwd", np.float32, "(3,)"),
+                ("tsec", np.float32, "TIME_S row"),
+                ("sky_mvp", np.float32, "SKY_MVP row torch's sky uses "
+                                        "(quirk: SKY_MVP[:Bc] of the call)"),
+                ("sky_inv", np.float32, "torch.linalg.inv of it, computed "
+                                        "on the render device with the "
+                                        "chunk's batch shape"),
+                ("flash", np.float32, "flashbang whiteout alpha "
+                                      "(row_flash_alpha), 0 = none")):
+            fdesc[k] = {"array": W.put("frames", k, stackf(k, dt)),
+                        "note": note}
+        for k, a, note in (
+                ("pm_inst_begin", ib, "first sched/pm_inst_* row"),
+                ("pm_inst_count", ic, "player instances this frame"),
+                ("hud_px_begin", hb, "first sched/hud_px row"),
+                ("hud_px_count", hc, "HUD pixels this frame"),
+                ("hud_color", hud_col, "(3,) uint8 HUD colour")):
+            fdesc[k] = {"array": W.put("frames", k, a), "note": note}
+
+        # ---- sched/ ----
+        rngs = (np.concatenate(_XB["ranges"]) if _XB["ranges"]
+                else np.zeros((0, 2), np.int64))
+        sdesc = {
+            "calls": {"array": W.put("sched", "calls", np.array(
+                _XB["calls"], np.int64).reshape(-1, 6)),
+                "cols": ["row_begin", "n", "chunk_begin", "chunk_count",
+                         "draw_begin", "draw_count"]},
+            "chunks": {"array": W.put("sched", "chunks", np.array(
+                _XB["chunks"], np.int64).reshape(-1, 8)),
+                "cols": ["call", "row0", "row1", "range_begin", "range_count",
+                         "empty", "n_visible_clusters", "n_faces"]},
+            "chunk_t": {"array": W.put("sched", "chunk_t", np.array(
+                _XB["chunk_t"], np.float64), keep_f64=True),
+                "note": "(VS_FRAME0+c0)*VS_DT: vertex_stage / foliage-uv time"},
+            "vis_ranges": {"array": W.put("sched", "vis_ranges", rngs),
+                           "cols": ["face_begin", "face_count"],
+                           "note": "into static/LOD_* (global face rows); "
+                                   "concatenated in order = render_window's "
+                                   "sub_faces"},
+            "pm_draws": {"array": W.put("sched", "pm_draws", np.array(
+                _XB["draws"], np.int64).reshape(-1, 4)),
+                "cols": ["call", "kind(0 team,1 weapon)", "bundle", "nslots"]},
+            "pm_inst_i": {"array": W.put("sched", "pm_inst_i", inst_i),
+                          "cols": ["frame", "draw", "slot", "pose", "ent_j",
+                                   "team(0 ct,1 t,-1)"]},
+            "pm_inst_f": {"array": W.put("sched", "pm_inst_f", inst_f),
+                          "cols": ["cos", "sin", "x", "y", "z"]},
+            "hud_px": {"array": W.put("sched", "hud_px", np.concatenate(
+                hud_px) if hud_px else np.zeros((0, 2), np.int32)),
+                "cols": ["y", "x"], "note": "display orientation, painted "
+                "with frames/hud_color AFTER the frame leaves the "
+                "renderer (session sink, before the mux)"},
+        }
+        gaps = []
+        if VS_ON:
+            gaps.append("VS_ON: vertex_stage(t) moves VS_VPOS per chunk; "
+                        "positions are NOT exported (static/VS_VPOS_H is "
+                        "bind). Port vertex_stage or extend the bundle.")
+        if UVSTAGE_ON and args.foliage_uv_animation:
+            gaps.append("--foliage-uv-animation: per-chunk uv scroll not "
+                        "folded into UV_ATTR_ALL")
+        if args.dirocc and globals().get("AOPROXY_SET") is None:
+            gaps.append("--dirocc: AOPROXY_SET needs the first chunk's wpos")
+        if args.viewmodel:
+            gaps.append("--viewmodel: viewmodel pass decisions not exported")
+        if args.decal_project == "on" or args.sprite_particles == "on":
+            gaps.append("decal/sprite layers: per-chunk CPU inputs not "
+                        "exported")
+        manifest = {
+            "schema": _xb.SCHEMA,
+            "generator": "src/counter_strike_render/stages/82_vk_export.py",
+            "dims": {"width": int(args.width), "height": int(args.height),
+                     "H": int(H), "W": int(globals()["W"]),
+                     "out_width": int(sw), "out_height": int(sh),
+                     "supersample": int(args.supersample)},
+            "fps": args.fps,
+            "frames": {"count": F, "arrays": fdesc},
+            "schedule": {
+                "batch": int(args.batch),
+                "inner_chunk": 1 if args.lod_per_frame else int(CHUNK),
+                "lod_per_frame": bool(args.lod_per_frame),
+                "warmup": {"rows": [0, warm], "replayed_for_state": True,
+                           "recorded": False},
+                "calls": len(_XB["calls"]), "chunks": len(_XB["chunks"]),
+                "tables": sdesc},
+            "outputs": outputs,
+            "args": _xb.args_json(args),
+            "globals": G,
+            "derived": derived,
+            "decisions": _XB_DECISIONS,
+            "world": {"n_levels": int(n_levels), "LOD_FACE0": _XB_FACE0,
+                      "notes": [
+                          "render_window compacts each chunk's faces with "
+                          "torch.unique(return_inverse) before the raster; "
+                          "triangle order and vertex values are unchanged, "
+                          "so a raster over global vertex ids gives the "
+                          "same (u, v, z/w, tri_id+1).",
+                          "uv_attr = uvs[used] (UVSTAGE_ON false) or "
+                          "UV_ATTR_ALL[used]."]},
+            "players": players,
+            "hud": {"drawn": SESSION is not None and bool(args.session_out),
+                    "how": "pixels listed in sched/hud_px are set to "
+                           "hud_color (89_hud.py _hud_draw_segments)"},
+            "quirks": [
+                "sky: torch draws chunk frame k with SKY_MVP[k] of the "
+                "whole call (render_window sets SKY_MVP = call mvp; "
+                "_post_chain slices [:Bc]); under --lod-per-frame every "
+                "frame's sky uses the call's FIRST camera. frames/sky_* "
+                "carry the matrix and inverse torch uses.",
+                "empty-view chunk: black frame, +inf depth for the "
+                "playermodel pass; if EVERY chunk of a call is empty the "
+                "playermodel pass is skipped and pm_script does not "
+                "advance (already reflected in the records).",
+                "warm-up: 90_selftestsb renders rows [0, batch) once before "
+                "the schedule; pm_script state advances there too. The "
+                "records include that effect; the frames are not output."],
+            "passes": _xb_pass_table(reads),
+            "push_constants": _xb_push_constants(reads),
+            "pass_reads": reads,
+            "gaps": gaps,
+            "selfcheck": {"players_bitexact": dict(_XB["check"])},
+        }
+        miss = _xb.check_keys(manifest, reads)
+        manifest["missing_keys"] = miss
+        W.write_manifest(manifest)
+        t_end = time.time()
+        print(f"EXPORT BUNDLE wrote {root}: {F} frames, "
+              f"{len(_XB['calls'])} calls, {len(_XB['chunks'])} chunks, "
+              f"{len(rngs)} vis ranges, {len(inst_i)} player instances, "
+              f"{sum(len(b['poses']) for b in _XB['bundles'])} unique poses, "
+              f"{len(W.table)} arrays, {W.nbytes / 2**20:.1f} MiB; "
+              f"world static {t_static - t_start:.1f}s, walk "
+              f"{t_walk - t_static:.1f}s, write {t_end - t_walk:.1f}s; "
+              f"player check {_XB['check']}; missing keys {miss or 'none'}",
+              flush=True)
+        if _XB["check"]["mismatch"]:
+            raise SystemExit("EXPORT BUNDLE: player records do not "
+                             "reproduce torch's placement bit-exactly")
+
+    import hashlib                                     # noqa: E402
+    _xb_run()
+    raise SystemExit(0)
