@@ -11,8 +11,8 @@ the kernels and the Python integration can be built in parallel.
    `(u, v, z/w, triangle_id + 1)`, all zero where no triangle covers the pixel.
    - Barycentrics: `p = u*v0 + v*v1 + (1-u-v)*v2` (nvdiffrast convention — verify
      empirically against nvdiffrast, do not assume).
-   - Row 0 is NDC y = -1 (nvdiffrast is bottom-up; the torch renderer flips at
-     `S/40_post_chain.py:851`). Pixel centres at `(i+0.5)/W*2-1`.
+   - Row 0 is NDC y = -1 (nvdiffrast is bottom-up; the torch renderer flips in
+     `_post_chain`, `S/40_post_chain.py` ~:877). Pixel centres at `(i+0.5)/W*2-1`.
    - Clip-space input is OpenGL style (z in [-w, w]); nearest fragment wins.
    - Triangle ids index the triangle buffer passed to that call.
 2. **Every later pass is a compute kernel over flat SSBOs** (std430, tightly packed,
@@ -34,7 +34,7 @@ src/vk_render/
   tests/                    # pytest; GPU tests skip when no Vulkan device
 ```
 
-## Python API (`import vkr`)
+## Python API (`import vkr`; `stages/81_vk_backend.py` puts `src/vk_render` on `sys.path`)
 ```python
 ctx = vkr.Context(device_index=0)            # picks physical device by index among NVIDIA GPUs
 b   = ctx.buffer(np_or_torch_array)          # upload; dtype/shape remembered
@@ -61,10 +61,21 @@ table. Final-frame gates: PSNR >= 45 dB, <= 0.5% pixels any channel |d| > 4/255,
 no connected region > 64 px with |d| > 16/255.
 
 ## AOV dumps from the torch backend
-`gpu_render.py ... --aov-dump DIR [--aov-frames A:B]` (default off; must not change any
-output) writes `DIR/chunk{c:04d}.npz` with named intermediates of `render_window`
-(e.g. `rast_o`, `uv_o`, `alb`, `baked`, `direct`, `csm`, `dirocc`, `composed`, `out_u8`)
-plus the globals each kernel needs. Names are listed in `vk_render/AOVS.md`.
+`gpu_render.py ... --aov-dump DIR [--aov-frames A:B]` (default off; output-identical when
+on) writes `DIR/chunk{c:04d}.npz` (125 named intermediates of `render_window`, e.g.
+`rast_o`, `uv_o`, `alb`, `baked`, `direct`, `csm`, `dirocc`, `composed`,
+`post_encode_u8`, `post_blur_u8`) plus `DIR/globals.npz`. Authoritative list:
+`vk_render/AOVS.md`. Reference dump (Inferno, p0_ego, frames 0–7):
+`ws-2:~/tardigrade-render/aov/inferno_p0_ego/`.
+
+Findings that change what "parity" means (measured on that dump):
+- `composed = gt_rgb + sun_spec * SUN_COLOR` — the fitted sun specular is still added
+  under `--gt-lighting` despite the comment saying it is skipped.
+- Final encode truncates (`(x*255).to(uint8)`), it does not round.
+- `vk_render_window` must return what `render_window` returns: CUDA `torch.uint8`
+  `(B, H, W, 3)`, top row first, after playermodels and b3 blur.
+- Pass registry: `VK_PASSES` in `stages/81_vk_backend.py`, each pass `fn(st)` reading and
+  writing a per-batch dict keyed by AOV names; the last pass sets `st["frame"]`.
 
 ## ws-2 conventions (`ssh user@ws-2.tailnet.dashcrystal.com`)
 - Shared, read-only: `~/tardigrade-render/.venv` (py3.12, torch 2.14 cu130, nvdiffrast),
