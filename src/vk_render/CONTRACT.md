@@ -110,12 +110,24 @@ Rule: anything the Python pass modules compute per frame on the CPU is either ex
 here or ported to C++ with a parity test against the Python value.
 
 #### Bundle v1 as implemented (`--export-bundle DIR`, stages/82_vk_export.py)
-`gpu_render.py <render argv> --export-bundle DIR` runs setup, then the REAL torch
+`gpu_render.py <render argv> --export-bundle DIR` runs setup AND `90_selftests`
+(stage 82 sits after it in ORDER, just before `90_selftestsb`), then the REAL torch
 warm-up render (rows `[0, batch)`, discarded as in a real run: it advances `pm_script`
-and builds lazily-made globals such as `AOPROXY_SET`), then walks the batch schedule
+and builds lazily-made globals), then walks the batch schedule
 of 90_selftestsb (session agent clamping, `--lod-per-frame` inner chunks) calling the
 same decision code in the same order, writes the bundle and exits 0. Without the flag
 nothing in stage 82 executes. Reader: `export_bundle.load_bundle(dir)`.
+Two facts the exporter must reproduce (both were bundle bugs, fixed in vk-phase6):
+- `AOPROXY_SET` (dirocc's proxy set) is cached by the FIRST `_aoproxy_set_for` call,
+  which in torch is `cs2filt_reachability_selftest` (13_part.py:123, run by
+  90_selftests) on its SYNTHETIC scene -- not the warm-up render. A torch quirk,
+  reproduced as-is; exporting before 90_selftests gave a different set (dirocc ~50 %
+  of pixels off).
+- Pass modules can ADD registry entries at `register()` time (passes_surf: `sfam`
+  after `weather`). They declare it as a module-level `INSERT_AFTER = {...}` literal;
+  the exporter applies it (`export_bundle.pipeline_order`) because under
+  `--backend torch` no `register()` runs. vkr_render refuses a manifest with
+  `weather` but no `sfam`.
 Addition to the layout above: a third group `sched/` holds the ragged tables.
 - `frames/` (leading dim F = rendered rows, schedule order): `row tick call chunk
   empty agent fidx pad mvp eye fwd tsec sky_mvp sky_inv flash pm_inst_begin

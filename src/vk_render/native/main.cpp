@@ -1,4 +1,4 @@
-// vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR] [--png-dir DIR]
+// vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR] [--png-dir DIR] [--png-every N]
 //            [--out PATH] [--slots N] [--no-video] [--stats-json PATH] [--repeat K]
 //
 // The native per-frame driver (CONTRACT.md "Native driver"): reads a scene
@@ -73,7 +73,7 @@ struct Stats {
 static void usage() {
     fprintf(stderr,
             "usage: vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR]\n"
-            "                  [--png-dir DIR] [--out PATH] [--slots N] [--no-video]\n"
+            "                  [--png-dir DIR] [--png-every N] [--out PATH] [--slots N] [--no-video]\n"
             "                  [--stats-json PATH] [--repeat K]\n");
 }
 
@@ -144,7 +144,7 @@ static void write_aov(const std::string& dir, BatchRec& br, Bundle&) {
 int main(int argc, char** argv) {
     if (argc < 2) { usage(); return 2; }
     std::string bdir = argv[1], aov_dir, png_dir, out_override, out_dir, stats_path;
-    int device = 0, fa = -1, fb = -1, slots = 2, repeat = 1;
+    int device = 0, fa = -1, fb = -1, slots = 2, repeat = 1, png_every = 1;
     bool no_video = false;
     if (const char* e = getenv("VKR_DEVICE")) device = atoi(e);
     for (int i = 2; i < argc; i++) {
@@ -162,6 +162,7 @@ int main(int argc, char** argv) {
             if (c + 1 < s.size()) fb = std::stoi(s.substr(c + 1));
         } else if (a == "--aov-dump") aov_dir = next();
         else if (a == "--png-dir") png_dir = next();
+        else if (a == "--png-every") png_every = std::max(1, std::stoi(next()));
         else if (a == "--out") out_override = next();
         else if (a == "--out-dir") out_dir = next();
         else if (a == "--slots") slots = std::max(1, std::stoi(next()));
@@ -281,7 +282,12 @@ int main(int argc, char** argv) {
                 int sink = -1;
                 if (!pad) for (size_t i = 0; i < bundle.sinks.size() && i < sinks.size(); i++)
                     if (bundle.sinks[i].agent == agent) sink = (int)i;
-                if (!pad || !png_dir.empty()) writer.push(pad ? -1 : sink, f, std::move(rgb));
+                // --png-every N: like gpu_render's, keyed by the agent's frame index
+                // (frames/fidx), so the PNGs pair 1:1 with a torch --png-every run
+                bool want_png = !png_dir.empty() && (png_every <= 1 ||
+                    (!pad && bundle.frame_val<int32_t>("fidx", f) % png_every == 0));
+                bool to_sink = !pad && sink >= 0;
+                if (to_sink || want_png) writer.push(to_sink ? sink : -1, f, std::move(rgb), want_png);
                 frames_done++;
             }
             if (opt.aov) write_aov(aov_dir, br, bundle);

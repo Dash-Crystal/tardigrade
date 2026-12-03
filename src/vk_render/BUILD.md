@@ -65,7 +65,8 @@ ms/frame (playermodels' vertex placement 0.31 of it) and there is no mid-batch
 host sync (the Python passes' per-frame host decisions run on the device, see
 CONTRACT.md).
 
-Parity (AOPROXY_SET patched to torch's, see the bundle note below):
+Parity (bundles re-exported with the vk-phase6 exporter: AOPROXY_SET as torch has it,
+`sfam` in the pass list; no manifest patching):
 - vs the Python-driven Vulkan passes (`VKR_CHECK_SAVE` of `--vk-check` runs of the
   same windows, `tools/native_vs_pyvk.py`): `inferno_p0_ego_prod` 8 frames, **83/83
   AOVs bit-identical** (rast_*, alb, nrm, fam_pix, dirocc, baked, csm, gt_rgb,
@@ -74,16 +75,13 @@ Parity (AOPROXY_SET patched to torch's, see the bundle note below):
   81/83 identical, the 2 others are pre/post_blur_u8 because that bundle was
   exported without `--playermodels` while the check run drew players
   (post_encode_u8 identical).
-- vs torch (`aov/inferno_p0_ego_prod`): rast_o/k/b, dirocc bit-exact;
-  post_blur_u8 PSNR 100-102 dB (3-20 px of 1 code per pair of frames); alb /
-  composed differ only by torch's float64 weather (RIPPLE) residual.
-
-Bundle note: the v1 exporter's `globals.AOPROXY_SET` differs from the set torch's
-render uses (bundles inferno_p0_ego_prod and surf_fam: torch's dumps hold the sphere
-at (1.0096, -0.0474, 5.6697) r² 0.86 in both windows; the bundles hold other
-centres) -- with the bundle as written dirocc differs on ~50 % of pixels (max 0.02),
-frame gate still PASS. And the manifest `passes` list lacks `sfam` (vkr_render
-inserts it after `weather`, as passes_surf.register does).
+- vs torch: rast_o/k/b, dirocc_occ_rt, dirocc bit-exact; post_blur_u8 max 1 code
+  (69 of 12.4M values over 8 frames); alb / composed differ only by torch's float64
+  weather (RIPPLE) residual.
+- WITH weapons (`--content-root`, `tools/native_prodw_check.py` vs
+  `aov/inferno_p0_<v>_prodw`): 32/32 frames pass, PSNR 95.1-103.1 dB, 0 px > 4/255;
+  weapon pixels ego 3047 (100 % exact), gow 27100 (99.97 %), sm64 43570 (99.99 %),
+  ac 19660 (99.995 %), max |d| 1.
 
 ### Shaders
 CMake globs every top-level `shaders/*.comp|*.vert|*.frag` plus `core/shaders/*.comp`
