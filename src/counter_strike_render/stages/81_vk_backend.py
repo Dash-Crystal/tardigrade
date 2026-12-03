@@ -245,6 +245,7 @@ if args.backend == "vulkan":
             f"REFUSED: --backend vulkan needs the `vkr` module, and "
             f"`import vkr` failed ({_e}). Build it as described in "
             f"src/vk_render/BUILD.md (searched {_vk_src}).")
+    __import__("passes_players").register(VK_PASSES, globals())  # playermodels
 
     def _vk_missing():
         return [k for k, v in VK_PASSES.items() if v is None]

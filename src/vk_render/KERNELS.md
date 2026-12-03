@@ -881,3 +881,50 @@ frame under these flags.
    2. norm reduction order
    3. `alb**2.2` pow
    4. the tensor/scalar division fast path
+
+## Playermodel pass (`passes_players.py`, VK_PASSES["playermodels"])
+
+Ports `playermodel_pass` (stages/75_playermodel.py:3-390) + the flashbang
+whiteout (80_render_window.py:3280-3299); output = render_window's frame at
+`pre_blur_u8`. The CPU side (entities, `pm_script` clip choice, skinning and
+the pose cache, placement, weapon socket, page sets) is the torch code itself,
+called from the shared namespace. Per mesh (team bundle, then weapon
+bundle) the GPU runs pm_clip → `ctx.rasterize` → pm_resolve → vm_gt_shade;
+pm_composite runs once per batch. State keys: in `post_encode_u8` (or
+`frame`) and `zfc`; out `pre_blur_u8` (vkr.Buffer). Weapons use the same
+mesh path and are **UNVALIDATED** (no weapon bundles on ws-2). `--viewmodel`
+and `--supersample > 1` are refused; the FSR bilinear layer resize is
+implemented but unvalidated (production renders at 960x540 = output size).
+
+| kernel | torch source | notes |
+|---|---|---|
+| `pm_clip` | 75:150-151 `einsum("bij,bnj->bni", mvp, [posw,1])` | sequential FMA over j; **bit-exact** vs cuBLAS on all dumps |
+| `pm_resolve` | 75:153-175, 184-197 (+ weapon 248-280); `_frag_depth` 13_part.py:221 | depth test vs world/previous zbuf (in place), interpolate (uv from `uv[v % nv]`, per-frame pos/nrm/tan), view, material, per-slot px counts (atomics) |
+| `vm_gt_shade` | 65_weapon.py:337-460 + vm_sample 68_legs.py:523, octa decode passes/weapon.py:149, tangent frame :188, gt_direct 50_lighting_csm.py:593 (atten 1), sample_volume 04_part.py:30 | all materials of a mesh in one dispatch through a page table; pages are torch's own float pages |
+| `pm_composite` | 75:78, 304-328, 390; whiteout 80:3280-3290 | flip, `world*INV255*(1-a) + clamp(img)*a`, truncate; bit-exact |
+
+Helpers: `common/pm_vec.glsl` (norm/normalize/cross in torch op order),
+reuses `common/ggx.glsl` (`gt_direct_t`, `dot3_t`) and `common/fmath.glsl`.
+
+**Measured (ws-2 GPU 1, `tests/test_val_players.py` on
+`aov/players_<view>/`, `tools/pm_check.py` in-process on the production
+window, 8 frames per view).** Isolated, on torch inputs: pm_clip 0 diff;
+raster id mismatch 5-31 px of 80-140k covered px (t), 1-8 px of ~130 (ct,
+far sub-pixel), coverage diff 0-1 px; pm_resolve keep/material/px counts
+identical, attributes max 3.8e-6 (wpos, metres); vm_gt_shade max |d| 9.5e-6
+(linear rgb), 75-87 % bit-exact; pm_composite 0 px differ. Whole pass
+against the production dumps' `pre_blur_u8`:
+
+| view | player px (torch) | coverage IoU | player-px PSNR | px \|d\|>4 (of player px) | frame gate |
+|---|---|---|---|---|---|
+| ego | 269,255 | 1.000000 | 68.3 dB | 0.0056 % | PASS |
+| gow | 508,734 | 0.999988 | 56.3 dB | 0.0031 % | PASS |
+| sm64 | 346,292 | 0.999997 | 55.8 dB | 0.0038 % | PASS |
+| ac | 363,870 | 0.999997 | 55.7 dB | 0.0016 % | PASS |
+
+The >4 pixels (a handful per frame, up to 235 codes) are raster id flips on
+z-ties / frustum-crossing edges (BUILD.md residual); off those, pixels are
+±1 code. GPU time 0.10-0.11 ms per frame (B = 2; pm_clip 0.006, raster
+0.05+0.013, pm_resolve 0.014, vm_gt_shade 0.012, pm_composite 0.003 ms
+per frame); wall 3.3 ms/frame including the unchanged CPU side, uploads and
+the readback of the px counts.

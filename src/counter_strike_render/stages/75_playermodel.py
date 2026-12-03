@@ -77,6 +77,10 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
 
     out = world_rgb.float() / 255.0
     zbuf = world_zfc.clone()
+    if AOV_ON:
+        # playermodel AOVs (src/vk_render/AOVS.md "Playermodel pass")
+        _aov("pm_world_u8", world_rgb, geo=True, scope=None)
+        _aov("pm_world_zfc", world_zfc, geo=True, scope=None)
     acc_rgb = torch.zeros(B, H, W, 3, device=device)
     acc_a = torch.zeros(B, H, W, device=device)
     # PER ENTITY, not per team. "4 of 6 drew" taken from the team's total
@@ -150,6 +154,12 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
         hom = torch.cat([posw, torch.ones_like(posw[..., :1])], dim=-1)
         clip = torch.einsum("bij,bnj->bni", mvp.float(), hom).contiguous()
         rast, _db = dr.rasterize(ctx, clip, tri, (H, W))
+        if AOV_ON:
+            for _an, _av in (("posw", posw), ("nrmw", nrmw), ("tanw", tanw),
+                             ("tri", tri), ("clip", clip), ("rast", rast),
+                             ("zin", zbuf)):
+                _aov(f"pm_{_an}_{team}", _av, geo=True, scope=None)
+            _aov(f"pm_nslots_{team}", nslots, geo=True, scope=None)
         covered = rast[..., 3] > 0
         if not bool(covered.any()):
             continue
@@ -179,8 +189,18 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
                 continue
             rgb, a, _k = vm_gt_shade(uvp, nrmp, tanp, view, mk,
                                      tex=pm_pages(team, mi), wpos=wposp)
+            if AOV_ON:
+                for _sl, _pg in pm_pages(team, mi).items():
+                    _aov(f"pm_page_{team}_{mi}_{_sl}", _pg, geo=True,
+                         scope=None)
             acc_rgb = torch.where(mk.unsqueeze(-1), rgb, acc_rgb)
             acc_a = torch.where(mk, a, acc_a)
+        if AOV_ON:
+            for _an, _av in (("keep", keep), ("matpix", matpix),
+                             ("uvp", uvp), ("wposp", wposp), ("nrmp", nrmp),
+                             ("tanp", tanp), ("view", view),
+                             ("acc_rgb", acc_rgb), ("acc_a", acc_a)):
+                _aov(f"pm_{_an}_{team}", _av, geo=True, scope=None)
         zbuf = torch.where(keep, zfc, zbuf)
         # slot id from the triangle id: the topology is the mesh repeated
         # nslots times, so triangle t belongs to slot t // ntri1.
@@ -198,6 +218,8 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
         for i in range(B):
             for k, (j, _e) in enumerate(sel[i]):
                 ent_px[i][j] = int(_cnt[i][k])
+        if AOV_ON:
+            _aov(f"pm_cnt_{team}", torch.tensor(_cnt), geo=True, scope=None)
 
     # ---- THE WEAPON IN THE HAND -------------------------------------
     # A SECOND MESH ON THE SAME DEPTH BUFFER, not a second pass with its
@@ -293,6 +315,14 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
         ANIM_DRIVEN["playermodel"] = ",".join(
             f"{k}:{v}" for k, v in sorted(PM_EVENT_COUNT.items(),
                                           key=lambda kv: -kv[1]))
+    if AOV_ON:
+        _aov("pm_acc_rgb", acc_rgb, geo=True, scope=None)
+        _aov("pm_acc_a", acc_a, geo=True, scope=None)
+        _aov("pm_zbuf", zbuf, geo=True, scope=None)
+        if VOL is not None:
+            _aov("pm_vol", VOL, geo=True, scope=None)
+            _aov("pm_vol_lo", VOL_LO, geo=True, scope=None)
+            _aov("pm_vol_inv", float(VOL_INV), geo=True, scope=None)
     if float(acc_a.sum()) == 0.0:
         for i in range(B):
             frame_print(f"PLAYERMODELS f{b0 + i:06d} tick {ticks[i]} ABSENT: "
@@ -326,6 +356,9 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
             mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
     before = out
     out = out * (1.0 - al) + img.clamp(0.0, 1.0) * al
+    if AOV_ON:
+        _aov("pm_out_u8", (out.clamp(0, 1) * 255).to(torch.uint8), geo=True,
+             scope=None)
     _ts.observe("playermodels.composite", out, before=before, mask=(al > 0),
                 reference="world depth test against zfc_o; "
                           + ("SKINNED per-entity clip pose"

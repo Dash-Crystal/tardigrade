@@ -1,0 +1,102 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+// pm_composite.comp -- the playermodel layer over the world frame, then the
+// flashbang whiteout; output = render_window's frame at `pre_blur_u8`.
+//
+// Ports stages/75_playermodel.py:78 and :304-328, :390:
+//   out = world_rgb.float() / 255.0
+//   img = acc_rgb.flip(1); al = acc_a.flip(1)[..., None]     (raster is
+//         bottom-up; the frame is top-down)
+//   [FSR: img, al = F.interpolate(..., bilinear, align_corners=False)]
+//   out = out * (1 - al) + img.clamp(0, 1) * al
+//   frame = (out.clamp(0, 1) * 255).to(uint8)               (truncation)
+// and the flashbang whiteout stages/80_render_window.py:3280-3290:
+//   f = frame.float(); frame = (f + (255 - f) * a).clamp(0, 255).to(uint8)
+// When no pixel of the batch drew (acc_a.sum() == 0, :296), torch returns
+// world_rgb untouched: any_pm = 0 reproduces that.
+// `x / 255.0` (tensor / python scalar) is a multiply by float32(1/255) in
+// ATen's CUDA kernel (common/fmath.glsl INV255).
+//
+// Buffers (set 0, std430):
+//   b0 world   uint8   (B,Ho,Wo,3)  world frame (top-down)
+//   b1 acc_rgb float32 (B,H,W,3)    raster orientation (bottom-up)
+//   b2 acc_a   float32 (B,H,W)
+//   b3 flash   float32 (B)          whiteout alpha per frame (0 = none)
+//   b4 out     uint8   (B,Ho,Wo,3)  must not alias b0
+// Push: B, Ho, Wo, H, W, any_pm, any_flash, resize (0: H==Ho, W==Wo;
+//   1: bilinear align_corners=False), rh = float32(H)/float32(Ho),
+//   rw = float32(W)/float32(Wo)   (ATen area_pixel_compute_scale).
+// Dispatch: ceil(B*Ho*Wo / 256) x 1 x 1, one pixel per invocation.
+#include "common/fmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer World { uint8_t world[]; };
+layout(std430, set = 0, binding = 1) readonly buffer AccRgb { float acc_rgb[]; };
+layout(std430, set = 0, binding = 2) readonly buffer AccA { float acc_a[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Flash { float flash[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Out { uint8_t outb[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint Ho;
+    uint Wo;
+    uint H;
+    uint W;
+    uint any_pm;
+    uint any_flash;
+    uint resize;
+    float rh;
+    float rw;
+} pc;
+
+// raster-orientation fetch of (rgb, a) at display row y, column x
+vec4 layer_at(uint b, uint y, uint x) {
+    uint q = (b * pc.H + (pc.H - 1u - y)) * pc.W + x;
+    return vec4(acc_rgb[3u*q], acc_rgb[3u*q+1u], acc_rgb[3u*q+2u], acc_a[q]);
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    uint npx = pc.B * pc.Ho * pc.Wo;
+    if (p >= npx) return;
+    uint b = p / (pc.Ho * pc.Wo);
+    uint rem = p - b * pc.Ho * pc.Wo;
+    uint y = rem / pc.Wo, x = rem - y * pc.Wo;
+    vec3 w8 = vec3(float(uint(world[3u*p])), float(uint(world[3u*p+1u])), float(uint(world[3u*p+2u])));
+    vec3 res = w8;
+    if (pc.any_pm != 0u) {
+        vec3 img; float al;
+        if (pc.resize == 0u) {
+            vec4 l = layer_at(b, y, x);
+            img = l.xyz; al = l.w;
+        } else {
+            // ATen upsample_bilinear2d (align_corners=False), applied to the
+            // already-flipped layer; the flip commutes with row indexing.
+            precise float hr = max(pc.rh * (float(y) + 0.5) - 0.5, 0.0);
+            precise float wr = max(pc.rw * (float(x) + 0.5) - 0.5, 0.0);
+            uint h1 = uint(hr), w1 = uint(wr);
+            uint h1p = h1 < pc.H - 1u ? 1u : 0u, w1p = w1 < pc.W - 1u ? 1u : 0u;
+            precise float h1l = hr - float(h1), w1l = wr - float(w1);
+            precise float h0l = 1.0 - h1l, w0l = 1.0 - w1l;
+            vec4 v00 = layer_at(b, h1, w1), v01 = layer_at(b, h1, w1 + w1p);
+            vec4 v10 = layer_at(b, h1 + h1p, w1), v11 = layer_at(b, h1 + h1p, w1 + w1p);
+            precise vec4 r = h0l * (w0l * v00 + w1l * v01) + h1l * (w0l * v10 + w1l * v11);
+            img = r.xyz; al = r.w;
+        }
+        precise vec3 o = w8 * INV255;
+        precise float ia = 1.0 - al;
+        precise vec3 c = o * ia + clamp(img, 0.0, 1.0) * al;
+        precise vec3 s = clamp(c, 0.0, 1.0) * 255.0;
+        res = floor(s);                            // .to(uint8) truncates
+    }
+    if (pc.any_flash != 0u) {
+        float a = flash[b];
+        precise vec3 f = res + (255.0 - res) * a;
+        res = floor(clamp(f, 0.0, 255.0));
+    }
+    outb[3u*p] = uint8_t(uint(res.x));
+    outb[3u*p+1u] = uint8_t(uint(res.y));
+    outb[3u*p+2u] = uint8_t(uint(res.z));
+}
