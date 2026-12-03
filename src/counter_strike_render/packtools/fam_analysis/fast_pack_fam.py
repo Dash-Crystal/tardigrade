@@ -2273,13 +2273,13 @@ for i, m in enumerate(mats):
     _f = lambda n, d=0.0: (float(fp[n]) if (n in fp and fp[n] is not None)
                            else float(d))
     _i = lambda n: 1.0 if ip.get(n) else 0.0
-    _v3 = lambda n, d=(1., 1., 1.): (vp.get(n) or list(d) + [1.0])[:3]
+    _vec3 = lambda n, d=(1., 1., 1.): (vp.get(n) or list(d) + [1.0])[:3]
     _ch = 1.0 if sh == "csgo_character.vfx" else 0.0
     _ey = 1.0 if sh == "csgo_eyeball.vfx" else 0.0
     _gv = 1.0 if sh in ("csgo_customglove.vfx",
                         "csgo_customglove_preview.vfx") else 0.0
-    _sheen = _v3("g_flSheenTintColor", (1., 1., 1.))
-    _inv = _v3("g_cInvulnerabilityColor", (1., 1., 1.))
+    _sheen = _vec3("g_flSheenTintColor", (1., 1., 1.))
+    _inv = _vec3("g_cInvulnerabilityColor", (1., 1., 1.))
     _p0o = (vp.get("g_vPatch0Offset") or [0, 0, 0, 0])[:2]
     _p1o = (vp.get("g_vPatch1Offset") or [0, 0, 0, 0])[:2]
     _p2o = (vp.get("g_vPatch2Offset") or [0, 0, 0, 0])[:2]
