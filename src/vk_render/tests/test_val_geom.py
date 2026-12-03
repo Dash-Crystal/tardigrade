@@ -283,3 +283,46 @@ def test_chain_on_vulkan_raster(ctx, dump):
         t.setdefault(k, []).extend(v)
     for name, ms in sorted(t.items()):
         print(f"  gpu {name:18s} {sum(ms) / B:.3f} ms/frame ({len(ms)} calls)")
+
+
+# ------------------------------------------- production-shaped dump ----
+PROD = os.path.expanduser(os.environ.get(
+    "VKR_PROD_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prod/"))
+
+
+@pytest.mark.skipif(not os.path.isfile(os.path.join(PROD, "chunk0003.npz")),
+                    reason="no production-shaped dump")
+def test_prod_lod_per_frame(ctx):
+    """--lod-per-frame + players (REFERENCE_DUMPS.md): raster/interpolate per
+    inner chunk, and the tail. sky_pass must reproduce torch's batch-of-one
+    sky (frame 0's camera, GEMM einsum) to match."""
+    z = np.load(os.path.join(PROD, "chunk0003.npz"), mmap_mode="r")
+    g = np.load(os.path.join(PROD, "globals.npz"), mmap_mode="r")
+    pg.register({k: None for k in pg.PASSES}, make_ns(z, g))
+    assert pg._STATE["ns"]["args"].lod_per_frame
+    for j, (c0, c1) in enumerate(np.asarray(z["world_rows"])):
+        sfx = "" if j == 0 else f"@{j}"
+        clip, tri = A(z, "clip" + sfx), A(z, "tri_o" + sfx)
+        ref = np.asarray(z["rast_o"][c0:c1])
+        got = ctx.rasterize(clip, tri, ref.shape[1], ref.shape[2]).numpy()
+        same = ref[..., 3] == got[..., 3]
+        assert (~same).mean() < 1e-3
+        assert n_ne(ref[..., :3], got[..., :3], same) == 0
+        uv = pg._interp(ctx, ctx.buffer(np.ascontiguousarray(ref)),
+                        z["uv_attr" + sfx], ctx.buffer(tri),
+                        ref[..., 0].size, ref.shape[:3]).numpy()
+        assert n_ne(np.asarray(z["uv_rast_o"][c0:c1]),
+                    uv.reshape(ref.shape[:3] + (2,))) == 0
+    fg = A(z, "fg")
+    B, H, W = fg.shape
+    st = {"ctx": ctx, "check": True, "aov": {}, "dims": (B, H, W),
+          "mvp": A(z, "mvp"), "composed": A(z, "composed"),
+          "fg": ctx.buffer(fg)}
+    pg.pass_sky_pass(st)
+    exact(st, z, ("sky", "scene_rgb"))
+    st["hdr"] = ctx.buffer(A(z, "hdr"))
+    pg.pass_tone_encode(st)
+    exact(st, z, ("encoded", "post_encode_u8"))
+    st["pre_blur_u8"] = A(z, "pre_blur_u8")             # players drawn
+    pg.pass_b3_blur(st)
+    exact(st, z, ("post_blur_u8",))

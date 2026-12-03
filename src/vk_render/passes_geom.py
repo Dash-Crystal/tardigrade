@@ -40,8 +40,20 @@ is bottom-up (row 0 = NDC y = -1); sky_pass flips, so `scene_rgb`, `hdr`,
 OUTPUTS (vkr.Buffer unless noted): rast_o/k/b, uv_rast_o (= uv_o), uv_k,
 uv_b; uv2_o, vc_o, vp_o, w_eff, alb_shade; the opaque state alb, nrm, fg
 (u8), depth, fam_pix (i32), own_o (u8), mid_o, i_o -- updated in place by
-mask_class / blend_class; scene_rgb, hdr (in place), post_encode_u8,
+mask_class / blend_class; zl_o (effects scene depth), zfc
+(= _frag_depth(depth, fg) after the blend class, read by dirocc/ss-shadow
+and passes_players), unlit (zeros unless the SFAM block set it), alb_b;
+scene_rgb, hdr (in place), post_encode_u8 (input of passes_players),
 post_blur_u8, and st["frame"] (numpy uint8 (B,H,W,3), top row first).
+b3_blur reads st["pre_blur_u8"] (written by passes_players) if present.
+
+Not wired here: water_fancy_shade (never draws in any current dump) and
+the SFAM block (sf_black_unlit_shade / sf_vertexlit_shade, which need the
+lighting-side inputs); both are unvalidated. raster..blend_class use ONE
+geometry set for all B frames in st; under --lod-per-frame (production)
+the driver/lod_select must run them per inner chunk (one frame each) and
+concatenate, while sky_pass gets the whole batch's st["mvp"] (it then
+reproduces torch's frame-0 sky camera itself).
 
 Measured parity (inferno_p0_ego_geom, KERNELS.md "Wave 2 parity"): every
 kernel here is bit-exact on the torch inputs, except hdr_store at exact
@@ -363,6 +375,7 @@ def pass_blend_class(st):
     if st.get("tri_b") is None:
         _record(st, alb_blend=st["alb"], fg_blend=st["fg"], nrm_blend=st["nrm"])
         _zfc(st)
+        _unlit_init(st)
         return
     rast, tri = st["rast_b"], st["tri_b"]
     mids = _np(_g(st, "tri_mid_b"), np.int32)
@@ -394,6 +407,15 @@ def pass_blend_class(st):
     _record(st, alb_blend=st["alb"], fg_blend=st["fg"], nrm_blend=st["nrm"],
             fam_pix_blend=fam_pix, own_o_blend=st["own_o"])
     _zfc(st)
+    _unlit_init(st)
+
+
+def _unlit_init(st):
+    """unlit_o is None in torch until the SFAM block writes it; the Vulkan
+    SFAM kernels max() into it, so it starts as zeros (KERNELS.md item 3)."""
+    if st.get("unlit") is None:
+        B, H, W = _dims(st)
+        st["unlit"] = st["ctx"].zeros((B, H, W), "float32")
 
 
 def _zfc(st):
