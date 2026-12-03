@@ -37,25 +37,23 @@ From the tooling:
 
 ## What is validated (production config on de_inferno)
 - Raster: bit-identical to nvdiffrast (cudaraster depth planes, tie rule, clipper).
-- Every world pass, players and weapons: bit-exact vs torch on torch inputs, except
-  torch's own float64 promotion (below); end to end 95–110 dB PSNR, 0 px off by > 4.
+- Every world pass, players and weapons: bit-exact vs torch on torch inputs; end to
+  end ≤ 1 code from torch on the post-fix references (`_prodw2`, REFERENCE_DUMPS.md).
 - `vkr_render` vs the Python-driven Vulkan path: all 83 shared AOVs bit-identical.
 - Full match (replay 0, 10 players × 4 views): see "Full-match results" below.
 - Not validated: other maps' families beyond the Inferno windows, `--viewmodel`,
   supersampling, rain (all refused or off in production).
 
-## Torch quirks reproduced on purpose (parity target = torch as it is)
-- Weather/RIPPLE is float64 in torch, so everything downstream of `weather_wet` is
-  computed in double; the port is float32 (≤ 1 code residual in the final frame).
+## Torch behaviour the port reproduces (parity target = torch as it is)
+After the renderer fixes (`FIXES.md`: RIPPLE float32, per-frame sky, G-buffer,
+player colour space/clips, two-part weapons) the remaining deliberate quirks are:
 - dirocc's `AOPROXY_SET` comes from `cs2filt_reachability_selftest`'s synthetic
   scene (13_part.py:123), not the map.
-- Under `--lod-per-frame` every frame of a call uses the call's first sky matrix.
 - The legacy sun specular is added on top of `gt_compose` despite the comment.
-- Player shading: sRGB colour page used as linear albedo, composited without
-  hdr_store/encode; no sun shadowing on players; idle never advances.
+- No sun shadowing on players (`FIXES.md` 4c: the world CSM is built from the
+  wrong side for them).
 - Water on Inferno is drawn by the opaque pass (water_fancy never reaches a pixel).
 - Final encode truncates (`(x*255).to(uint8)`), then the 5-tap horizontal blur.
-- Dual-socket weapons (elite, knife_push, molotov) are refused, as in torch.
 
 ## Full-match results
 (filled in from the phase-6 run; see below)
