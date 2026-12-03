@@ -89,7 +89,17 @@ of faces (DREW), lightmappedgeneric (DREW), foliage, complex.
   so albedo x 0 = black. On Dust2 that is 10 materials / **9.26% of all faces**
   (mudbrick tower plaster + edges, shipping crates). On Inferno: 0 materials, which is
   why Inferno never showed it. Same sentinel layout in Inferno's fam_side, so this is
-  a lineage property, not this build. Not fixed here.
+  a lineage property, not this build. **FIXED** (src/vk_render/FIXES.md #6):
+  `fast_pack_fam.py --vtex-root` now decodes every declared slot with `bc_decode`
+  (297/297 on Dust2) and lists any it cannot; the renderer clears the decal gate for
+  a zero sentinel page with a named warning; the Vulkan/C++ vertexlit kernel now ports
+  S_DECAL_TEXTURE and S_SELF_ILLUM. Deployed `de_dust2.fam_side.pt` is the decoded
+  table (sha256 80bd2be035fea133...); the previous one is kept beside it as
+  `de_dust2.fam_side.nodecode.pt` (b0e6b04552fbb292...). Rebuild command:
+  `fast_pack_fam.py --vmats out/mats/de_dust2.mats.json --align out/worlds/de_dust2.pt
+  --out de_dust2.fam_side.pt --vtex-root out/ash/de_dust2.ash/textures`.
+  The B-site white flag triangles were the same gap (undecoded textures on a WHITE
+  sentinel) and are textured now.
 - ext2 lacks 21 csgo_customglove columns (`gl_tint5..8_*`, `gl_tint*_a`,
   `gl_tintid_texel`) that Inferno's table has; only required under NONWORLD (character
   shaders, off in production). No ws-1 file produces them.

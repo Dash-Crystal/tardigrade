@@ -174,3 +174,71 @@ substituting the held item in a copy of the player rows
 (`molotov_daggers_zoom.png`): bottle in the right hand + lighter in the left
 (883 px); one dagger in each fist (52 px). `--vk-check` on that close-up: 8/8
 PASS, 100–110 dB.
+
+## 6. Black walls on de_dust2: undecoded family textures, zero decal sentinel
+
+**Wrong.** `fast_pack_fam.py` had no path that decoded family-texture slots
+from `.vtex_c` (only `--glb` PIL images, and `--vtex-root` for `g_tColor3`
+alone), so EVERY declared slot shipped as a per-slot sentinel. The decal
+slot's sentinel is CLEAR = all zeros. Alpha-over decals are neutral against
+it, but `csgo_vertexlitgeneric` with `F_DECAL_BLEND_MODE=1` MULTIPLIES
+(`58_vertexlit.py:156-164`): albedo x 0 = black. de_dust2: 10 materials, 9.26%
+of faces (mudbrick tower plaster/edges x6, shipping crates x4). de_inferno: 0
+such materials, which is why no Inferno render showed it. The B-site white
+flag triangles were the same gap (undecoded family textures on a WHITE
+sentinel).
+**Changed.**
+- Builder: `--vtex-root` now decodes EVERY declared slot through
+  `ash_to_world.read_vtex` + `bc_decode.decode` (one helper, `_decode_vtex`;
+  texels in the file's own encoding, the existing convention). Anything that
+  does not decode stays on its sentinel AND is listed: printed, and recorded in
+  the output as `fam_tex_undecoded` {counts, images, materials}. The layer-3
+  path reuses rows already decoded. `build_all_maps.py` already passes
+  `--vtex-root` when the ash tree has textures, so a normal map build gets it.
+- `fam_analysis/graft_fam_tex.py` (new): puts the decoded texture side
+  (`fam_tex`, every `t_*`, `fam_tex_*`) onto an EXISTING table, everything else
+  from the base -- used for de_inferno, whose deployed table is from an older
+  builder lineage (21 extra glove columns; 4 secondary-UV columns differ on 11
+  materials), so the texel change is isolated from lineage drift.
+- Renderer (torch, `stages/05_part.py`): missing-decal guard. A material whose
+  decal gate (`sf_vl_has_decal`, `has_decal`) is on while its decal page is an
+  all-zero sentinel gets that gate cleared in `MAT_EXT2`, with a WARNING naming
+  every material. Done once in `MAT_EXT2`, so the Python Vulkan passes and the
+  scene bundle (C++ driver) inherit it with no kernel change.
+- Vulkan (`sf_vertexlit_shade.comp`, `passes_surf.py`, `native/passes_surf.cpp`):
+  S_DECAL_TEXTURE and S_SELF_ILLUM are now PORTED (they were refused; de_dust2's
+  vertexlit combo enables both). 11 more ext2 columns, `T_DECAL` and
+  `T_SF_VLSELFILLUM` rows, flag bits 9/10, and `tsec` = torch's per-chunk
+  `_sft` in the push block (84 -> 88 B).
+**Evidence.**
+- de_dust2 table rebuilt: 297/297 declared images decoded, 0 undecoded; ext2
+  and every non-texture key byte-identical to the deployed table. Decal pages
+  of the 10 materials are near-white grime (rgb ~0.9, alpha ~1.0).
+- Torch renders, replay 19 p0 ego (images in the session scratchpad, `decals/`):
+  near-black pixels 4.20% -> 0.05% (tower window 25272), 5.98% -> 0.07% (crates,
+  38080); B-site (31488) flags now textured and red curb paint appears.
+  `cmp_tower.png`, `cmp_w38080.png`, `cmp_w31488.png` = before / guard-only (old
+  table, new code) / fixed. Guard alone already removes the black (named
+  warning for all 10 materials); the decoded table adds the real grime/stencils.
+- de_inferno: only 28 declared images (all decode). Grafted table changes
+  0.24-0.40% of pixels, max 27/255, on a few windows/shutters (gow/ego,
+  ticks 530-546; `cmp_inferno_gow.png`). It is STAGED, not deployed:
+  `content/worlds/de_inferno.fam_side.decoded.pt` (ws-2). **Merge note:** switch
+  `de_inferno.fam_side.pt` to it in the same step that regenerates the Inferno
+  references after the CSM (sun-shadow) fix, so references move once.
+  Asset identity 2000880 vs 2000951 for Inferno's 793 declared texture paths:
+  all live in the shared pak01 (none map-local), which ws-2 only has for 2000951,
+  so it is UNVERIFIED (needs ws-1's 2000880 pak01).
+- First Dust2 parity: `--vk-check` (Python Vulkan vs torch), production flags +
+  weapons, windows tower 25272-25288 and crates 38080-38096: **8/8 + 8/8 PASS,
+  PSNR inf (final frames bit-identical)**, lod/culling equal in 4/4 batches each;
+  `alb` max 1.19e-7 (1 ulp). Families on Dust2 not seen on Inferno's production
+  windows: vertexlit decal + self_illum combo axes (now ported).
+  `vkr_render` vs Python Vulkan (tower bundle): 70/82 AOVs identical; the 12
+  that differ all sit downstream of `dirocc_occ_rt` (every differing `alb` pixel
+  is a differing-dirocc pixel), i.e. the exporter's AOPROXY_SET bug the phase-6
+  work fixes. Final u8 frames differ by <= 1 code on 0.03% of values.
+- References: torch AOV dumps `ws-2:~/tardigrade-render/aov/dust2_tower/`
+  (14 GB) and `aov/dust2_crates/` (12 GB), 8 frames each; bundles
+  `bundles/dust2_tower`, `bundles/dust2_crates` (re-export the latter after the
+  phase-6 exporter fix).
