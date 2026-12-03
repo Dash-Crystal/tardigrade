@@ -1223,3 +1223,130 @@ triangle ids agree in all three classes (800 px = 0.077% excluded).
 
 The geometry half takes about 0.64 ms per frame, most of it raster. The
 output tail takes about 0.04 ms.
+
+## Surface / family parity (measured): validation wave, surface half
+
+Kernels: `gt_ref_normal_rough`, `apply_normal_map`, `simple_dispatch`,
+`sf_effects_shade`, `water_fancy_shade`, `sf_black_unlit_shade`,
+`sf_vertexlit_shade` and their helpers (`tmath.glsl`, `sample_u8.glsl`,
+`sf_fog.glsl`). Each kernel gets the torch inputs of its step from the
+capture sites of AOVS.md "Surface / family validation captures"
+(`aov/surf_ego/`, `aov/surf_fam/`), through the `passes_surf.k_*`
+wrappers, and is compared with `parity.compare` against the torch output
+of that step. The VK pass functions (`surface_pbr`, `sfam`,
+`blend_families`) are then run on a state dict built from the same dumps.
+Harness: `tests/test_val_surf.py` (GPU-gated; `python
+tests/test_val_surf.py` prints the tables and GPU ms). Diagnostics in
+`tests/data/`: `torch_ref.py` runs a torch stage function outside the
+renderer (extracts it and its dependencies from the stage files; used to
+read torch intermediates at a pixel), `probe_*.{comp,py}` measure GLSL vs
+torch on 1M random inputs, `diag_*.py` locate differing pixels.
+
+### Results (all frames of both dumps; bit-exact = 0 ulp)
+
+| kernel / output | before this wave | after |
+|---|---|---|
+| gt_ref_normal_rough: nmap | max 1.2e-7 (1 ulp) | **bit-exact** |
+| ref_rough, ao_page, mid_o | bit-exact | bit-exact |
+| apply_normal_map: nrm | max 1.2e-7 | **bit-exact** (±0 sign on 0.03% of one frame's components, value equal) |
+| n_geo_o, view_o | bit-exact | bit-exact |
+| simple_dispatch: alb, rough, metal, ao, emis (csgo_simple 2-25k px, s3lp 0.1-3.8k px per frame) | bit-exact | bit-exact |
+| sf_effects_shade (12-28k effects px / chunk) | bit-exact | bit-exact |
+| water_fancy_shade, blend-class composite | no-op (no water pixel in the blend class, AOVS.md) | no-op |
+| water_fancy_shade, full frame on non-water materials (vs torch `wf_rgb/wf_a`) | max **0.23** (1 px), plus 1-ulp noise | **bit-exact** |
+| water_fancy_shade on REAL water (material 85, 64k px; torch's own function via torch_ref on the opaque-class inputs) | 99.91% exact, max 9 ulp (1.1e-6) | 99.9988% exact, max **1 ulp** (3 of 256k values) |
+| sf_black_unlit_shade (25.8k px) | bit-exact | bit-exact |
+| sf_vertexlit_shade (244k px) | 99.82% exact, max 7 ulp (8.9e-8) | same vs the dump; **bit-exact vs torch's float32 evaluation** (residual = torch float64, below) |
+| VK passes (surface_pbr / sfam / blend_families) vs the step outputs | | identical to the per-kernel rows |
+
+### Bugs and precision fixes
+
+1. **water_fancy_shade debris threshold (bug).** torch
+   `thr = 1 - debris_k * (1.4 - dz/lrp).clamp(0, 1)`: the `.clamp` binds to
+   the parenthesised difference. The port clamped the whole product. Gave
+   0.23 abs on a pixel of the full-frame check; any material with
+   debris_k > 0 was affected.
+2. **torch.cross is contracted** (`tmath.glsl cross_t`). Measured
+   (`probe_cross`, 1M pairs): `fma(a1, b2, -(a2*b1))` per component is 100%
+   bit-exact; the uncontracted form was 75.3%. Fixes apply_normal_map,
+   s3lp, vertexlit and water frames. (`common/pm_vec.glsl` has its own
+   `cross_t` for vm_gt_shade, not changed here; the players owner may want
+   the same form.)
+3. **CUDA sinf / cosf / expf / atan2f / acosf ported** (`tmath.glsl`,
+   from libdevice.10.bc via llvm-dis, non-ftz path; sinf/cosf include the
+   Payne-Hanek slow path for |x| >= 105615 using float64). Probe vs torch,
+   1M samples per range:
+
+   | op | GLSL builtin exact / max abs | port |
+   |---|---|---|
+   | sin, [-4,4] / [-300,300] / [-3e4,3e4] | 16% / 0.6% / 0.01%; 6.5e-7 / 3.6e-5 / **4.3e-3** | 100% on all ranges up to ±1e30 |
+   | cos, same | 19% / 0.6%; 4.2e-7 / 3.6e-5 | 100% |
+   | exp, [-87,88] | 24.5%, 14 ulp | 100% |
+   | atan2, acos | 64% / 65%, 2-3 ulp | 100% |
+   | exp2 | 100% (MUFU.EX2 == torch) | (builtin kept) |
+
+   water now uses `sinf_cuda`/`cosf_cuda`/`expf_cuda` (wave phases, the
+   wobble at world·0.07 and t·3, `sin(disturb·50)`, absorption, opacity);
+   simple_dispatch's s3lp layer-2 cube UV uses `atan2f_cuda`/`acosf_cuda`.
+   `_WATER_NOISE` is still uploaded (it would now be reproducible).
+4. **IEEE sqrt / division** where torch is IEEE: the octahedral decode
+   `n / n.norm()` (`sqrt_rn`, `div_rn`, measured norm order; this was the
+   nmap 1-ulp), apply_normal_map's `have` test, and every water `.sqrt()`
+   (`sqrt_rn`, new vec2 overload).
+5. **NVIDIA reassociates vector·scalar·scalar products despite
+   NoContraction.** water's `(direct*spec)*k_refl*sun_col` was computed as
+   `direct*(spec*k_refl)*sun_col` (2-ulp product, 1-ulp output on 0.03% of
+   values); glslang had decorated every op NoContraction (checked in the
+   SPIR-V). `vmul_t(v, s)` (`fma(v, s, -0)`, exactly v·s, opaque to the
+   rewrite) keeps torch's order. Debug-output builds changed the result
+   (the rewrite depends on what else is live), so the site was found with a
+   debug kernel that writes an extra binding while keeping every original
+   store. Other agents' kernels with `(v*s1)*s2` chains may have the same
+   latent 1-ulp issue.
+6. `lerp_t` / `expf_cuda`: every explicit `fma` now lands in a `precise`
+   variable (GLSL only guarantees fusion then). `lerp_t` itself was
+   re-measured: fma on both arms is 100% vs torch.lerp for tensor and
+   scalar weights (unfused 76-79%).
+
+Wave-2 uncertainties answered: norm order and pow (by the lighting wave's
+helpers, which these kernels now use: nmap/view/n_geo exact); cross = fma
+form; lerp = fma both arms; transcendentals ported; `normal @ sun_dir` is
+not used by these kernels.
+
+### Residuals and causes
+- **sf_vertexlit_shade vs the dump: 0.18% of values, ≤ 7 ulp (8.9e-8).**
+  torch's `alb` is float64 after weather_wet (RIPPLE, see "Torch's own
+  float64 promotion"), so torch evaluates the vertexlit albedo terms in
+  double. Proof: torch's own sf_vertexlit_shade on the dumped float32
+  inputs reproduces the kernel bit for bit; with the albedo cast to
+  float64 it reproduces the dump bit for bit (`tests/data/diag_vl.py`).
+- **water_fancy_shade on real water: 3 values of 256k, 1 ulp.** Not
+  located; most likely another driver reassociation site (fix 5). No
+  frame impact on de_inferno (water never reaches the blend composite).
+- **apply_normal_map ±0**: on 0.03% of one frame's components the sign of
+  a zero differs (value equal).
+
+### GPU time (RTX 5090, 960x540, per dispatch of one frame unless noted)
+| kernel | ms |
+|---|---|
+| gt_ref_normal_rough | 0.015 |
+| apply_normal_map | 0.012 |
+| simple_dispatch | 0.018 |
+| sf_effects_shade | 0.019 (+ frag_depth 0.004) |
+| water_fancy_shade | 0.008 per dispatch with no water in the blend raster (production on de_inferno); 0.11 (pass 0) + 0.18 (pass 1) = 0.29 per frame when every pixel is water |
+| sf_black_unlit_shade | 0.020 for B = 2 |
+| sf_vertexlit_shade | 0.11 for B = 2 |
+
+### Pass wiring (`passes_surf.py`)
+`register(VK_PASSES, G)` (hooked in 81_vk_backend.py after passes_light)
+fills `surface_pbr` and inserts `sfam` right after `weather` (torch runs
+the SFAM block after weather_wet). `blend_families(st)` (effects then
+water on `st["alb_b"]`) is not a registry entry: torch runs it inside
+`_shade_blend`, between the blend class's shade_albedo and its composite,
+so the blend_class pass calls `st["blend_families"](st)`. State keys are
+in the module docstring; outputs for the lighting passes are `nrm`,
+`rough`, `metal`, `ao`, `view`, `emis` (only when the batch has an s3lp
+pixel, as torch's emis is None otherwise), `n_geo` (= n_geo_o), plus
+`alb`, `unlit`, `fam_pix`. Refusals: `--metal-mode` other than zero,
+`--sf-tools-vis`, vertexlit decal/self_illum/additive/opaque_fade or a
+baked mode other than lightmap, water rain or WATER_OV overrides.

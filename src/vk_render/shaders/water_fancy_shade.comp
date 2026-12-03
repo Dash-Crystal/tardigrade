@@ -348,7 +348,7 @@ vec3 disp_of(vec3 wp, vec3 eye) {
     vec3 V = nrm_t(d_eye);
     vec3 Vn = -V;
     float vz = max(Vn.z, 1e-3);
-    return vec3(div_rn(Vn.x, vz), div_rn(Vn.y, vz), sqrt(vz));
+    return vec3(div_rn(Vn.x, vz), div_rn(Vn.y, vz), sqrt_rn(vz));
 }
 // :98-101 below
 float below_at(uint q, vec3 wp, vec3 eye, vec3 fwd) {
@@ -435,7 +435,7 @@ void main() {
     vec3 Vn = -V;
     float dist = len3_t(d_eye);
     float vz = max(Vn.z, 1e-3);
-    vec3 disp = vec3(div_rn(Vn.x, vz), div_rn(Vn.y, vz), sqrt(vz));
+    vec3 disp = vec3(div_rn(Vn.x, vz), div_rn(Vn.y, vz), sqrt_rn(vz));
     precise float vz25 = vz + 0.25;
     vec2 par = vec2(div_rn(-Vn.x, vz25), div_rn(-Vn.y, vz25));
     precise float suv_u = (float(x) + 0.5) * pc.inv_W;
@@ -507,8 +507,8 @@ void main() {
         float w = lerp_t(lerp_t(wa, wb, k0), wc, k1);
         precise vec2 u0 = (wuv + acc_par * 3.0) + acc_uv;
         vec2 u = vec2(div_rn(u0.x, sc.x), div_rn(u0.y, sc.y));
-        vec2 rot = vec2(sin(ph), cos(ph));
-        vec2 isq = sqrt(vec2(div_rn(1.0, sc.x), div_rn(1.0, sc.y)));
+        vec2 rot = vec2(sinf_cuda(ph), cosf_cuda(ph));
+        vec2 isq = sqrt_rn(vec2(div_rn(1.0, sc.x), div_rn(1.0, sc.y)));
         precise vec2 u1 = u + rot * tsp * isq;
         precise vec3 wv = water_slot(u1, s_waves, has_wwaves, flat_n).xyz - 0.5;
         precise float h = (wv.z * w) * len2_t(sc) * 0.01;
@@ -593,10 +593,10 @@ void main() {
     precise float pf_s = lerp_t(0.5, wave_h2, disp_k * 0.5) - plane_off;
     precise vec3 p_foam0 = p_disp + disp * pf_s;
     precise vec3 p_foam = p_foam0 + vec3(ripple_n, 0.0) * (-2.0);
-    precise float w_t = (t * 3.0) + sin(t * 0.5) * 0.1;
+    precise float w_t = (t * 3.0) + sinf_cuda(t * 0.5) * 0.1;
     precise float wa1 = w_t + p_eff.y * 0.07;
     precise float wb1 = w_t + p_eff.x * 0.07;
-    vec2 wob = vec2(sin(wa1), cos(wb1));
+    vec2 wob = vec2(sinf_cuda(wa1), cosf_cuda(wb1));
     float f_scale = max(E(mid, K_FOAM_SCALE), 1e-3);
     vec2 fuv0 = vec2(div_rn(p_foam.x, f_scale), div_rn(p_foam.y, f_scale));
     vec2 sn_f = vec2(div_rn(silt_n.x, f_scale), div_rn(silt_n.y, f_scale));
@@ -609,11 +609,11 @@ void main() {
     vec4 f1t = water_slot(lerp_t(fuv0, f1e, mixk), s_foam, has_wfoam, flat_n);
     precise float wa2 = w_t + p_eff.y * 0.06;
     precise float wb2 = w_t + p_eff.x * 0.06;
-    vec2 wob2 = vec2(sin(wa2), cos(wb2));
+    vec2 wob2 = vec2(sinf_cuda(wa2), cosf_cuda(wb2));
     precise vec2 f2s = fuv0.yx * 0.731000006198883056640625;
     precise vec2 f2e = fuv.yx * 0.731000006198883056640625 + wob2 * amt * 0.02;
     vec4 f2t = water_slot(lerp_t(f2s, f2e, mixk), s_foam, has_wfoam, flat_n);
-    precise float fh = max(f1t.z, f2t.z) + sin(n_x) * 0.125;
+    precise float fh = max(f1t.z, f2t.z) + sinf_cuda(n_x) * 0.125;
     precise float foam_a = clamp((foam_k * (1.0 + disturb_z * 0.008)
                                   * (1.0 - clamp(disturb * 2.0, 0.0, 1.0))) + eff_foam,
                                  0.0, 1.0);
@@ -626,7 +626,7 @@ void main() {
     precise float sy_ = silt_n.y * ((abs(silt_n.y) > sx) ? 1.0 : 0.0);
     precise float snx = silt_n.x * ((sx > abs(sy_)) ? 1.0 : 0.0);
     precise vec2 sn = vec2(div_rn(snx, d_scale), div_rn(sy_, d_scale)) * 400.0;
-    precise float dsc = (1.0 + (sin(disturb_z * 50.0) * 4.0
+    precise float dsc = (1.0 + (sinf_cuda(disturb_z * 50.0) * 4.0
                                 * clamp(0.1 - dz, 0.0, 1.0))) * dz;
     precise vec2 duvA = duv0 + dwob * (1.0 - debris_k);
     precise vec2 duvB = duvA + par * dsc * 0.1;
@@ -637,8 +637,10 @@ void main() {
     precise float dh = deb.w - 0.5;
     precise float dh2 = dh * 2.0;
     float lrp = lerp_t(1.0, 0.4000000059604644775390625, deb.w);
-    precise float thr = 1.0 - clamp(debris_k * (1.39999997615814208984375
-                                    - div_rn(disturb_z, lrp)), 0.0, 1.0);
+    // torch: 1 - debris_k * (1.4 - dz/lrp).clamp(0, 1) -- the clamp binds to
+    // the parenthesised difference, NOT to the product (validation fix).
+    precise float thr = 1.0 - debris_k * clamp(1.39999997615814208984375
+                                               - div_rn(disturb_z, lrp), 0.0, 1.0);
     precise float deb_a = clamp((deb.w - thr) * E(mid, K_DEB_SHARP), 0.0, 1.0);
     precise float open_w = max(2.0 * dz - dh2, 0.0);
     precise float deb_edge = clamp(1.0 - open_w * 10.0, 0.0, 1.0) * deb_a;
@@ -662,11 +664,11 @@ void main() {
     precise vec2 nt6 = nt5 + vec2(0.0) * 0.5;               // rain_off = 0
     precise vec2 n_ts = nt6 * (1.0 + (n_xy - 0.5) * 2.0 * E(mid, K_N_JITTER));
     precise float nn2 = n_ts.x * n_ts.x + n_ts.y * n_ts.y;
-    float nzs = sqrt(max(1.0 - clamp(nn2, 0.0, 1.0), 0.0));
+    float nzs = sqrt_rn(max(1.0 - clamp(nn2, 0.0, 1.0), 0.0));
     vec3 n_shade = vec3(n_ts, nzs);
     precise vec2 w3 = n_ts * 3.0;
     precise float ww3 = w3.x * w3.x + w3.y * w3.y;
-    float nz3 = sqrt(max(1.0 - clamp(ww3, 0.0, 1.0), 0.0));
+    float nz3 = sqrt_rn(max(1.0 - clamp(ww3, 0.0, 1.0), 0.0));
     vec3 n_fres = vec3(w3, nz3);
     float lo = lerp_t(60.0, 120.0, floor_n.z);
     precise float ksa = clamp((div_rn(1.0, lo) - wdepth) * lo, 0.0, 1.0)
@@ -730,8 +732,8 @@ void main() {
     for (int i = 0; i < 3; ++i) {
         precise vec2 u0 = cuv0 + warp;
         vec2 u = vec2(div_rn(u0.x, c_sc.x), div_rn(u0.y, c_sc.y));
-        vec2 rot = vec2(sin(c_ph), cos(c_ph));
-        vec2 isq = sqrt(vec2(div_rn(1.0, c_sc.x), div_rn(1.0, c_sc.y)));
+        vec2 rot = vec2(sinf_cuda(c_ph), cosf_cuda(c_ph));
+        vec2 isq = sqrt_rn(vec2(div_rn(1.0, c_sc.x), div_rn(1.0, c_sc.y)));
         precise vec2 u1 = u + rot * tsp * isq;
         vec4 tx = water_slot(u1, s_waves, has_wwaves, flat_n);
         precise vec2 nw = warp + ((tx.xy - 0.5) * 0.5 * c_sharp)
@@ -752,8 +754,8 @@ void main() {
         float k1 = min(max(k - 1.0, 0.0), 1.0);
         precise vec2 u0 = cuv0 + warp;
         vec2 u = vec2(div_rn(u0.x, c_sc.x), div_rn(u0.y, c_sc.y));
-        vec2 rot = vec2(sin(c_ph), cos(c_ph));
-        vec2 isq = sqrt(vec2(div_rn(1.0, c_sc.x), div_rn(1.0, c_sc.y)));
+        vec2 rot = vec2(sinf_cuda(c_ph), cosf_cuda(c_ph));
+        vec2 isq = sqrt_rn(vec2(div_rn(1.0, c_sc.x), div_rn(1.0, c_sc.y)));
         precise vec2 u1 = u + rot * tsp * isq;
         vec4 tx = water_slot(u1, s_waves, has_wwaves, flat_n);
         precise float lam5 = lam * 5.0;
@@ -796,13 +798,13 @@ void main() {
     float d_eff = min(dmax, wdepth);
     vec3 decay = vec3(E(mid, K_DECAY_R), E(mid, K_DECAY_G), E(mid, K_DECAY_B));
     precise vec3 ab_in = (decay - 1.0) * E(mid, K_DECAY_STR) * d_eff;
-    vec3 absorb = exp(ab_in);
+    vec3 absorb = expf_cuda(ab_in);
     precise float tA = E(mid, K_CAU_DIST) + silt * 2.0;
     precise float tB = c_fs.y * a_int;
     float turb = max(tA, tB);
     precise float surf = foam_a + clamp(c_fs.y * a_int - 0.5, 0.0, 1.0);
     precise float ex_in = (-d_eff) * turb;
-    precise float opac = (1.0 - exp(ex_in)) + (surf - clamp(n_x, 0.0, 1.0) * 0.25) * 0.1;
+    precise float opac = (1.0 - expf_cuda(ex_in)) + (surf - clamp(n_x, 0.0, 1.0) * 0.25) * 0.1;
     vec3 fogc = vec3(E(mid, K_FOG_R), E(mid, K_FOG_G), E(mid, K_FOG_B));
     precise vec3 body = lerp_t(fogc, foam_rgb, surf * 0.1)
                         * lerp_t(absorb, vec3(1.0), clamp(turb * 0.04, 0.0, 1.0));
@@ -914,7 +916,9 @@ void main() {
     precise float k_refl = ((fres * (1.0 - f0) + f0)
                             * ((1.0 - clamp(deb_a + foam_cov, 0.0, 1.0) * 0.75)
                                - foam_cov * 2.0)) * 1.5;
-    precise vec3 rgb3 = rgb2 + (direct * spec) * k_refl * sun_col;
+    // (direct*spec)*k_refl kept in torch's order: see vmul_t (tmath.glsl)
+    precise vec3 dsk = vmul_t(vmul_t(direct, spec), k_refl) * sun_col;
+    precise vec3 rgb3 = rgb2 + dsk;
 
     // ---- :728-748 oil-slick ramp then the reflection -----------------------
     precise float hue_in = (fres * 20.0 + dh * 8.0) + t * 0.1;

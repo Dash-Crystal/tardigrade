@@ -1,0 +1,25 @@
+#version 460
+// Diagnostic probe (not built by CMake): does `precise` stop a*b + c from
+// being contracted on NVIDIA?  op 0: scalar precise; 1: vec3 precise with
+// float*vec3 product (the water_fancy_shade rgb3 shape); 2: plain (free to
+// contract); 3: explicit fma.
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(std430, set = 0, binding = 2) readonly buffer C { float c[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint op; float k; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float x = a[i], y = b[i], z = c[i];
+    if (pc.op == 0u) { precise float r = z + x * y; o[i] = r; }
+    else if (pc.op == 1u) {
+        precise vec3 d = vec3(x, x * 0.5, 1.0);
+        precise float s = y;
+        precise vec3 r = vec3(z) + ((d * s) * pc.k) * vec3(1.0, 2.0, 3.0);
+        o[i] = r.x;
+    }
+    else if (pc.op == 2u) { float r = z + x * y; o[i] = r; }
+    else { o[i] = fma(x, y, z); }
+}

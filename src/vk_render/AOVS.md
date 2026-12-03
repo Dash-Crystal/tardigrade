@@ -315,3 +315,54 @@ one 1.1 GB chunk plus globals.
 `rough`, `linear`, the lighting terms, `composed`, `scene_rgb`, `hdr` and
 `encoded`. `_aov_np` casts them to float32 when it dumps them. See
 KERNELS.md "Wave 2 parity: geometry half".
+
+## Surface / family validation captures (gated, added by the surface validation wave)
+All gated by `if AOV_ON:` (the extra `_frag_depth` for `wf_scene_z` is
+evaluated only inside the gate), so the torch path is unchanged with the
+flags off. Line numbers are 80_render_window.py of this commit. Consumer:
+`tests/test_val_surf.py`.
+
+| name | shape | where | meaning |
+|---|---|---|---|
+| n_geo_raw | (B,H,W,3) | after `n_geo_o = nrm` (:627) | raw `dr.interpolate(VS_VNRM)` (not normalised) |
+| nmap, ref_rough, nrm_nm | (B,H,W,4), (B,H,W), (B,H,W,3) | after `_normal_map_effect_check` (:699) | re-encoded reference normal page, blended ref roughness, the normal-mapped shading normal |
+| wpos_o | (B,H,W,3) | after its interpolate (:706) | opaque world position |
+| view_o | (B,H,W,3) | :910 | `_nrm(eye - wpos_o)` |
+| ao_page | (B,H,W) | :1042 | `sample_pages(AO_PAGES)` .x |
+| sd_fam_pix, sd_alb_in, sd_rough_in, sd_metal_in, sd_ao_in, tan4_o | | just before `simple_dispatch` | its inputs |
+| sd_alb, sd_rough, sd_metal, sd_ao, sd_emis | | just after `simple_dispatch` | its outputs (`sd_emis` only when torch's emis is not None) |
+| fx_wpos, fx_zl, fx_alb_b, blend_nrm_b, blend_vcb | | `_shade_blend`, after the effects block | effects inputs (`wp_e`, `_zl`, shade_albedo `alb_b`, raw face normal `nrm_b`, `vcb`) |
+| fx_rgb, fx_a, fx_rgb_b, fx_a_raw | | same | `sf_effects_shade` output, and `rgb_b`/`a_raw` after its composite |
+| wf_wpos, wf_scene, wf_scene_z | | `_shade_blend`, after the water block | water inputs (`wp_w`, `alb[..., :3]` after the mask class, `_frag_depth(depth, fg)`) |
+| wf_rgb, wf_a, wf_rgb_b, wf_a_raw | | same | `water_fancy_shade` full-frame output; `rgb_b`/`a_raw` after its composite |
+| sfam_wpos, sfam_alb_in, sfam_unlit_in, sfam_nrm, sfam_nmap, sfam_tan4, sfam_ngeo, sfam_view, sfam_indirect, sfam_dirocc, sfam_ss88, sfam_vc, sfam_uv2 | | SFAM block entry (after weather) | inputs of `sf_black_unlit_shade` / `sf_vertexlit_shade` |
+| sfam_alb, sfam_unlit | | SFAM block exit | `alb`, `unlit_o` after both families |
+
+`globals.npz` gained the surface/family tables (81_vk_backend.py
+`_aov_globals`): MAT_NRM1/2, NRM_PAGES, AO_PAGES, NRM_EDGE, AO_EDGE,
+FAMTEX, MAT_UVSCALE, MAT_L1EM, MAT_L2EM, every T_* slot table the kernels
+read, WEFFECT, `_WATER_NOISE`, FOG_COLOR, SKY_TOP, FAM_SIMPLE(_3LP),
+SIMPLE_ON, S3LP_ON, `proj`, and `SF_COMBO_json`.
+
+Dumps (`tests/data/surfdump.sh`, production flags of REFERENCE_DUMPS.md
+without playermodels, ws-2 GPU 1):
+
+| dump | camera | frames | families on screen (px, renderer CLASS COVERAGE incl. warm-up) |
+|---|---|---|---|
+| `aov/surf_ego/` | `inputs/p0_ego.camera.json`, ticks 542-544 | 2 (1 chunk) | csgo_simple, s3lp, csgo_effects (blend) |
+| `aov/surf_fam/` | `src/vk_render/tests/data/surf_fam.camera.json` | 4 (2 chunks) | f0 csgo_water_fancy, f1 csgo_vertexlitgeneric, f2 csgo_black_unlit, f3 csgo_lightmappedgeneric + csgo_simple. Run total: water_fancy 128264, vertexlitgeneric 488518, black_unlit 25824, lightmappedgeneric 74601, effects 24 |
+
+`surf_fam.camera.json` (Source units, eye = (y, eye_z, x)·0.0254): f0
+eye (600, 2800, 280) yaw 150 pitch 25; f1 (160, -80, 120) yaw 60 pitch 0;
+f2 (1881, 230.1, 162.1) yaw -80 pitch 5; f3 (-488.4, 254.2, 300.7)
+yaw -100 pitch -10. Found by rasterising the whole pack (nvdiffrast) from
+candidate eyes around each family's face clusters (fam_side `fam_id` per
+material, pack `face_matid`) and from the p*_ego trajectories.
+
+**csgo_water_fancy is OPAQUE-class on de_inferno.** Its 34 faces (material
+85) have `sub_mode == 0`, so they are drawn by the opaque pass as plain
+albedo and counted as "DREW" through `fam_pix`; the transcribed
+`water_fancy_shade` runs on the BLEND raster, where no water pixel ever
+appears, and its composite is a no-op on this map (`wf_alb_b[water]` is
+empty in every dump). The kernel is still validated on real water through
+torch's own function (see KERNELS.md).
