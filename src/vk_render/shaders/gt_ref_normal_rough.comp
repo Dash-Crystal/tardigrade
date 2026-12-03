@@ -83,9 +83,9 @@ vec3 octa_normal_decode(float r, float g) {
     precise float b = r - g;
     precise float z = (1.0 - abs(a)) - abs(b);
     vec3 n = vec3(a, b, z);
-    precise float l = sqrt(dot3_t(n, n));
-    precise vec3 o = n / l;
-    return o;
+    // torch n / n.norm(): measured-order norm, IEEE sqrt and IEEE division
+    float l = sqrt_rn(dot3_t(n, n));
+    return div_rn(n, l);
 }
 
 void main() {
