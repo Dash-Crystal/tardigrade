@@ -152,3 +152,42 @@ torch dump (`AOVS.md`) so `parity.py` compares C++ ↔ torch directly. Records m
 per command buffer, keeps >= 2 batches in flight, pipes frames to ffmpeg from a
 background thread. Shares shaders and `core/` with the Python module (one library, two
 front ends: `_vkr` for Python, `vkr_render` executable).
+
+#### `vkr_render` as implemented (branch `vk-native`)
+```
+build/bin/vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR] [--png-dir DIR]
+                     [--out PATH | --out-dir DIR] [--no-video] [--slots N] [--repeat K]
+                     [--stats-json PATH]
+```
+- `--frames A:B` are frame indices (frames/ order); whole calls overlapping it are
+  rendered, frames outside are not written. `--out` replaces a single output path,
+  `--out-dir` re-roots every output (session: one mp4 per agent, `pad` frames
+  dropped, `sched/hud_px` painted with `frames/hud_color` when `hud.drawn`).
+  `--repeat K` renders the schedule K times and times passes 1..K-1 (pass 0 = warm-up:
+  static uploads, pipeline creation). `--slots N` = batches in flight (default 2).
+- `--aov-dump DIR` writes `DIR/chunk{call:04d}.npz` (stored ZIP64 `.npz`, `np.load`
+  reads it, so `parity.py` / `tools/aov_diff.py` work unchanged) with the AOV names
+  of AOVS.md, torch's packing (per-pixel arrays concatenated over inner chunks, last
+  write of a name within a chunk wins like the Python `st["aov"]` dict, `frame0` =
+  first row, `world_rows`, `chunk`). Geometry AOVs (tri_*, clip) are not written:
+  faces keep GLOBAL vertex ids. Extra names: `nmap ref_rough n_geo_raw wpos_o
+  alb_b_fx alb_b_fam pm_cnt_<team> pm_posw_<team>`.
+- Code: `core/` = `vkr_core` static library (Context, Buffer with `Mem::{Device,
+  Upload, Readback}`, `CmdList` = explicit command list: one command buffer + fence
+  + timestamp pool, many dispatches/rasters, submit/wait; shared recorders
+  `record_dispatch`/`record_raster` used by the immediate Python path too).
+  `native/`: `bundle.*` (manifest + mmapped .npy, value-tree globals), `npy.*`
+  (npy reader, npz writer), `renderer.*` (persistent scratch pool, per-slot upload
+  ring + readback, AOV capture), `passes_{frame,geom,surf,light,players}.cpp`
+  (one function per Python pass, same kernels / buffer order / push packing /
+  dispatch sizes), `output.*` (ffmpeg + PNG writer thread), `main.cpp` (call loop).
+- Per-frame host DECISIONS of the Python passes moved to the device (exact, no
+  per-frame download): fam_pix (`fam_pix_any.comp`), simple/s3lp `any` gates (gated
+  per pixel in simple_dispatch, so 1 is exact; `emis` existence = device flag,
+  post_chain_tail evaluated with and without it + `pm_select.comp`), water loop
+  counts (`water_counts.comp` + `water_counts_fin.comp` -> `water_fancy_shade`
+  `pass_id` bit1 reads them from the frame buffer tail), playermodel `any_pm`
+  (pm_composite with any_pm 0/1 + `pm_select.comp`), per-class face lists
+  (`range_ids.comp` over a run-length index of LOD_MODE, `face_gather.comp`
+  for every LOD_* table incl. a once-built `LOD_FAM = MAT_FAM[LOD_MATID]`).
+- Player vertices: `export_bundle.player_vertices` in C++ (`-ffp-contract=off`).

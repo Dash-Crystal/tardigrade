@@ -3,11 +3,12 @@
 //
 // The Python pass makes three HOST decisions per inner chunk from GPU data:
 // fam_pix = MAT_FAM[mid.numpy()] (+ simple_any / s3lp_any) and water_counts
-// (n_iter, ssr_n, rain over the blend raster). Here fam_pix is gathered on the
-// device (fam_pix_any.comp, exact int gather), the reductions are done on the
-// device (fam_pix_any / water_counts.comp), and ONE mid-chunk sync point
-// (Renderer::read_now) reads the five reduced numbers back; the host then
-// finishes them with the Python expressions.
+// (n_iter, ssr_n, rain over the blend raster). None of them is read back here:
+// fam_pix is gathered on the device (fam_pix_any.comp, exact int gather); the
+// simple/s3lp any() gates are per-pixel in simple_dispatch (any = 1 is exact) and
+// the existence of `emis` is a device flag resolved in sun_specular; the water
+// loop counts are reduced (water_counts.comp) and finished (water_counts_fin.comp)
+// on the device and read by water_fancy_shade (pass_id bit1). No mid-batch sync.
 #include <cmath>
 #include <fstream>
 #include <regex>
@@ -227,35 +228,33 @@ static void pass_surface_pbr(Renderer& R, St& st) {
               {rb, st.need("tri_mid_b", who), R.stat("MAT_EXT2"), red},
               Push().u(rb.numel() / 4).u(ncol(R)).u(ci).u(cs).u(cr).u(st.t["tri_b"].dim(0)));
     }
-    auto rv = R.read_now(red);
-    const uint32_t* r = (const uint32_t*)rv.data();
-    bool simple_any = r[0] != 0, s3lp_any = r[1] != 0;
     if (water) {
-        auto dec = [](uint32_t u) {
-            uint32_t b = (u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u;
-            float f; memcpy(&f, &b, 4); return (double)f;
-        };
-        double wi = dec(r[2]), ws = dec(r[3]), rain = dec(r[4]) * a.af("water_rain", 0.0);
-        int n_iter = std::max(1, std::min((int)std::max(wi, 1.0), 16));
-        int ssr_n = std::max(1, std::min((int)std::max(ws, 1.0), 64));
-        HostArr h; h.dt = DType::F32; h.shape = {3};
-        h.bytes.resize(12);
-        float hv[3] = {(float)n_iter, (float)ssr_n, (float)rain};
-        memcpy(h.bytes.data(), hv, 12);
-        st.h["water_counts"] = h;
-        st.h["water_counts_d"] = HostArr{};   // marker
-        st.h["water_counts_d"].bytes.resize(24);
-        double dv[3] = {(double)n_iter, (double)ssr_n, rain};
-        memcpy(st.h["water_counts_d"].bytes.data(), dv, 24);
+        // rain = max(wf_rain_strength over visible mids) * water_rain must be 0
+        // (the rain loop is not ported). Checked over ALL materials (a superset
+        // of the visible ones), so no per-chunk readback is needed.
+        const NpyArray& X = a.stat("MAT_EXT2");
+        int cr = a.ext2_col("wf_rain_strength");
+        double mx = -INFINITY;
+        for (int64_t i = 0; i < X.dim(0); i++) mx = std::max(mx, (double)X.as<float>()[i * X.dim(1) + cr]);
+        if (mx * a.af("water_rain", 0.0) > 0)
+            throw std::runtime_error("REFUSED: water_fancy_shade does not port the rain loop "
+                                     "(wf_rain_strength * --water-rain > 0)");
+        st.t["water_red"] = red;
     }
+    st.t["surf_red"] = red;
     bool simple_on = a.has_a("simple_shading") ? a.truthy("simple_shading") : true;
     bool s3lp_on = a.has_a("s3lp_shading") ? a.truthy("s3lp_shading") : true;
-    uint32_t flags = (simple_on ? 1 : 0) | (s3lp_on ? 2 : 0) | (simple_any ? 4 : 0) |
-                     (s3lp_any ? 8 : 0) | (a.as("simple_ao_texture", "None") == "0" ? 16 : 0);
+    // simple_any / s3lp_any (torch's per-chunk m.any() gates) are NOT read
+    // back: both family branches are gated per pixel (fp == fam) inside the
+    // kernel, so any = 1 is exact for every pixel; the only chunk-level effect
+    // of s3lp_any is whether `emis` exists, which sun_specular resolves on the
+    // device from red[1] (two post_chain_tail variants + pm_select).
+    uint32_t flags = (simple_on ? 1 : 0) | (s3lp_on ? 2 : 0) | 4 | 8 |
+                     (a.as("simple_ao_texture", "None") == "0" ? 16 : 0);
     Tensor alb = R.copy_of("surf.alb", st.need("alb", who));
     Tensor rough = R.copy_of("surf.rough", rr);
     Tensor metal = R.zeros("surf.metal", d3);
-    Tensor emis = (s3lp_on && s3lp_any) ? R.zeros("surf.emis", {Bn, H, W, 3}) : Tensor{};
+    Tensor emis = s3lp_on ? R.zeros("surf.emis", {Bn, H, W, 3}) : Tensor{};
     Tensor uvs = R.stat("MAT_UVSCALE");
     Tensor l1 = R.stat("MAT_L1EM").view({M, 3});
     Tensor l2;
@@ -282,8 +281,15 @@ static void pass_surface_pbr(Renderer& R, St& st) {
     st.t["fam_pix"] = fp;
     st.t["alb"] = alb; st.t["rough"] = rough; st.t["metal"] = metal; st.t["ao"] = ao;
     for (auto k : {"fam_pix", "alb", "rough", "metal", "ao"}) R.rec(k, st.t[k]);
-    if (emis) { st.t["emis"] = emis; R.rec("emis", emis); }
-    else st.t.erase("emis");
+    if (emis) {
+        st.t["emis"] = emis;
+        R.rec("emis", emis);
+        // device flag: emis exists in torch iff s3lp_any (red[1])
+        Tensor ef = R.scratch("surf.emis_flag", {1}, DType::U32);
+        R.cl->hold(red.buf);
+        R.cl->copy(*red.buf, 4, *ef.buf, 0, 4);
+        st.t["emis_flag"] = ef;
+    } else st.t.erase("emis");
 }
 
 // ------------------------------------------------------------------ blend_families
@@ -320,12 +326,6 @@ void blend_families(Renderer& R, St& st) {
         R.rec("wp_e", wp); R.rec("vcb", vcb); R.rec("zl_e", zl); R.rec("alb_b_fx", alb_b);
     }
     if (a.truthy("water_fancy")) {
-        auto it = st.h.find("water_counts_d");
-        if (it == st.h.end()) throw std::runtime_error("vkr_render: water counts not reduced");
-        double dv[3];
-        memcpy(dv, it->second.bytes.data(), 24);
-        int n_iter = (int)dv[0], ssr_n = (int)dv[1];
-        if (dv[2] > 0) throw std::runtime_error("REFUSED: water_fancy_shade does not port the rain loop");
         json ov = a.g("WATER_OV");
         if (ov.is_object()) for (auto& [k, v] : ov.items()) if (json_truthy(v))
             throw std::runtime_error("REFUSED: water_fancy_shade does not port WATER_OV overrides");
@@ -337,13 +337,16 @@ void blend_families(Renderer& R, St& st) {
         Tensor weff = R.stat("WEFFECT"), noise = R.stat("_WATER_NOISE");
         int weff_n = (int)weff.dim(0);
         // frame = cat(eye, fwd, tsec) (B,7) -- host rows of this chunk
-        std::vector<float> fr(size_t(Bn) * 7);
+        std::vector<float> fr(size_t(Bn) * 7 + 3, 0.f);
         const HostArr &he = st.h.at("eye"), &hf = st.h.at("fwd"), &ht = st.h.at("tsec");
         for (int b = 0; b < Bn; b++) {
             for (int k = 0; k < 3; k++) { fr[b * 7 + k] = he.f32()[b * 3 + k]; fr[b * 7 + 3 + k] = hf.f32()[b * 3 + k]; }
             fr[b * 7 + 6] = ht.f32()[b];
         }
-        Tensor frame = R.upload_vec("surf.water_frame", {Bn, 7}, DType::F32, fr);
+        Tensor frame = R.upload_vec("surf.water_frame", {Bn * 7 + 3}, DType::F32, fr);
+        // n_iter / ssr_n / inv_ssr_n: water_counts.comp maxima (dispatched in
+        // surface_pbr) finished on the device into frame[B*7 + 0..2]
+        R.run("water_counts_fin", 1, {st.need("water_red", who), frame}, Push().u(Bn));
         auto P = a.gv("proj");
         if (P.size() != 16) throw std::runtime_error("vkr_render: water needs globals.proj (4,4)");
         double sx = (float)((double)(float)P[0] * 0.5), sy = (float)((double)(float)P[5] * 0.5);
@@ -356,8 +359,8 @@ void blend_families(Renderer& R, St& st) {
         for (uint32_t pid : {0u, 1u}) {
             Push p;
             p.u(N).i(H).i(W).i(ncol(R)).i(tf_edge(R)).i(weff_n)
-                .i(fam_id(R, "FAM_WATER_FANCY", "csgo_water_fancy.vfx")).i(n_iter).i(ssr_n).u(pid)
-                .f(1.0f / (float)W).f(1.0f / (float)H).f(1.0f / (float)ssr_n).f(sc).f(bi).f(sx).f(sy)
+                .i(fam_id(R, "FAM_WATER_FANCY", "csgo_water_fancy.vfx")).i(0).i(0).u(pid | 2u)
+                .f(1.0f / (float)W).f(1.0f / (float)H).f(0.0).f(sc).f(bi).f(sx).f(sy)
                 .f(sd[0]).f(sd[1]).f(sd[2]).f(scol[0]).f(scol[1]).f(scol[2]).f(sky[0]).f(sky[1]).f(sky[2]);
             R.run("water_fancy_shade", groups(N), bufs, p);
         }
@@ -375,6 +378,7 @@ static void pass_sfam(Renderer& R, St& st) {
     Tensor wpos = st.has("wpos") ? st.t["wpos"] : st.need("wpos_o", who);
     Tensor eye = st.need("eye", who);
     Tensor alb_src = st.need("alb", who);
+    R.rec("sfam_alb_in", alb_src);
     bool bu = a.truthy("sf_black_unlit") && fam_id(R, "FAM_BLACK_UNLIT", "csgo_black_unlit.vfx") >= 0;
     bool vl = a.truthy("sf_vertexlit") && fam_id(R, "FAM_VERTEXLIT", "csgo_vertexlitgeneric.vfx") >= 0;
     if (!bu && !vl) return;
@@ -419,6 +423,8 @@ static void pass_sfam(Renderer& R, St& st) {
     st.t["unlit"] = unlit;
     R.rec("alb", alb);
     R.rec("unlit", unlit);
+    R.rec("sfam_alb", alb);
+    R.rec("sfam_unlit", unlit);
 }
 
 void register_surf(PassReg& r) {

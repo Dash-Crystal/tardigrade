@@ -457,11 +457,27 @@ static void sun_specular(Renderer& R, St& st) {
     Tensor d = R.dummy();
     double sg = a.truthy("spec_gain") ? a.af("spec_gain", 1.0) : 1.0;
     double eg = a.has_a("emissive_gain") ? a.af("emissive_gain", 1.0) : 1.0;
-    R.run("post_chain_tail", groups(N),
-          {rgb, alb, st.need("nrm", "sun_specular"), view ? view : d, rough, metal, st.need("ndl", "sun_specular"),
-           wet ? wet : d, pbr ? pbr : d, emis ? emis : d, unlit ? unlit : d},
-          Push().f4(a.v4("sun_dir")).f4(a.v4("SUN_COLOR")).u(N).u(alb.dim(-1)).u(flags)
-              .f(a.gf("SUN_ANGULAR_W", 0.04)).f(sg).f(eg));
+    auto tail = [&](const Tensor& out, uint32_t fl) {
+        R.run("post_chain_tail", groups(N),
+              {out, alb, st.need("nrm", "sun_specular"), view ? view : d, rough, metal,
+               st.need("ndl", "sun_specular"), wet ? wet : d, pbr ? pbr : d, emis ? emis : d,
+               unlit ? unlit : d},
+              Push().f4(a.v4("sun_dir")).f4(a.v4("SUN_COLOR")).u(N).u(alb.dim(-1)).u(fl)
+                  .f(a.gf("SUN_ANGULAR_W", 0.04)).f(sg).f(eg));
+    };
+    if (emis && st.has("emis_flag")) {
+        // torch's emis exists iff the chunk had an s3lp pixel (device flag):
+        // evaluate both and select, no host round trip
+        Tensor rgb0 = R.copy_of("light.composed0", rgb);
+        tail(rgb0, flags & ~4u);
+        tail(rgb, flags);
+        Tensor sel = R.scratch("light.composed_sel", rgb.shape);
+        uint64_t nw = rgb.nbytes() / 4;
+        R.run("pm_select", groups(nw), {rgb0, rgb, st.t["emis_flag"], sel}, Push().u(nw).u(1));
+        rgb = sel;
+    } else {
+        tail(rgb, flags);
+    }
     put(R, st, "composed", rgb);
 }
 

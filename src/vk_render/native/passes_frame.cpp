@@ -15,6 +15,8 @@
 // Host work per chunk: expand the ranges and split them by LOD_MODE (mmapped)
 // -> three int32 id lists uploaded (O(visible faces)); tri_mid_* also stay on
 // the host (MAT_FAM gathers, passes_geom._mat_fam).
+#include <algorithm>
+
 #include "renderer.hpp"
 
 namespace vkrn {
@@ -33,23 +35,54 @@ static void pass_lod_select(Renderer& R, St& st) {
     st.empty_view = false;
     if (json_truthy(B.g("VS_ON")))
         throw std::runtime_error("REFUSED: vkr_render: the vertex stage (VS_ON) is not ported");
-    // face ids per class
+    // Face ids per class WITHOUT a per-face host loop: a run-length index of
+    // LOD_MODE (built once) splits each visible run into per-class sub-runs;
+    // range_ids.comp expands them on the device.
+    static std::vector<int32_t> run_start, run_mode;
+    if (run_start.empty()) {
+        const NpyArray& ma = B.stat("LOD_MODE");
+        const int32_t* mode = ma.as<int32_t>();
+        size_t n = ma.numel();
+        for (size_t f = 0; f < n; f++)
+            if (f == 0 || mode[f] != mode[f - 1]) { run_start.push_back((int32_t)f); run_mode.push_back(mode[f]); }
+        run_start.push_back((int32_t)n);
+    }
     const NpyArray& vr = B.sched("vis_ranges");
-    const int32_t* mode = B.stat("LOD_MODE").as<int32_t>();
-    const int32_t* matid = B.stat("LOD_MATID").as<int32_t>();
-    std::vector<int32_t> ids[3];
+    std::vector<int32_t> runs[3], offs[3];
+    int64_t cnt[3] = {0, 0, 0};
     for (int r = 0; r < c.range_count; r++) {
         const int32_t* rr = vr.as<int32_t>() + 2 * size_t(c.range_begin + r);
-        for (int32_t f = rr[0]; f < rr[0] + rr[1]; f++) ids[mode[f]].push_back(f);
+        int32_t f = rr[0], end = rr[0] + rr[1];
+        size_t k = std::upper_bound(run_start.begin(), run_start.end(), f) - run_start.begin() - 1;
+        while (f < end) {
+            int32_t e = std::min(end, run_start[k + 1]);
+            int m = run_mode[k];
+            if (m < 0 || m > 2) throw std::runtime_error("lod_select: LOD_MODE out of range");
+            auto& rv = runs[m];
+            if (!rv.empty() && rv[rv.size() - 2] + rv.back() == f) rv.back() += e - f;   // merge
+            else { offs[m].push_back((int32_t)cnt[m]); rv.push_back(f); rv.push_back(e - f); }
+            cnt[m] += e - f;
+            f = e;
+            k++;
+        }
+    }
+    if (B.has_static("MAT_FAM") && !R.has_stat("LOD_FAM")) {
+        // per-face MAT_FAM[LOD_MATID] (passes_geom._mat_fam over the face table), once
+        const NpyArray& mi = B.stat("LOD_MATID");
+        const NpyArray& mf = B.stat("MAT_FAM");
+        std::vector<int32_t> lf = gather_i32(mf.as<int32_t>(), mf.numel(), mi.as<int32_t>(), mi.numel());
+        R.stat_host("LOD_FAM", {(int64_t)lf.size()}, DType::I32, lf.data(), lf.size() * 4);
     }
     const char* cls = "okb";
     static const std::vector<std::pair<std::string, std::string>> tabs[3] = {
         {{"tri_mat_o", "LOD_MAT"}, {"tri_mat2_o", "LOD_MAT2"}, {"tri_has2_o", "LOD_HAS2"},
-         {"tri_params_o", "LOD_PARAMS"}, {"tri_norm_o", "LOD_NORM"}, {"tri_mid_o", "LOD_MATID"}},
+         {"tri_params_o", "LOD_PARAMS"}, {"tri_norm_o", "LOD_NORM"}, {"tri_mid_o", "LOD_MATID"},
+         {"tri_fam_o", "LOD_FAM"}},
         {{"tri_mat_k", "LOD_MAT"}, {"tri_cut_k", "LOD_CUT"}, {"tri_norm_k", "LOD_NORM"},
-         {"tri_mid_k", "LOD_MATID"}},
+         {"tri_mid_k", "LOD_MATID"}, {"tri_fam_k", "LOD_FAM"}},
         {{"tri_mat_b", "LOD_MAT"}, {"tri_mat2_b", "LOD_MAT2"}, {"tri_has2_b", "LOD_HAS2"},
-         {"tri_params_b", "LOD_PARAMS"}, {"tri_norm_b", "LOD_NORM"}, {"tri_mid_b", "LOD_MATID"}}};
+         {"tri_params_b", "LOD_PARAMS"}, {"tri_norm_b", "LOD_NORM"}, {"tri_mid_b", "LOD_MATID"},
+         {"tri_fam_b", "LOD_FAM"}}};
     auto gather = [&](const std::string& key, const std::string& lod, const Tensor& idb, int64_t n) {
         Tensor src = R.stat(lod);
         int64_t C = src.shape.size() > 1 ? src.dim(1) : 1;
@@ -62,22 +95,20 @@ static void pass_lod_select(Renderer& R, St& st) {
     };
     for (int k = 0; k < 3; k++) {
         std::string s(1, cls[k]);
-        int64_t n = (int64_t)ids[k].size();
-        // host matid (MAT_FAM gather on the host, like passes_frame)
-        HostArr hm;
-        hm.dt = DType::I32;
-        hm.shape = {n};
-        hm.bytes.resize(size_t(n) * 4);
-        for (int64_t i = 0; i < n; i++) ((int32_t*)hm.bytes.data())[i] = matid[ids[k][i]];
-        st.h["tri_mid_" + s] = hm;
+        int64_t n = cnt[k];
         if (!n) {
             st.t.erase("tri_" + s);
             for (auto& [key, lod] : tabs[k]) st.t.erase(key);
             continue;
         }
-        Tensor idb = R.upload_vec("geo.ids_" + s, {n}, DType::I32, ids[k]);
+        int64_t Rn = (int64_t)offs[k].size();
+        Tensor rb = R.upload_vec("geo.runs_" + s, {Rn, 2}, DType::I32, runs[k]);
+        Tensor ob = R.upload_vec("geo.offs_" + s, {Rn}, DType::I32, offs[k]);
+        Tensor idb = R.scratch("geo.ids_" + s, {n}, DType::I32);
+        R.run("range_ids", groups(n), {rb, ob, idb}, Push().u(n).u(Rn));
         st.t["tri_" + s] = gather("tri_" + s, "LOD_FACES", idb, n);
-        for (auto& [key, lod] : tabs[k]) st.t[key] = gather(key, lod, idb, n);
+        for (auto& [key, lod] : tabs[k])
+            if (R.has_stat(lod)) st.t[key] = gather(key, lod, idb, n);
     }
     // clip over all vertices
     Tensor vph = R.stat("VS_VPOS_H");

@@ -52,13 +52,6 @@ static std::pair<Tensor, int> textures(Renderer& R) {
     return {t.as(DType::U32, {t.dim(0), t.dim(1), t.dim(2)}), (int)t.dim(1)};
 }
 
-// MAT_FAM[mids] on the host (passes_geom._mat_fam); empty when MAT_FAM absent
-static std::optional<std::vector<int32_t>> mat_fam(Renderer& R, const HostArr& mids) {
-    if (!R.B.has_static("MAT_FAM")) return std::nullopt;
-    const NpyArray& mf = R.B.stat("MAT_FAM");
-    return gather_i32(mf.as<int32_t>(), mf.numel(), mids.i32(), mids.numel());
-}
-
 static std::vector<int64_t> dims3(const St& st) { return {st.B, st.H, st.W}; }
 static std::vector<int64_t> dims4(const St& st, int64_t c) { return {st.B, st.H, st.W, c}; }
 
@@ -137,14 +130,13 @@ static void pass_albedo(Renderer& R, St& st) {
     R.rec("w_eff", weff);
     R.rec("alb_shade", alb);
     // opaque state (80_render_window.py:208-214, 583-640)
-    const HostArr& mids = st.h.at("tri_mid_o");
-    auto f_fam = mat_fam(R, mids);
+    bool f_fam = st.has("tri_fam_o");
     Tensor f_mid = st.need("tri_mid_o", "albedo");
     Tensor fg = R.scratch("geom.fg", d3, DType::U8), depth = R.scratch("geom.depth", d3);
     Tensor nrm = R.scratch("geom.nrm", dims4(st, 3)), fam_pix = R.scratch("geom.fam_pix", d3, DType::I32);
     Tensor own = R.scratch("geom.own_o", d3, DType::U8), mid_o = R.scratch("geom.mid_o", d3, DType::I32);
     Tensor i_o = R.scratch("geom.i_o", d3, DType::I32);
-    Tensor ffam = f_fam ? R.upload_vec("geom.f_fam_o", {(int64_t)f_fam->size()}, DType::I32, *f_fam) : f_mid;
+    Tensor ffam = f_fam ? st.t["tri_fam_o"] : f_mid;
     R.run("opaque_init", groups(npix),
           {rast, st.need("tri_norm_o", "albedo"), ffam, f_mid, fg, depth, nrm, fam_pix, own, mid_o, i_o},
           Push().u(npix).i(fam_unattr).u(f_fam ? 1 : 0));
@@ -165,11 +157,11 @@ static void pass_mask_class(Renderer& R, St& st) {
     R.rec("fam_pix_opaque", st.get("fam_pix")); R.rec("own_o_opaque", st.get("own_o"));
     if (!st.has("tri_k")) return;
     auto [texb, T] = textures(R);
-    auto f_fam = mat_fam(R, st.h.at("tri_mid_k"));
+    bool f_fam = st.has("tri_fam_k");
     Tensor fam_pix = st.get("fam_pix");
     bool has_fam = f_fam && bool(fam_pix);
     Tensor f_mat = st.need("tri_mat_k", "mask_class");
-    Tensor ff = has_fam ? R.upload_vec("geom.f_fam_k", {(int64_t)f_fam->size()}, DType::I32, *f_fam) : f_mat;
+    Tensor ff = has_fam ? st.t["tri_fam_k"] : f_mat;
     R.run("mask_class", groups(npix),
           {st.t["rast_k"], st.t["uv_k"], f_mat, st.need("tri_cut_k", "mask_class"),
            st.need("tri_norm_k", "mask_class"), ff, texb, st.t["alb"], st.t["nrm"], st.t["depth"],
@@ -200,11 +192,7 @@ static void pass_blend_class(Renderer& R, St& st) {
         return;
     }
     Tensor rast = st.t["rast_b"], tri = st.t["tri_b"];
-    const HostArr& mids = st.h.at("tri_mid_b");
-    auto f_fam = mat_fam(R, mids);
-    if (f_fam && R.B.truthy("water_fancy")) {   // _warn_census is a print only
-        (void)0;
-    }
+    bool f_fam = st.has("tri_fam_b");      // MAT_FAM[tri_mid_b], gathered on the device
     Tensor vp = interp(R, "geom.vp_b", rast, st.t["vpaint_attr"], tri);
     auto [texb, T] = textures(R);
     Tensor alb_b = R.scratch("geom.alb_b", dims4(st, 4));
@@ -224,7 +212,7 @@ static void pass_blend_class(Renderer& R, St& st) {
     Tensor fam_pix = st.get("fam_pix");
     bool has_fam = f_fam && bool(fam_pix);
     Tensor nb = st.need("tri_norm_b", "blend");
-    Tensor ff = has_fam ? R.upload_vec("geom.f_fam_b", {(int64_t)f_fam->size()}, DType::I32, *f_fam) : nb;
+    Tensor ff = has_fam ? st.t["tri_fam_b"] : nb;
     R.run("shade_blend", groups(npix),
           {rast, alb_b, nb, ff, st.t["alb"], st.t["nrm"], st.t["depth"], st.t["fg"],
            has_fam ? fam_pix : st.t["depth"], st.t["own_o"]},

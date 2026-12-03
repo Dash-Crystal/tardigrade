@@ -27,6 +27,55 @@ FetchContent pins: Vulkan-Headers, volk and glslang are at `vulkan-sdk-1.4.363.0
 VMA is at `v3.5.0`. nanobind comes from `python -m nanobind --cmake_dir`; if it is
 missing, the build fetches v2.9.2.
 
+The same build produces the native driver `build/bin/vkr_render` (CONTRACT.md
+"Native driver"). CMake targets: `vkr_core` (static library: `core/`), `_vkr`
+(nanobind front end, links `vkr_core`) and `vkr_render` (native front end,
+`native/`, also fetches nlohmann/json `v3.11.3` and stb for PNG writing; compiled
+with `-ffp-contract=off` so host float math follows Python op by op).
+
+```bash
+build/bin/vkr_render ~/tardigrade-render/bundles/inferno_p0_ego_prod --device 1 \
+    --out out/prod.mp4 [--png-dir DIR] [--aov-dump DIR] [--repeat K --no-video]
+VKR_DEVICE=1 .venv/bin/python -m pytest -q -s src/vk_render/tests/test_native.py
+# C++ vs the Python-driven Vulkan passes, AOV by AOV (0 differences expected):
+VKR_CHECK_SAVE=$PWD/out/pyvk GPU=1 src/vk_render/tools/e2e_run.sh ego 530 546 out/run --vk-check
+build/bin/vkr_render BUNDLE --device 1 --no-video --aov-dump out/native
+.venv/bin/python src/vk_render/tools/native_vs_pyvk.py out/native out/pyvk
+```
+
+### Native driver: measured (ws-2, RTX 5090, GPU 1, branch vk-native)
+Bundle `inferno_p0_ego_prod` (production flags, lod-per-frame, 2 teams of players,
+batch 2), `--repeat 41` (first pass = warm-up, 320 timed frames):
+
+| | fps | ms/frame |
+|---|---|---|
+| torch renderer (coordinator, p0_ego 444 frames) | 9 | |
+| Python-driven Vulkan (`--backend vulkan`, same run) | 72 render / 68 e2e | 14.1 wall, 2.0 GPU |
+| **vkr_render, no video** | **328** (344 with `--slots 3`, 272 with 1) | 3.05 wall, 2.47 GPU, 0.70 host record |
+| **vkr_render + libx264 writer thread** | **287** incl. encoder drain | |
+
+GPU ms/frame per pass (timestamps around every dispatch, full barrier between
+dispatches like the Python batch mode): lod_select 0.74 (world_clip over all
+8.4 M vertices + face gathers), raster 0.50, gt_baked 0.24, surface_pbr 0.14,
+blend_class 0.13, playermodels 0.11, albedo 0.07, everything else < 0.05 each.
+The loop is GPU-bound: host recording is 0.7 ms/frame and there is no mid-batch
+host sync (the Python passes' per-frame host decisions run on the device, see
+CONTRACT.md).
+
+Parity, same bundle (AOPROXY_SET patched to torch's, see the bundle note below):
+all 83 AOVs `vkr_render --aov-dump` and the Python-driven Vulkan passes
+(`VKR_CHECK_SAVE`) both produce are **bit-identical** on all 8 frames
+(rast_*, alb, nrm, fam_pix, dirocc, baked, csm, gt_rgb, composed, hdr,
+post_encode_u8, pre_blur_u8 incl. playermodels, post_blur_u8, ...). Against torch
+the residuals are the known ones (raster ties, float64 weather/lighting): frame gate
+PASS, frac(|d|>4) 0.007-0.015 %.
+
+Bundle note: the v1 exporter's `globals.AOPROXY_SET` differs from the set torch's
+render uses (bundles inferno_p0_ego_prod and surf_fam: torch's dumps hold the sphere
+at (1.0096, -0.0474, 5.6697) r² 0.86 in both windows; the bundles hold other
+centres) -- dirocc then differs on ~50 % of pixels (max 0.02). And its `passes`
+list lacks `sfam` (vkr_render inserts it after `weather`, as passes_surf.register).
+
 ### Shaders
 CMake globs every top-level `shaders/*.comp|*.vert|*.frag` plus `core/shaders/*.comp`
 with `CONFIGURE_DEPENDS`. A new shader therefore builds on the next

@@ -57,7 +57,7 @@ struct BatchRec {
 };
 
 struct Stats {
-    std::map<std::string, double> pass_ms, kernel_ms;
+    std::map<std::string, double> pass_ms, kernel_ms, host_ms;
     std::map<std::string, int> kernel_calls;
     double gpu_ms = 0, sync_ms = 0;
     void add(const std::vector<vkr::CmdList::Timing>& t) {
@@ -188,6 +188,16 @@ int main(int argc, char** argv) {
         if (bundle.m.contains("passes"))
             for (auto& p : bundle.m["passes"]) passes.push_back(p.is_string() ? p.get<std::string>() : p.at("name").get<std::string>());
         if (passes.empty()) passes = kDefaultPasses;
+        // passes_surf.register inserts "sfam" right after "weather" at import
+        // time; a manifest written from a registry without it gets it here
+        if (!std::count(passes.begin(), passes.end(), "sfam")) {
+            auto it = std::find(passes.begin(), passes.end(), "weather");
+            if (it != passes.end()) {
+                passes.insert(it + 1, "sfam");
+                fprintf(stderr, "vkr_render: manifest pass list lacks 'sfam'; inserted after 'weather' "
+                                "(passes_surf.register)\n");
+            }
+        }
         std::string missing;
         for (auto& p : passes) if (!reg.fns.count(p)) missing += " " + p;
         if (!missing.empty()) throw std::runtime_error("REFUSED: vkr_render has no port of passes:" + missing);
@@ -280,8 +290,20 @@ int main(int argc, char** argv) {
         };
 
         auto t_start = std::chrono::steady_clock::now();
+        double writer_ms0 = 0;
         int k = 0;
-        for (int rep = 0; rep < repeat; rep++)
+        for (int rep = 0; rep < repeat; rep++) {
+        if (rep == 1) {
+            // --repeat K: pass 0 is the warm-up (static uploads, pipeline
+            // creation, first-touch allocations); time passes 1..K-1 only
+            for (int i = 0; i < slots; i++) harvest((k + i) % slots);
+            writer_ms0 = writer.write_ms;
+            stats = Stats{};
+            frames_done = 0;
+            t_wait = t_record = 0;
+            t_start = std::chrono::steady_clock::now();
+            fprintf(stderr, "vkr_render: warm-up pass done; timing %d more pass(es)\n", repeat - 1);
+        }
         for (int ci_call = 0; ci_call < (int)bundle.calls.size(); ci_call++) {
             const CallInfo& call = bundle.calls[ci_call];
             int b0 = call.f0, b1 = call.f0 + call.n;
@@ -343,7 +365,8 @@ int main(int argc, char** argv) {
                     if (p == kFirstPostchain && opt.aov)
                         for (auto& n : kPostchainIn) R.rec(n, st.get(n));
                     cl.label = p;
-                    reg.fns[p](R, st);
+                    { auto th = std::chrono::steady_clock::now(); reg.fns[p](R, st);
+                      stats.host_ms[p] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count(); }
                     if (p == "lod_select" && st.empty_view) { empty = true; break; }
                 }
                 int nb = c1 - c0;
@@ -368,7 +391,8 @@ int main(int argc, char** argv) {
                 // quirk: if EVERY chunk of a call is empty the playermodel pass is skipped
                 if (p == "playermodels" && br.rows.empty()) continue;
                 cl.label = p;
-                reg.fns[p](R, bst);
+                { auto th = std::chrono::steady_clock::now(); reg.fns[p](R, bst);
+                  stats.host_ms[p] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count(); }
             }
             Tensor frame = bst.has("frame") ? bst.t["frame"] : (bst.has("pre_blur_u8") ? bst.t["pre_blur_u8"] : enc_all);
             br.frame_rb = R.readback("frame", frame.nbytes());
@@ -378,6 +402,7 @@ int main(int argc, char** argv) {
             cl.submit();
             t_record += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
             k++;
+        }
         }
         for (int i = 0; i < slots; i++) harvest((k + i) % slots);
         auto t_gpu_done = std::chrono::steady_clock::now();
@@ -391,12 +416,12 @@ int main(int argc, char** argv) {
                 frames_done, wall, 1000.0 * frames_done / wall, 1000.0 * frames_done / wall_all);
         fprintf(stderr, "vkr_render: GPU %.3f ms/frame (timestamps); host record %.3f ms/frame, "
                         "fence wait %.3f ms/frame, mid-batch sync %.3f ms/frame, writer %.3f ms/frame\n",
-                stats.gpu_ms / n, t_record / n, t_wait / n, stats.sync_ms / n, writer.write_ms / n);
+                stats.gpu_ms / n, t_record / n, t_wait / n, stats.sync_ms / n, (writer.write_ms - writer_ms0) / n);
         std::vector<std::pair<double, std::string>> ps;
         for (auto& [p, ms] : stats.pass_ms) ps.push_back({ms, p});
         std::sort(ps.rbegin(), ps.rend());
         fprintf(stderr, "vkr_render: GPU ms/frame per pass:\n");
-        for (auto& [ms, p] : ps) fprintf(stderr, "  %-22s %8.3f\n", p.c_str(), ms / n);
+        for (auto& [ms, p] : ps) fprintf(stderr, "  %-22s GPU %8.3f   host record %8.3f\n", p.c_str(), ms / n, stats.host_ms[p] / n);
         if (!stats_path.empty()) {
             json j;
             j["frames"] = frames_done;
@@ -409,6 +434,7 @@ int main(int argc, char** argv) {
             j["sync_ms_per_frame"] = stats.sync_ms / n;
             j["slots"] = slots;
             for (auto& [p, ms] : stats.pass_ms) j["pass_ms_per_frame"][p] = ms / n;
+            for (auto& [p, ms] : stats.host_ms) j["host_record_ms_per_frame"][p] = ms / n;
             for (auto& [kk, ms] : stats.kernel_ms) {
                 j["kernel_ms_per_frame"][kk] = ms / n;
                 j["kernel_calls"][kk] = stats.kernel_calls[kk];

@@ -139,7 +139,7 @@ public:
     }
     // static bundle array, uploaded once (u8 arrays padded to 4 bytes)
     Tensor stat(const std::string& name);
-    bool has_stat(const std::string& name) const { return B.has_static(name); }
+    bool has_stat(const std::string& name) const { return static_.count(name) || B.has_static(name); }
     Tensor stat_host(const std::string& key, std::vector<int64_t> shape, DType dt, const void* data, size_t n);
     Tensor dummy();
 

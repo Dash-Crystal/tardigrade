@@ -1,5 +1,6 @@
 #include "output.hpp"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -40,7 +41,9 @@ void FrameWriter::open_sink(Sink& s) {
         a.push_back(x);
     }
     int p[2];
-    if (pipe(p)) throw std::runtime_error("vkr_render: pipe() failed");
+    // O_CLOEXEC: a later encoder child must not inherit this pipe's write end
+    // (it would keep the first encoder from ever seeing EOF)
+    if (pipe2(p, O_CLOEXEC)) throw std::runtime_error("vkr_render: pipe() failed");
     pid_t pid = fork();
     if (pid == 0) {
         dup2(p[0], 0);
