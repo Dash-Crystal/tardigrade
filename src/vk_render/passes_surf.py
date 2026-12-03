@@ -496,7 +496,11 @@ def k_frag_depth(env, depth, fg, N):
 
 
 def copy_buf(ctx, x, dtype="float32"):
-    """A fresh device copy (vkr Buffer) of x."""
+    """A fresh device copy (vkr Buffer) of x (on the device when x is a
+    Buffer of that dtype: copy_words.comp, no host round trip)."""
+    if _is_buf(x) and np.dtype(x.dtype) == np.dtype(dtype) and x.nbytes % 4 == 0:
+        from passes_light import _copy_into
+        return _copy_into(ctx, x, ctx.empty(x.shape, dtype))
     a = x.numpy() if _is_buf(x) else np.asarray(_np(x))
     return ctx.buffer(np.ascontiguousarray(a.astype(dtype, copy=False)))
 

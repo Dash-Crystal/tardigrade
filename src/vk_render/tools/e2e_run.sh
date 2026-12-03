@@ -4,6 +4,7 @@
 #   usage: src/vk_render/tools/e2e_run.sh <view> <tick_begin> <tick_end> <outdir> [extra argv...]
 # e.g.  e2e_run.sh ego 530 546 out/ego_check --vk-check --vk-torch-fallback surface_pbr,sfam
 #       e2e_run.sh ego 0 887 out/ego_speed            (video only, vulkan alone)
+#       CAMJSON=src/vk_render/tests/data/surf_fam.camera.json e2e_run.sh fam 0 8 out/fam --vk-check
 # Run from the repo root (the rsync of the worktree); GPU = $GPU (default 0).
 v=$1; tb=$2; te=$3; od=$4; shift 4
 R=~/tardigrade-render
@@ -18,7 +19,7 @@ ARGV=(src/counter_strike_render/gpu_render.py
   --playermodels $R/inputs/playermodels.json
   --playermodel-weapon-map $R/inputs/weapon_map.json
   --batch ${BATCH:-2} --preset 3 --preset-accept-gaps
-  --camera-json $R/inputs/p0_${v}.camera.json --tick-begin $tb --tick-end $te
+  --camera-json ${CAMJSON:-$R/inputs/p0_${v}.camera.json} --tick-begin $tb --tick-end $te
   --fps 32 --width 960 --height 540
   --out "$od/out.mp4" --backend vulkan "$@")
 echo "${ARGV[*]}" > "$od/argv.txt"

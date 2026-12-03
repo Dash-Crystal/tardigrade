@@ -193,6 +193,13 @@ def _level_tables(ctx):
     return lt
 
 
+def _alias_surf(st):
+    """passes_surf reads the per-vertex attributes as *_used."""
+    for a, b in (("vnrm_used", "vnrm_attr"), ("vtan_used", "vtan_attr"),
+                 ("vpos_used", "vpos_attr")):
+        st[a] = st.get(b)
+
+
 def _decide(st):
     """80_render_window.py:30-100: vertex stage, visibility, LOD level and
     the per-level segment_gather -- the renderer's own torch calls. Returns
@@ -322,6 +329,7 @@ def _select_resident(st, gs):
     if st.get("vpaint_attr") is not None:
         st["vpaint_attr"] = st["vpaint_attr"].view((N,))
     st["global_vertex_ids"] = True
+    _alias_surf(st)
     _tick("upload_select", t0)
     if _checking(st):
         _record_resident(st, gs, lt)
@@ -447,6 +455,7 @@ def _select_compat(st, gs):
         st["vpaint_attr"] = st["vpaint_attr"].view((n,))
     st["used"] = used_b
     st["global_vertex_ids"] = False
+    _alias_surf(st)
     _tick("compat_upload", t0)
     if _checking(st):
         _rec(st, "clip", clip_np)

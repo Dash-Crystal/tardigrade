@@ -304,8 +304,6 @@ if args.backend == "vulkan":
     __import__("passes_players").register(VK_PASSES, globals())  # playermodels
     __import__("passes_geom").register(VK_PASSES, globals())  # raster..blend, sky..b3
     __import__("passes_frame").register(VK_PASSES, globals())  # culling + LOD
-    if os.path.exists(os.path.join(_vk_src, "passes_surf.py")):
-        __import__("passes_surf").register(VK_PASSES, globals())  # surface set
     import passes_frame as _vk_frame                          # noqa: E402
 
     _VK_FALLBACK = [p.strip() for p in (args.vk_torch_fallback or "").split(",")
@@ -431,6 +429,8 @@ if args.backend == "vulkan":
     def _vk_ensure_wpos(st):
         """80:2652-2655: wpos = wpos_o (surface pass) or, if that pass left
         none, _interp(VS_VPOS[used], rast_o, local[m_op])."""
+        if st.get("wpos") is None and st.get("wpos_o") is not None:
+            st["wpos"] = st["wpos_o"]           # 80:2652 wpos = wpos_o
         if st.get("wpos") is not None or st.get("tri_o") is None:
             return
         ctx = st["ctx"]
@@ -620,6 +620,15 @@ if args.backend == "vulkan":
         if WARMING_UP[0]:
             return got
         got_aov = VK_STATE["last_aov"] or {}
+        _sd = os.environ.get("VKR_CHECK_SAVE")      # debug: keep both sides
+        if _sd:
+            os.makedirs(_sd, exist_ok=True)
+            _keep = [k for k in got_aov if k in ref_aov]
+            np.savez(os.path.join(_sd, f"vkcheck{VK_STATE['batches']:04d}.npz"),
+                     **{f"ref:{k}": ref_aov[k] for k in _keep},
+                     **{f"got:{k}": got_aov[k] for k in _keep},
+                     **{"ref:frame": ref.cpu().numpy(),
+                        "got:frame": got.cpu().numpy()})
         rows, first = [], None
         for k in got_aov:
             if k not in ref_aov:
