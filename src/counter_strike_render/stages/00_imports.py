@@ -1113,6 +1113,12 @@ parser.add_argument("--export-bundle", default=None, metavar="DIR",
                          "the same per-frame decision functions in the same "
                          "order (stages/82_vk_export.py), and the process "
                          "exits 0. Off by default; off is output-identical.")
+parser.add_argument("--vk-torch-fallback", default=None, metavar="PASS[,PASS]",
+                    help="DEBUG ONLY, needs --vk-check: fill the named "
+                         "vulkan passes (surface_pbr, sfam) from the torch "
+                         "AOVs of the same batch so the rest of the vulkan "
+                         "pipeline can run end to end while they are "
+                         "unported. Never a production path.")
 parser.add_argument("--encoder",
                     choices=("libx264", "h264_nvenc", "hevc_nvenc"),
                     default="libx264",
