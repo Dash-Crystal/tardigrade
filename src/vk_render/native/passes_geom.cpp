@@ -236,13 +236,12 @@ static void pass_sky_pass(Renderer& R, St& st) {
     flip_rows(R, composed, rgb, st.B, st.H, size_t(st.W) * 3 * 4);
     Tensor fg_f = R.scratch("geom.fg_f", dims3(st), DType::U8);
     flip_rows(R, st.t["fg"], fg_f, st.B, st.H, size_t(st.W));
-    // inv(SKY_MVP[:tb]) expanded to the chunk -- computed by the exporter with
-    // torch's own op (frames/sky_inv, row per frame of this chunk)
+    // inv(chunk mvp) per frame -- computed by the exporter with torch's own
+    // op on the chunk's batch (frames/sky_inv; FIXES.md #2)
     std::vector<float> inv(size_t(st.B) * 16);
     for (int i = 0; i < st.B; i++) memcpy(&inv[i * 16], R.B.frame_row("sky_inv", st.c0 + i), 64);
     Tensor invb = R.upload_vec("geom.sky_inv", {st.B, 4, 4}, DType::F32, inv);
-    bool lpf = R.B.truthy("lod_per_frame");
-    int tb = lpf ? 1 : st.B;
+    int tb = st.B;   // torch inverts the chunk's own batch (gemm when 1)
     double th = R.B.af("sky_cube_zrot", 115.0) * 3.141592653589793 / 180.0;
     auto push = [&](uint32_t wa) {
         return Push().u(st.B).u(st.H).u(st.W).i(N).f((float)std::cos(th)).f((float)std::sin(th))

@@ -304,11 +304,11 @@ if args.export_bundle:
             _XB["chunks"].append([call, b0 + c0, b0 + c1, roff, len(rng),
                                   int(empty), int(len(idx)), nfaces])
             _XB["chunk_t"].append(float((VS_FRAME0[0] + c0) * VS_DT))
-            # the sky camera torch uses for these frames: SKY_MVP[:Bc] of
-            # the WHOLE call's mvp (render_window sets SKY_MVP = mvp, and
-            # _post_chain slices it by the CHUNK's batch), inverted with the
-            # chunk's batch shape on the render device -- 45_sky.py:30.
-            sky_m = mvp[:c1 - c0]
+            # the sky camera torch uses for these frames: the CHUNK's own
+            # mvp (render_window sets SKY_MVP = mvp[c0:c1] per chunk since
+            # FIXES.md #2), inverted with the chunk's batch shape on the
+            # render device -- 45_sky.py:30.
+            sky_m = mvp[c0:c1]
             sky_inv = torch.linalg.inv(sky_m.float()).cpu().numpy()
             sky_m = sky_m.detach().float().cpu().numpy()
             for k in range(c1 - c0):
@@ -629,7 +629,8 @@ if args.export_bundle:
                 "SKY_LEVEL": float(np.float32(float(SKY_LEVEL))),
                 "tb1": 1 if args.lod_per_frame else 0,
                 "note": "inverse = frames/sky_inv (torch's own CUDA inverse "
-                        "of SKY_MVP[:Bc]); passes_geom expands it over B"}
+                        "of the chunk's mvp, FIXES.md #2); gemm when the "
+                        "chunk is one frame"}
         if args.playermodels:
             def v3(x):
                 return [float(t) for t in np.asarray(
@@ -742,7 +743,7 @@ if args.export_bundle:
                 ("fwd", np.float32, "(3,)"),
                 ("tsec", np.float32, "TIME_S row"),
                 ("sky_mvp", np.float32, "SKY_MVP row torch's sky uses "
-                                        "(quirk: SKY_MVP[:Bc] of the call)"),
+                                        "(the frame's own mvp)"),
                 ("sky_inv", np.float32, "torch.linalg.inv of it, computed "
                                         "on the render device with the "
                                         "chunk's batch shape"),
@@ -845,11 +846,10 @@ if args.export_bundle:
                     "how": "pixels listed in sched/hud_px are set to "
                            "hud_color (89_hud.py _hud_draw_segments)"},
             "quirks": [
-                "sky: torch draws chunk frame k with SKY_MVP[k] of the "
-                "whole call (render_window sets SKY_MVP = call mvp; "
-                "_post_chain slices [:Bc]); under --lod-per-frame every "
-                "frame's sky uses the call's FIRST camera. frames/sky_* "
-                "carry the matrix and inverse torch uses.",
+                "sky: each frame's sky uses its own camera (render_window "
+                "sets SKY_MVP = mvp[c0:c1] per chunk; the frame-0 sky "
+                "quirk was fixed, FIXES.md #2). frames/sky_* carry the "
+                "matrix and the inverse torch computes for the chunk.",
                 "empty-view chunk: black frame, +inf depth for the "
                 "playermodel pass; if EVERY chunk of a call is empty the "
                 "playermodel pass is skipped and pm_script does not "

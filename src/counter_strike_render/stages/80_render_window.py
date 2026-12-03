@@ -30,6 +30,10 @@ def render_window(mvp, eye, fwd, tsec=None):
     _ck = 1 if args.lod_per_frame else CHUNK
     for c0 in range(0, B, _ck):
         c1 = min(c0 + _ck, B)
+        # The sky camera is THIS chunk's frames. _post_chain takes
+        # SKY_MVP[:B_chunk]; with the whole batch's mvp there, every inner
+        # chunk under --lod-per-frame drew frame 0's sky (FIXES.md #2).
+        SKY_MVP = mvp[c0:c1]
         if VS_ON:
             # One evaluation per CHUNK; `--lod-per-frame` makes the chunk 1
             # and therefore makes the animation per-frame.  The time is the

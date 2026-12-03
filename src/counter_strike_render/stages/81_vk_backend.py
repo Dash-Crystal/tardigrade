@@ -543,7 +543,7 @@ if args.backend == "vulkan":
                 st = {"ctx": ctx, "mvp": mvp[c0:c1], "eye": eye[c0:c1],
                       "fwd": fwd[c0:c1],
                       "tsec": tsec[c0:c1] if tsec is not None else None,
-                      "sky_mvp": mvp, "batch_mvp": mvp, "batch_eye": eye,
+                      "batch_mvp": mvp, "batch_eye": eye,
                       "per_frame_visible": bst["per_frame_visible"],
                       "c0": c0, "c1": c1, "aov": {}, "check": check,
                       "aov_on": check}

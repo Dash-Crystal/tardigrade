@@ -32,3 +32,26 @@ which hid it; it was the only residual left between Vulkan and torch
 **Effect.** torch frames change by 1 code on ~0.001% of pixels (ego prod window).
 Vulkan world path vs torch: `post_encode_u8` (everything before players) is now
 **bit-identical** (was ≤1 code); `composed`, `hdr`, `encoded` exact.
+
+## 2. Sky drew the batch's first camera under `--lod-per-frame`
+
+**Wrong.** `render_window` set `SKY_MVP = mvp` for the whole batch, and
+`_post_chain` takes `SKY_MVP[:B_chunk]`. Under `--lod-per-frame` every inner
+chunk is one frame, so every frame of a batch drew frame 0's sky (production
+batch 24: the sky lagged the camera by up to 23 frames). The Vulkan passes, the
+native driver and the exporter all reproduced the quirk for parity.
+
+**Changed.** torch: `SKY_MVP = mvp[c0:c1]` at the top of each chunk
+(`80_render_window.py`), so `_post_chain` gets the chunk's own cameras; without
+`--lod-per-frame` one chunk is the whole batch, so that path is unchanged.
+Vulkan Python (`passes_geom.pass_sky_pass` uses the chunk's `st["mvp"]`, inverse
+on the chunk's batch, `gemm` when it is one frame), native
+(`passes_geom.cpp`, `tb = st.B`), exporter (`frames/sky_inv` = torch inverse of
+`mvp[c0:c1]`; manifest notes updated); `st["sky_mvp"]` removed.
+
+**Effect.** Measured with `--batch 8 --vk-check` (ego prod window): torch's
+`sky` for frames 4–7 (camera moving) now differs from frame 0's by up to 1.55
+(mean 0.03–0.18 linear) where before all 8 were identical; Vulkan `sky` is
+bit-identical to torch. This window shows no sky pixels on screen, so final
+frames are unchanged here; any view with visible sky changes on every
+non-first frame of a batch.
