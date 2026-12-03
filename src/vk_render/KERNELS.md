@@ -436,3 +436,448 @@ full-frame parity run will show them.
   `DIROCC_S/H/W`, `SS_S/H/W`, `PROJ_NEAR/FAR`, the `FAM_*` ids, and the
   `args.*` values listed in each row.
 - **Per frame:** `mvp`, `torch.linalg.inv(mvp)` (sky), `eye`, `fwd`.
+
+---
+
+# Wave 2 — surface set, census families, post-chain tail
+
+Status: **all 36 kernels compile** (the 26 from wave 1 plus 10 new), with
+the same glslangValidator invocation as wave 1. None has been run.
+
+New shared helpers:
+- `common/tmath.glsl`: torch semantics for pow, lerp, the family blend,
+  reductions, cross and sign.
+- `common/sample_u8.glsl`: the `VKR_DEFINE_SAMPLE_U8` macro, which
+  generates a uint8-page bilinear-wrap fetch, and `VKR_E2`, which reads
+  a side-table column.
+- `common/sf_fog.glsl`: the small families' gradient and cube fog blocks.
+
+No wave-1 kernel and no wave-1 common file was modified. Where this
+section contradicts the wave-1 text above, this section wins.
+
+## Production configuration, re-verified (corrects wave 1 twice)
+
+These findings were re-derived from the source and checked against the
+reference logs on ws-2.
+
+**Which log is the reference.** `~/tardigrade-render/out/headfix.log` is
+the working production run. `out/head.log` used the same command line,
+but it crashed in `water_fancy_shade` with "expected dtype float for
+`weight` but got dtype c10::Half". That tree loaded
+`MAT_EXT2 = ....half()`. This repo's stage files are byte-identical to
+the headfix tree (`MAT_EXT2` float32, 05_part.py:19). Every kernel
+therefore assumes float32 `MAT_EXT2` values.
+
+**Normal map and specular: both ON.** The earlier survey said "flat
+face normals, no specular". It read the flags at the wrong point.
+- `_apply_preset` (03_part.py) leaves `specular = normal_map =
+  vertex_normals = False`. An argparse/preset dump taken there reads
+  "no specular, flat normals". The scratchpad `args_dump.py` stops at
+  this point too.
+- 04_part.py:749-789 (`_IMPLIES`) runs after it. With `--fam-side` and
+  the default `--simple-shading 1` / `--s3lp-shading 1`, it turns on
+  `--specular --normal-map --vertex-normals`.
+
+Evidence from headfix.log:
+- It prints "csgo_simple's roughness is the normal map's BLUE channel …;
+  turned on --specular, --normal-map, --vertex-normals".
+- It prints "--normal-map: shaded normal departs the geometric one by
+  mean 3.0783 deg, p95 8.8636, max 51.7637 over 1,036,739 covered px".
+- The term table shows the specular and roughness terms live:
+  - `surface.roughness_ref_z` has mean 0.614, so the reference .z
+    roughness is in use.
+  - `compose.direct_specular` is non-zero.
+  - `sun.specular_ggx` has mean 0.00305, with only 26.35% of pixels at 0.
+
+**Where flat face normals remain.** The MASK and BLEND classes write
+the per-face `sub_norm` into `nrm` on the pixels they win (mask_class,
+shade_blend). Only OPAQUE pixels carry the normal-mapped vertex normal.
+So the survey's claim is correct for mask and blend pixels and wrong for
+opaque ones.
+
+**`gt_spec_cube` returns zeros in production.** Wave 1 said it was
+non-zero with `--probe-npz`; that is wrong.
+- 50_lighting_csm.py:1011-1014 returns `zeros_like(baked_irr)` when
+  `CUBE is None and SH is None`.
+- `CUBE` needs `--ibl-cube` (03_part.py:1515). `SH` needs `--cube-probes`
+  together with `--ibl-sh`, `--ibl-spec` or `--cubemap-refraction`
+  (03_part.py:1448). Production passes none of these.
+- `--probe-npz` only feeds the q1 box projection, which comes after the
+  early return.
+- headfix.log prints "GAP spec-cube: neither --ibl-cube nor --cube-probes
+  given; the environment specular has no radiance to fetch".
+
+**The legacy sun GGX lobe is live, on top of gt_compose.**
+- 40_post_chain.py:765 is `if view is not None:`. It is not gated on
+  `gt_on`. The comment at :769-773 says this block is skipped under
+  `--gt-lighting`, but the code does not skip it.
+- `view_o` exists because `--specular` is on. So production adds a
+  second sun highlight after gt_compose and lmg_family_shade. It uses
+  `sun_specular_ggx`, the `wet_f0` term, the sun-angular roughness floor,
+  and `pbr_mask = own_o`.
+- The live `sun.specular_ggx` row in headfix.log confirms this.
+
+**Other post-chain tail terms:**
+- **Emissive (:828)** exists only when `simple_dispatch` found a
+  csgo_simple_3layer_parallax pixel in the chunk. It is that family's
+  layer emissive plus the transmissive sun term. `--emissive` and
+  `--self-illum` are off.
+- **Unlit mix (:833)** is live in every production chunk. The SFAM block
+  always runs and sets `unlit_o` to the max over the black_unlit and
+  vertexlit masks.
+- **Absent terms:** `sh_spec` (no `--ibl-spec`), `transmissive` (no
+  `--transmissive`) and fog (`--fog` off).
+
+**`lm_atlas` is live; wave 1 said "probably dead".** Its output
+`indirect` is the baked-irradiance input of csgo_vertexlitgeneric
+(80_render_window.py:3016-3020, `--sf-vertexlit-baked lightmap`).
+
+**Static combos actually selected** (headfix.log, "small families" line):
+- csgo_effects is static 10 = additive + depth_feather.
+- csgo_vertexlitgeneric is static 531 = spec_direct + spec_indirect +
+  detail + tint_mask, with fog always on and dyn 4 = lightmap.
+
+**Census data** (de_inferno fam_side.pt, read on ws-2):
+
+| family | materials | notable values |
+|---|---|---|
+| csgo_simple | 2-5, 82, 98, 131, 132, 139, 163, 202 | |
+| s3lp | 112, 124, 125 | layer-1 offsets −90.4 / −120 / −120; layer-2 offsets −358.9 / 0 / 0; layer-1 emissive 0 / 4.5 / 8 |
+| vertexlit | 86-91, 95 | |
+| effects | 81 | |
+| black_unlit | 80 | fog on |
+| water | 85 | reflection_type 2; refraction, caustics, interaction on; wave_iter 3; ssr_steps 32; **wf_rain_strength 0** |
+
+In headfix's fixture none of vertexlit, black_unlit or water drew a
+pixel, and effects drew none either. csgo_simple drew 2961 pixels.
+
+## Kernel table (wave 2)
+
+### Opaque PBR surface set (80_render_window.py:595-1216)
+
+| kernel | torch source | inputs → outputs | dispatch | globals / constants from Python |
+|---|---|---|---|---|
+| `gt_ref_normal_rough` | 80_render_window.py:608-640 (NRM_PAGES branch), :886-894 (rough = ref_rough), :1006-1015 (AO page); `sample_pages` 30_samplers.py:270; `gt_ref_normal_rough` :134; `octa_normal_decode` passes/weapon.py:149 | rast_o, uv_o, w_eff, f_mid i32 = sub_mid[m_op], MAT_NRM1/MAT_NRM2/MAT_AO i32, NRM_PAGES u32, AO_PAGES u32 → nmap (B,H,W,4), ref_rough (= `rough`), ao_o, mid_o i32 | ceil(BHW/256) | push npix, NRM_EDGE (64), AO_EDGE (64). Both page arrays are uint8 (294,64,64,4). Python fills `metal = 0` (`--metal-mode zero`). |
+| `apply_normal_map` | 80_render_window.py:597-600, :645-648, :673-678, :882-883; `apply_normal_map` 30_samplers.py:293 | n_geo (raw interpolated VS_VNRM), tan4 (VS_VTAN), nmap, wpos_o (VS_VPOS), eye (B,3) → n_geo_o = _nrm(n_geo), nrm, view_o | ceil(BHW/256) | push npix, hw, normal_strength = float32(args.normal_strength) (1.0). Must run BEFORE mask_class / shade_blend, which overwrite `nrm` on the pixels they win. |
+| `simple_dispatch` | 80_render_window.py:1201-1216; `simple_dispatch` 57_simple3lp.py:262; `simple_surface` 56_alpha_test.py:521; `simple3lp` 57_simple3lp.py:3; `gt_decode_normal` :506; `_axis3` 56_alpha_test.py:502 | rast_o, f_mid, fam_pix (opaque class only, as at :1201), MAT_EXT2 + cols(20), uv_o, uv2_o, vc_o, nmap, raw n_geo (for the neighbour finite differences), tan4, wpos_o, eye, MAT_UVSCALE, t_slots (6,M) = [T_SIMPAO, T_L1COL, T_L2COL, T_L0MASK, T_S3TINT, T_L2CUBE], MAT_L1EM, MAT_L2EM, FAMTEX → IN/OUT alb.rgb, rough, metal, ao; OUT emis (B,H,W,3), written only if s3lp_any | ceil(BHW/256) | push (88 B): sun_dir, SUN_COLOR, npix, W, H, TF (512), ncol, nmat, FAM_SIMPLE (5), FAM_SIMPLE_3LP (6), flags (SIMPLE_ON, S3LP_ON, **simple_any / s3lp_any = per-chunk `bool((fam_pix == id).any())`**, `simple_ao_texture == '0'`), the six string axes (2 bits each, all 'auto'), float32 of s3lp_refract1 (0), s3lp_refract2 (0), s3lp_layer2_fresnel (1.0), s3lp_depth_scale (0.0254). MAT_UVSCALE is computed on the CPU at load (05_part.py:745-762). |
+
+Order inside the opaque class:
+1. `interpolate` (uv, uv2, vc, vp, VNRM, VTAN, VPOS)
+2. `shade_albedo`
+3. `gt_ref_normal_rough`
+4. `apply_normal_map`
+5. Python sets `fam_pix = where(fg_o, MAT_FAM[mid_o], FAM_UNATTRIBUTED)` and `metal = 0`.
+6. `simple_dispatch`
+7. The mask class (`mask_class`) runs next.
+
+### Census families
+
+| kernel | torch source | inputs → outputs | dispatch | globals / constants from Python |
+|---|---|---|---|---|
+| `sf_effects_shade` | 55_water.py:1217-1390; call site `_shade_blend` 80_render_window.py:1629-1651 | rast_b, sub_norm[m_bl], sub_mid[m_bl], MAT_FAM, MAT_EXT2 + cols(28), ttab (4,M) = [T_SF_FXM1, T_SF_FXM2, T_SF_FXM3, T_SF_FXTINT], FAMTEX, uv_b, wp_e (VS_VPOS on rast_b), vcb, zl = frag_depth(**depth_o, fg_o**) (opaque class only), eye, fwd, tsec (B), fogcb → IN/OUT alb_b (blend scratch, rgb and alpha) | ceil(BHW/256) | push (40 B): npix, hw, ncol, nmat, TF, FAM_EFFECTS (11), flags (SC backfaces, depth_feather, tint_mask, fog, additive), invS = f32(1)/f32(0.0254), lin_sc = f32(2/p23), lin_bi = f32((p22−1)/p23), with PROJ_NEAR 0.05 / PROJ_FAR 800 evaluated in double |
+| `water_fancy_shade` | 55_water.py:3-791 (amb = lm = None → 0.5, shadow = None → 1, no MOIT); 20_part.py:1056-1142 (`_water_blue_noise`, `_water_defaults`, `_water_effects`, `_water_slot`, `water_axis`); 13_part.py:255 `_lin_depth`, :779 / :790 `_fwidth_len` / `_fwidth_scalar`; 60_character.py:1210-1255 (`_water_reflect`, `_water_project`, `_water_tap`, `_WPROJ_SX/SY`); composite 80_render_window.py:1743-1770 | rast_b, f_mid i32 (Fb), f_norm (Fb,3), MAT_FAM, MAT_EXT2 + cols (97 keys, K_* order in the header), slots i32 (M,5) = [T_WWAVES, T_WFOAM, T_WDEBRIS, T_WDEBRISN, T_WEFFECT], FAMTEX, WEFFECT f32 (256,256,4), noise f32 (128,128,4), wpos (VS_VPOS on rast_b), vcb, scene = `alb` after the MASK class, scene_z = frag_depth(depth, fg after the MASK class), frame f32 (B,7) = [eye, raw fwd, tsec], cx_buf scratch (B,H,W) → IN/OUT alb_b on water pixels | ceil(BHW/256), **dispatched twice**: pass_id 0 writes `cx` (the caustic `cau[...,0]`, needed by its neighbours' `_fwidth_scalar`), then a barrier on cx_buf, then pass_id 1 shades and composites. `lodk` and the floor-normal cross product are recomputed from the neighbours' inputs. Requires H, W ≥ 2. | push (104 B): npix, H, W, ncol, TF, weff_n = 256, fam_water = FAM_WATER_FANCY (12), n_iter, ssr_n, pass_id, inv_W = f32(1)/f32(W), inv_H, inv_ssr_n, lin_sc, lin_bi, proj_sx = f32(proj[0,0]·0.5), proj_sy = f32(proj[1,1]·0.5), sun_dir, SUN_COLOR, SKY_TOP. Upload the `_WATER_NOISE` tile as torch builds it, because its sin hash is not reproducible in GLSL. Python computes `n_iter = clamp(int(max(wf_wave_iter over mid_b).clamp(min=1)), 1, 16)` and `ssr_n` the same way with the range [1, 64]; production gives 3 and 32. Python must REFUSE if `max(wf_rain_strength over mid_b) * args.water_rain > 0` (the rain loop is not ported) or if any WATER_OV override is set. |
+| `sf_black_unlit_shade` | 55_water.py:1092-1126 (+ `_sf_fog_cb` :996, `_sf_grad_fog_gated` :1023, `_sf_cube_fog_gated` :1045 with CUBE None); composite 80_render_window.py:2963-2988 | wpos, eye (B,3), mid_op, MAT_FAM, MAT_EXT2 + cols[sf_bu_fog_enabled], fogcb (26 floats) → IN/OUT alb (rgb; alpha = 1 on family pixels), IN/OUT unlit = max(unlit, on) | ceil(BHW/256) | push: npix, hw, ncol, FAM_BLACK_UNLIT (9), invS. Python zero-fills `unlit` first, because torch's `unlit_o` is None before this block. |
+| `sf_vertexlit_shade` | 58_vertexlit.py:32-281 + `_sf_normal_aa` :284 + `_sf_lazarov_dfg` :300; call site 80_render_window.py:2989-3053 | uv_o, uv2_o, mid_op, MAT_FAM, MAT_EXT2 + cols(17), ttab (5,M) = [T_SF_VLTINT, T_SF_VLAO, T_SF_VLMETAL, T_DETAIL, T_SF_VLDETMASK], FAMTEX, alb_src (a snapshot of alb taken before sf_black_unlit_shade), nmap, wpos_o, eye, n_geo_o, tan4, vc_o, **indirect** (lm_atlas output), dirocc_o, ss88_o, nrm, view_o, fogcb → IN/OUT alb, IN/OUT unlit | ceil(BHW/256) | push (84 B): npix, hw, W, ncol, nmat, TF, FAM_VERTEXLIT (7), flags (has_indirect, has_dirocc, has_ss88, SC detail / tint_mask / spec_indirect / spec_direct / translucent / alpha_test), invS, sun_dir, SUN_COLOR, AMBIENT_GROUND, AMBIENT_SKY (both 0 on de_inferno). Python must REFUSE if SF_COMBO["vertexlit"] enables decal, self_illum, additive or opaque_fade, or if `--sf-tools-vis` ≠ 0. |
+
+Call-site order for the blend class (`_shade_blend`, single layer, MBOIT off):
+1. After the MASK class, snapshot `alb` and run `frag_depth` on the
+   current `depth` / `fg`. This gives water's `scene` and `scene_z`.
+   It must happen before `shade_blend`, because `shade_blend` changes
+   `fg`.
+2. `frag_depth` on `depth_o` / `fg_o` gives effects' `zl`.
+3. `shade_albedo` (rast_b → alb_b).
+4. `sf_effects_shade`.
+5. `water_fancy_shade`, pass 0 then pass 1.
+6. `shade_blend`.
+
+Rewriting alb_b in place is exact because `--glass` is off. In torch,
+the glass branch runs before effects.
+
+The SFAM block runs after the mask and blend classes and weather_wet,
+and before `_post_chain`:
+1. Snapshot `alb`.
+2. `sf_black_unlit_shade`.
+3. `sf_vertexlit_shade`, with the snapshot bound as alb_src.
+
+The resulting `unlit` buffer is the `unlit` input of `post_chain_tail`.
+
+### Environment specular and post-chain tail
+
+| kernel | torch source | inputs → outputs | dispatch | globals / constants from Python |
+|---|---|---|---|---|
+| `gt_spec_cube` | 50_lighting_csm.py:951-1014 (the `CUBE is None and SH is None` early return); caller 17_part.py:81-83 | → env (N,3) = 0 | ceil(3N/256) | push n3. Bind the output as gt_compose.comp's `env`. Python must REFUSE if CUBE or SH is not None; the cube branches are not ported. |
+| `post_chain_ndl` | 40_post_chain.py:41-42, :94-104 (wet scatter), :110-126 (sunvis = ss88), :641-645 (the LMG `sun_wrap_scatter` at t = 0, which is the identity) | normal (final nrm), wet_sc_o, ss88_o → ndl (B,H,W) | ceil(BHW/256) | push sun_dir, npix, flags (has_wet_scatter, has_ss_shadow). Feeds `lmg_family_shade` (this replaces wave 1's "Python must compute ndl") and `post_chain_tail`. Python must REFUSE if `vis`, `irr` or `two_sided` is not None. |
+| `post_chain_tail` | 40_post_chain.py:93 (`linear`), :765-812 (legacy sun GGX via passes/lighting.py:413 `sun_roughness_floor` and :458 `sun_specular_ggx`), :828-832 (emissive), :833-839 (unlit mix) | IN/OUT rgb (after gt_compose and lmg_family_shade), albedo (final alb), normal, view_o, rough, metal, ndl, wet_f0_o, own_o (pbr_mask), emis, unlit | ceil(BHW/256) | push (52 B): sun_dir, SUN_COLOR, npix, alb_c, flags (has_wet_f0, has_pbr_mask, has_emis, has_unlit, has_view), sun_angular_w = float32(SUN_ANGULAR_W) (0.04), spec_gain (1.0), emissive_gain (1.0). Runs before the :851 flip. Python must REFUSE if `transmissive`, `sh_spec` or `fogin` is not None. |
+
+Order of the `_post_chain` work on the gt path, after the SFAM block:
+1. `post_chain_ndl`
+2. `gt_baked_probe`, then `gt_baked`
+3. `gt_csm_shadow`
+4. `gt_spec_cube` (zeros)
+5. `gt_compose`
+6. `lmg_family_shade` (uses the ndl from step 1)
+7. `post_chain_tail`
+8. flip
+9. `sky_pass`, then `hdr_store`, then `tone_encode`
+
+## Globals Python must supply (wave-2 additions)
+
+**Pages and textures**
+- `NRM_PAGES` and `AO_PAGES`: the pack's `mat_normal_pages` and `mat_ao_pages`, uint8 (294,64,64,4), bound as one RGBA word per texel.
+- `FAMTEX`: (6,512,512,4) uint8, bound as words; TF = 512.
+- `WEFFECT`: from 45_sky.py, a procedural stand-in, float32 (256,256,4).
+- `_WATER_NOISE`: the 128² tile, float32.
+
+**Per-material tables, int64 cast to int32**
+- `MAT_NRM1`, `MAT_NRM2`, `MAT_AO`
+- `T_SIMPAO`, `T_L1COL`, `T_L2COL`, `T_L0MASK`, `T_S3TINT`, `T_L2CUBE`
+- `T_SF_FXM1`, `T_SF_FXM2`, `T_SF_FXM3`, `T_SF_FXTINT`
+- `T_SF_VLTINT`, `T_SF_VLAO`, `T_SF_VLMETAL`, `T_SF_VLDETMASK`, `T_DETAIL`
+- `T_WWAVES`, `T_WFOAM`, `T_WDEBRIS`, `T_WDEBRISN`, `T_WEFFECT`
+
+**Other per-material tables**
+- `MAT_EXT2`, float32 in this tree. Bind it together with each kernel's
+  own `cols` list of `EXT2[key]` indices, in the order given in that
+  kernel's header.
+- `MAT_FAM` (int32), `MAT_UVSCALE`, `MAT_L1EM`, `MAT_L2EM`.
+
+**Per-face tables:** `sub_mid[m_op]`, `sub_mid[m_bl]`, `sub_norm[m_bl]`.
+
+**Per-vertex attributes, via `interpolate`:** `VS_VNRM[used]`,
+`VS_VTAN[used]`, `VS_VPOS[used]` (on rast_o and on rast_b),
+`uvs2[used]`, `vcolor[used]`.
+
+**Family ids**
+- FAM_SIMPLE 5, FAM_SIMPLE_3LP 6, FAM_VERTEXLIT 7, FAM_BLACK_UNLIT 9, FAM_EFFECTS 11, FAM_WATER_FANCY 12.
+- FAM_UNATTRIBUTED, for the `fam_pix` init.
+
+**Scalars**
+- `SUN_ANGULAR_W` (0.04).
+- `AMBIENT_SKY` and `AMBIENT_GROUND` (both 0).
+- `FOG_COLOR` = float32((c/255)**2.2) for c in [128, 172, 212].
+- `SKY_TOP`.
+- S = 0.0254, passed as f32(1)/f32(S).
+- PROJ_NEAR / PROJ_FAR and the `proj` diagonal.
+- The `_sf_fog_cb()` values: a 26-float SSBO, layout in common/sf_fog.glsl.
+- `args.normal_strength`, `args.spec_gain`, `args.emissive_gain`.
+- The `args.s3lp_*` values and the simple axis strings.
+- The SF_COMBO static flags.
+
+**Host reductions per chunk.** These decide control flow in torch:
+- simple_any and s3lp_any.
+- Water's n_iter and ssr_n.
+- The water rain gate.
+
+**Per frame:** tsec and fwd (effects, water).
+
+## Uncertainties (wave 2, specific)
+
+- **Norm / normalize reduction order (affects nearly everything).**
+  - The two wave-1 conventions disagree. `nrm_t` (ggx.glsl) is
+    sequential and unfused. wave-1 sky_pass assumes
+    `fma(z,z,fma(y,y,x*x))` for the same ATen norm kernel.
+  - ATen's NormTwoOps `acc + x*x`, compiled with `--fmad=true`, suggests
+    the fma form is the real one.
+  - Every `_nrm` here uses `nrm_t`. Settle it on the first parity run
+    and switch globally. That one change affects the octahedral decode,
+    the shading normal, `view_o`, the derivative floors, the s3lp frame
+    and the water normals.
+- **`torch.lerp`** (water) is ported as ATen's two-sided formula with one
+  fma per arm (`lerp_t`). `a + (b-a)*t` written out in Python
+  (`_SFCost.mix`, glsl_mix) is `mix_t`, unfused.
+- **`torch.cross`** is assumed uncontracted (`cross_t`). If nvcc emits
+  `fma(a1,b2,-a2*b1)`, the s3lp, apply_normal_map, vertexlit and water
+  frames change by 1 ulp.
+- **`normal @ sun_dir`** (post_chain_ndl) is a cuBLAS sgemv. The kernel
+  assumes the accumulation `fma(z,sz,fma(y,sy,x*sx))`.
+- **pow.** Non-special scalar exponents and all tensor exponents use
+  GLSL pow (exp2·log2), not CUDA powf. This applies to:
+  - the dfloor `**0.333`;
+  - the s3lp `ndv**0.7` and its layer-2 Fresnel `ndv**e`;
+  - the effects feather, fresnel and fade exponents;
+  - the vertexlit `_sf_normal_aa`;
+  - the water exponents 0.1, 3.5, 1.5, 1.1, 2.5 and 4.0, `lam*5`, and the
+    spec powers 300 and 3000 (these amplify the error);
+  - `linear = alb**2.2` in post_chain_tail.
+
+  Exponents 0, 1, 2, 3 and ±0.5 follow ATen's special cases
+  (`pow_scalar_t`), so the fog ramps, whose exponents are all 1.0, are
+  exact. `**4` and `**5` are multiply chains, as in wave 1.
+- **Transcendentals.** GLSL `atan`, `acos`, `exp2`, `sin`, `cos` and
+  `exp` are less precise than CUDA's on NVIDIA.
+  - These are used by: the s3lp layer-2 cube UV, `_sf_lazarov_dfg`, the
+    water wave phases and the water wobble.
+  - The wobble's arguments are world coordinates × 0.07, so they are
+    large; `t*65` and `t*3` are large too.
+  - This is the most likely broad source of difference on water pixels.
+    Expect sub-LSB noise there.
+- **Family blends are evaluated only on member pixels.**
+  - simple_dispatch, the SFAM composites, and the effects and water
+    composites keep torch's `x*(1-f) + y*f` form (`blend01_t`).
+  - simple_dispatch and water_fancy_shade evaluate the family function
+    only where f = 1. torch evaluates it on every pixel.
+  - A non-finite `y` on a non-member pixel gives NaN in torch (`y*0`)
+    but not here. Any such parity diff is a torch NaN artefact.
+- **Chunk-level `any()` gates.** When a chunk contains no s3lp pixel,
+  torch's `emis` stays None, so Python must pass `has_emis = 0` to
+  post_chain_tail. Numerically the extra term is +0 either way.
+- **Derivative floors.** The simple/s3lp dfloor, vertexlit
+  `_sf_normal_aa` and water `lodk` / floor-normal re-normalise or
+  recompute each neighbour's input in-kernel. This is the same
+  arithmetic as torch's full-frame tensors, but it depends on
+  interpolate.comp writing nvdiffrast's zeros at uncovered neighbours.
+- **Divisions.**
+  - tensor/tensor and reciprocal sites use `div_rn`: the s3lp `1/inv_ndv`
+    and `1/uvscale`, the effects and vertexlit divides, and all water
+    divides.
+  - Plain `/` remains in the octahedral `n/|n|` and the post_chain_tail
+    `a2/denom`.
+  - tensor/python-scalar divisions use float32 reciprocals.
+- **Water's Python-double terms.** The loop weight `k = i/max(n_iter-1,1)*2`
+  and the phase increment `3.5/(i+1)` are Python doubles in torch and
+  float32 here. They are exact for n_iter = 3; double rounding can differ
+  by 1 ulp in rare cases.
+- **Water's SSR march stops at the first hit.** torch keeps iterating
+  with frozen outputs, so this should be exact.
+- **The legacy sun lobe uses the OPAQUE `view_o` on mask and blend
+  pixels.** torch does the same, and `own_o` as `pbr_mask` zeroes the
+  lobe there.
+- **`simple_surface` takes its roughness from `nmap.z`.** That channel is
+  the re-encoded tangent normal's `_nts.z*0.5+0.5`, not a roughness. The
+  port keeps it literally, because torch builds `nmap` that way
+  (80_render_window.py:639).
+- **effects and water read different depth.** Effects' `_zl` uses the
+  opaque-only `depth_o` / `fg_o`. Water's `scene_z` uses the depth/fg
+  composited after the mask class. That takes two different `frag_depth`
+  dispatches.
+
+## Production path coverage checklist (world path, `--preset 3 … --fam-side …`)
+
+Every pass that executes in `render_window` and `_post_chain` under the
+production flags, in torch order, with what implements it.
+
+"Python" means a trivial host or torch op or a reduction, with no
+per-pixel shading.
+
+"dead" means the pass is computed, but its result cannot reach the
+frame under these flags.
+
+**Setup (once per run)**
+- [x] CPU/Python:
+  - pack and side-table load
+  - the `_IMPLIES` / census flag resolution
+  - `MAT_UVSCALE`
+  - lmuv band / `lm_valid`
+  - IRRMAP load + mips (or `irr_mip_downsample`)
+  - `GT_LM_OCC`, `PROBE_*`
+  - DFG LUT (dumped from torch)
+  - `gt_build_csm` (depth raster in torch / nvdiffrast)
+  - `AOPROXY_SET` (built on the first chunk)
+  - `_WATER_NOISE`, `WEFFECT`, `RIPPLE`, `SKY_CUBE`
+  - the fog CB
+
+**Per chunk: geometry**
+- [x] LOD, visibility, `used`, `sub_*` face tables and `clip = mvp @ VS_VPOS_H` → Python.
+- [x] Opaque, mask and blend rasters → core `Context.rasterize`.
+
+**Opaque class**
+- [x] `interpolate` for uv, uv2, vc, vp, VNRM, VTAN, VPOS and lmattr.
+- [x] `shade_albedo`.
+- [x] GTSURF albedo axes (texture animation, secondary UV, layer3, detail, decal, material reference) → all off, so identity.
+- [x] VMAT block → off.
+- [x] `depth_o`, `fg`, `own_o`, `fam_pix` init and `metal = 0` → Python.
+- [x] Reference normal / roughness / AO pages → `gt_ref_normal_rough`.
+- [x] Shading normal and `view_o` → `apply_normal_map`.
+- [x] FAMILY opaque hooks (parallax3, paint_vertex_colors, complex_tint, NONWORLD, `--unlit`, B2) → off.
+- [x] csgo_simple / s3lp → `simple_dispatch`.
+- [x] `--opaque-fade`, `--transmissive`, `--backfaces` → off.
+
+**Mask class**
+- [x] `interpolate` + `mask_class`.
+
+**Blend class**
+- [x] `interpolate`, then `shade_albedo`, then `sf_effects_shade`, then `water_fancy_shade` (2 passes), then `shade_blend`.
+- [x] The two `frag_depth` dispatches as described above.
+- [x] MBOIT → off.
+
+**Lightmap**
+- [x] lmattr `interpolate`.
+- [x] `lm_atlas` (`indirect`, live via vertexlit).
+- [x] `gt_lm_u` / `gt_lm_v` → inside `gt_baked`.
+
+**Screen-space targets**
+- [x] `frag_depth`, then `dirocc_depth_target`, then `aoproxy_splat`, then `dirocc_resolve`, then `ss_shadow_target`, then `ss_shadow_read`, then `weather_wet`, then `weather_wet_fwidth`.
+
+**Dead, so not ported**
+- [x] `sample_volume` (VOL) and `_bounce_chroma` feed only `ambient`, which the gt path overwrites with `b_irr`.
+- [x] The `probe` / `indirect` ambient stages (40_post_chain.py:148-235).
+- [x] The msaa depth attachment (diagnostic).
+- [x] `dgb_gbuffer` pack (diagnostic).
+- [x] All `_gt_value` / reach statistics.
+
+**SFAM block**
+- [x] `sf_black_unlit_shade`, then `sf_vertexlit_shade`.
+
+**`_post_chain`**
+- [x] `post_chain_ndl`.
+- [x] `gt_baked_probe` and `gt_baked`.
+- [x] gao (`dirocc` × AO page) → inside `gt_compose`.
+- [x] `gt_csm_shadow`, then min with ss88 → inside `gt_compose`.
+- [x] `gt_spec_cube` (zeros), then `gt_compose`.
+- [x] `lmg_family_shade`.
+- [x] `post_chain_tail` (legacy sun lobe, emissive, unlit).
+
+**Output**
+- [ ] **Flip (40_post_chain.py:851) → missing.**
+  - It needs a trivial copy kernel, or the top-down kernels must index
+    flipped.
+  - `sky_pass`, `hdr_store` and `tone_encode` all expect flipped input.
+- [x] `sky_pass`, then `hdr_store`, then `tone_encode`.
+- [x] CMAA → off.
+- [x] FSR → tier 0, so nothing runs.
+
+**After the world**
+- [ ] **`playermodel_pass` → out of scope.** It is called on every chunk;
+  with 0 players in the frustum it is a no-op.
+- [x] Flashbang alpha → Python, only on frames with flash data (none in p0_ego).
+- [x] Viewmodel → off.
+- [x] `b3_blur`.
+
+### Still missing (for the next wave)
+
+1. **The vertex stage and raster.** These belong to `vk_render/core`,
+   not to the kernels. This includes the per-chunk LOD/visibility face
+   selection, which stays in Python.
+2. **The row flip** at 40_post_chain.py:851, as a copy kernel.
+3. **Trivial per-pixel inits.** Any of these may stay in torch:
+   - `depth = where(fg_o, z, 1e9)`
+   - `fam_pix = where(fg_o, MAT_FAM[mid_o], FAM_UNATTRIBUTED)`
+   - `own_o = fg_o`
+   - `nrm` / `alb` init
+   - `metal = 0`
+   - `unlit = 0`
+   - the alb snapshots for water and vertexlit
+4. **Host reductions.** Python must compute these and pass them as push
+   constants:
+   - simple_any and s3lp_any
+   - water n_iter and ssr_n
+   - the rain refusal
+   - the `AOPROXY_SET` synthesis
+5. **Paths that are not ported, all off in production.** Python must
+   refuse each one rather than silently diverge:
+   - the cube and SH branches of `gt_spec_cube`
+   - water rain
+   - the vertexlit decal, self_illum and additive arms, and opaque_fade
+   - `--sf-tools-vis`
+   - the q0 `gt_compose`
+   - `--glass`
+   - the MBOIT blend path
+   - the aux-array normal fallback (a pack without `mat_normal_pages`)
+6. **Player models, viewmodel, decals and sprites.** These are out of
+   scope.
+7. **Numerical parity.** No kernel has been executed. The uncertainty
+   lists in wave 1 and wave 2 give the order to check:
+   1. interpolate pairing and FMA
+   2. norm reduction order
+   3. `alb**2.2` pow
+   4. the tensor/scalar division fast path
