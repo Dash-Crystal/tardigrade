@@ -2,6 +2,12 @@
 // vkr raster resolve: triangle-id image -> nvdiffrast rast output (u, v, z/w, id+1).
 // Port of RasterizeCudaFwdShaderKernel, nvdiffrast csrc/common/rasterize.cu:15-94
 // (nvdiffrast 0.4.0). Same expression order; fma() placed where nvcc contracts.
+// Wave 2 (vk-val-geom): CUDA `1.f/x` and `z/w` are IEEE divisions
+// (nvcc -prec-div=true), GLSL `/` is rcp-based -> div_rn. The 3-term sums
+// follow the contraction measured bit-exact on dr.interpolate:
+// a*b + c*d + e*f -> fma(e, f, fma(a, b, c*d)).
+#extension GL_GOOGLE_include_directive : require
+#include "common/fmath.glsl"
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
@@ -55,17 +61,18 @@ void main() {
     precise float a1 = fma(p2x, p0y, -(p2y * p0x));
     precise float a2 = fma(p0x, p1y, -(p0y * p1x));
 
-    precise float iw = 1.0 / (a0 + a1 + a2);
+    precise float asum = (a0 + a1) + a2;
+    precise float iw = div_rn(1.0, asum);
     precise float b0 = a0 * iw;
     precise float b1 = a1 * iw;
 
-    precise float z = fma(p2.z, a2, fma(p1.z, a1, p0.z * a0));
-    precise float w = fma(p2.w, a2, fma(p1.w, a1, p0.w * a0));
-    precise float zw = z / w;
+    precise float z = fma(p2.z, a2, fma(p0.z, a0, p1.z * a1));
+    precise float w = fma(p2.w, a2, fma(p0.w, a0, p1.w * a1));
+    precise float zw = div_rn(z, w);
 
     b0 = saturate_cuda(b0);
     b1 = saturate_cuda(b1);
-    precise float bs = 1.0 / max(b0 + b1, 1.0);
+    precise float bs = div_rn(1.0, max(b0 + b1, 1.0));
     b0 *= bs;
     b1 *= bs;
     zw = isnan(zw) ? 1.0 : clamp(zw, -1.0, 1.0);

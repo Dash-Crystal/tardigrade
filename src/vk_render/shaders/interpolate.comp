@@ -13,10 +13,14 @@
 //   tid == 0           -> out = 0
 //   else (b0,b1)=(rast.x, rast.y), b2 = 1 - b0 - b1,
 //        out = b0*attr[tri[t,0]] + b1*attr[tri[t,1]] + b2*attr[tri[t,2]]
-// CONTRACT.md: "verify empirically against nvdiffrast, do not assume" --
-// the vertex<->barycentric pairing and nvcc's FMA contraction of the
-// weighted sum (written below as fma(b2,a2,fma(b1,a1,b0*a0))) are the two
-// things parity must confirm.
+// nvdiffrast source (csrc/common/interpolate.cu, InterpolateFwdKernel):
+//   b2 = 1.f - r.x - r.y;  out[i] = b0*a0[i] + b1*a1[i] + b2*a2[i];
+// nvcc (default --fmad=true) contracts the sum as
+//   fma(b2, a2, fma(b0, a0, b1*a1))      -- b1*a1 is the rounded product.
+// VERIFIED bit-exact against dr.interpolate on the inferno_p0_ego dump
+// (uv_attr + rast_o -> uv_rast_o, 2 frames: 0 differing elements). The
+// first-wave guess fma(b2,a2,fma(b1,a1,b0*a0)) was 1 ulp off in 16% of
+// elements.
 //
 // Buffers (set 0):
 //   b0 rast  float32 (B, H, W, 4) contiguous    -- ctx.rasterize output
@@ -56,7 +60,7 @@ void main() {
     precise float b2 = 1.0 - b0 - b1;
     for (uint c = 0u; c < pc.C; ++c) {
         precise float v = fma(b2, attr[i2 + c],
-                              fma(b1, attr[i1 + c], b0 * attr[i0 + c]));
+                              fma(b0, attr[i0 + c], b1 * attr[i1 + c]));
         outv[ob + c] = v;
     }
 }

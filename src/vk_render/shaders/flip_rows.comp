@@ -1,0 +1,38 @@
+#version 460
+// flip_rows.comp -- torch `t.flip(1)` on a (B, H, ...) buffer: row h of
+// every frame is copied to row H-1-h.
+//
+// Ports the orientation change at stages/40_post_chain.py:877
+// (`rgb = rgb.flip(1)`, and `fg_f = fg.flip(1)` with it) between the
+// raster-orientation shading buffers (row 0 = NDC y = -1, nvdiffrast) and
+// the display-orientation sky / hdr / encode passes. Pure copy, exact.
+//
+// The row is moved as 32-bit words, so any dtype works as long as one row
+// is a whole number of words: float32 (B,H,W,C) -> row_words = W*C; uint8
+// (B,H,W) -> row_words = W/4 (W % 4 == 0; Python falls back to numpy
+// otherwise).
+//
+// Buffers (set 0):
+//   b0 src  uint32 (B*H*row_words)
+//   b1 dst  uint32 (B*H*row_words)   must not alias src
+// Push: B, H, row_words.   Dispatch: ceil(B*H*row_words/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint H;
+    uint row_words;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.B * pc.H * pc.row_words) return;
+    uint c = i % pc.row_words;
+    uint r = i / pc.row_words;          // b*H + h
+    uint h = r % pc.H;
+    uint b = r / pc.H;
+    dst[i] = src[(b * pc.H + (pc.H - 1u - h)) * pc.row_words + c];
+}

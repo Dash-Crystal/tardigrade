@@ -179,6 +179,27 @@ def render_window(mvp, eye, fwd, tsec=None):
                              ("tri_mid_o", sub_mid[m_op]),
                              ("tri_cut_k", sub_cut[m_mk])):
                 _aov(_an, _av, geo=True)
+            # per-face tables + per-vertex attributes the vk_render
+            # geometry kernels take as inputs (AOVS.md "Geometry, wave 2")
+            for _an, _av in (("tri_mat2_o", sub_mat2[m_op]),
+                             ("tri_has2_o", sub_has2[m_op]),
+                             ("tri_params_o", sub_params[m_op]),
+                             ("tri_norm_o", sub_norm[m_op]),
+                             ("tri_mat_k", sub_mat[m_mk]),
+                             ("tri_norm_k", sub_norm[m_mk]),
+                             ("tri_mid_k", sub_mid[m_mk]),
+                             ("tri_mat_b", sub_mat[m_bl]),
+                             ("tri_mat2_b", sub_mat2[m_bl]),
+                             ("tri_has2_b", sub_has2[m_bl]),
+                             ("tri_params_b", sub_params[m_bl]),
+                             ("tri_norm_b", sub_norm[m_bl]),
+                             ("tri_mid_b", sub_mid[m_bl]),
+                             ("uv2_attr", uvs2[used]),
+                             ("vc_attr", vcolor[used]),
+                             ("vpaint_attr", VPAINT[used]
+                              if VPAINT is not None else None),
+                             ("textures", textures)):
+                _aov(_an, _av, geo=True)
 
         uv2_attr = uvs2[used]
         vc_attr = vcolor[used]
@@ -437,7 +458,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                                    "input or passed it through")
             if AOV_ON:
                 for _an, _av in (("uv_o", uv_o), ("uv2_o", uv2_o),
-                                 ("vc_o", vc_o), ("w_eff", w_eff),
+                                 ("vc_o", vc_o), ("vp_o", vp_o),
+                                 ("w_eff", w_eff),
                                  ("mid_o", mid_op),
                                  ("mat2_o", sub_mat2[m_op][i_o]),
                                  ("has2_o", sub_has2[m_op][i_o]),
@@ -1375,7 +1397,9 @@ def render_window(mvp, eye, fwd, tsec=None):
 
         if AOV_ON:
             for _an, _av in (("alb_opaque", alb), ("fg_opaque", fg),
-                             ("nrm_opaque", nrm), ("depth_opaque", depth)):
+                             ("nrm_opaque", nrm), ("depth_opaque", depth),
+                             ("fam_pix_opaque", fam_pix),
+                             ("own_o_opaque", own_o)):
                 _aov(_an, _av)
         if int(m_mk.sum()):
             rast_k, fg_k, uv_k, mat_k, nrm_k, uvda_k = _raster(
@@ -1578,7 +1602,9 @@ def render_window(mvp, eye, fwd, tsec=None):
 
         if AOV_ON:
             for _an, _av in (("alb_mask", alb), ("fg_mask", fg),
-                             ("depth_mask", depth)):
+                             ("depth_mask", depth), ("nrm_mask", nrm),
+                             ("fam_pix_mask", fam_pix),
+                             ("own_o_mask", own_o)):
                 _aov(_an, _av)
 
         def _shade_blend(rast_b, fg_b, uv_b, mat_b, nrm_b, uvda_b):
@@ -1625,6 +1651,9 @@ def render_window(mvp, eye, fwd, tsec=None):
                                  if (MTINT is not None
                                      and args.model_tint != "always" and PBR)
                                  else None)
+            if AOV_ON:
+                _aov("alb_b", alb_b)
+                _aov("vp_b", vp_b)
             mid_b = sub_mid[m_bl][i_b] if PBR else None
             zb = rast_b[..., 2]
             a_raw = alb_b[..., 3]
@@ -2309,7 +2338,9 @@ def render_window(mvp, eye, fwd, tsec=None):
         # after, which is right: smoke at distance is fogged.
         if AOV_ON:
             for _an, _av in (("alb_blend", alb), ("fg_blend", fg),
-                             ("nrm_blend", nrm)):
+                             ("nrm_blend", nrm),
+                             ("fam_pix_blend", fam_pix),
+                             ("own_o_blend", own_o)):
                 _aov(_an, _av)
         if SMOKE_ON and (_mboit_rt is not None or args.mboit_resolve == "off"):
             _sz_lin = _lin_depth(_frag_depth(depth, fg))

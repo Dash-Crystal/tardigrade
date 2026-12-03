@@ -18,6 +18,16 @@ vec3 div_rn(vec3 a, float b) {
     return vec3(div_rn(a.x, b), div_rn(a.y, b), div_rn(a.z, b));
 }
 
+// Correctly rounded float32 sqrt (CUDA sqrtf; GLSL sqrt is an rsqrt-based
+// approximation on NVIDIA). sqrt in double then one rounding to float is
+// exact-rounded (53 >= 2*24+2 bits, no double-rounding hazard). Needs
+// shaderFloat64, which vkr enables when the device has it (all NVIDIA), so
+// it is opt-in: `#define VKR_SQRT_RN` before the include. Other kernels'
+// SPIR-V then carries no Float64 capability.
+#ifdef VKR_SQRT_RN
+float sqrt_rn(float x) { return float(sqrt(double(x))); }
+#endif
+
 // torch `tensor / python_scalar` on CUDA does NOT divide: ATen's
 // div_true_kernel_cuda takes the CPU-scalar fast path and multiplies by
 // opmath_t(1) / scalar (a float32 reciprocal, itself correctly rounded on
