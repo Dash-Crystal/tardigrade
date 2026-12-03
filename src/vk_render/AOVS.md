@@ -54,6 +54,7 @@ After visibility + LOD selection. `used` = unique vertex ids, `local` = faces
 remapped into `used`.
 | name | shape | dtype | meaning |
 |---|---|---|---|
+| lod_idx, lod_lvl | (C_vis,) | i32 | visible cluster ids (`visible.nonzero()`) and their LOD level (`bucketize`), per inner chunk (80:48-70) |
 | clip | (B,V,4) | f32 | clip-space vertices, `einsum(mvp, VS_VPOS_H[used])` (80:164) — the raster input |
 | uv_attr | (V,2) | f32 | per-vertex UV interpolated by the raster (after secondary-UV select) |
 | tri_o / tri_k / tri_b | (T,3) | i32 | local faces of the OPAQUE / MASK / BLEND class (`local[m_op]`...) — the `tri` the raster gets; `rast[...,3]-1` indexes these |

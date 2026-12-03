@@ -1350,3 +1350,97 @@ pixel, as torch's emis is None otherwise), `n_geo` (= n_geo_o), plus
 `alb`, `unlit`, `fam_pix`. Refusals: `--metal-mode` other than zero,
 `--sf-tools-vis`, vertexlit decal/self_illum/additive/opaque_fade or a
 baked mode other than lightmap, water rain or WATER_OV overrides.
+
+## End-to-end (measured): vk_render_window, per-frame geometry, speed
+
+Driver: `stages/81_vk_backend.py` `vk_render_window`. It follows the same
+control flow as `render_window`:
+1. `cluster_visibility` runs once per call on the batch mvp (VK_BATCH_PRE).
+2. Every other registry pass runs once per inner chunk: `_ck = 1` under
+   `--lod-per-frame`, else CHUNK. An empty view emits torch's zero
+   background and +inf depth.
+3. The chunk `post_encode_u8` and `zfc` are concatenated on the device
+   (`copy_words.comp`).
+4. `playermodels` and `b3_blur` run on the batch (VK_BATCH_POST).
+
+Everything is recorded inside one `ctx.batch()`. The only per-frame host
+transfers are:
+- the LOD selection (one packed pinned D2H, plus its uploads);
+- per-material readbacks of `face_seen.comp` (simple_any / s3lp_any, the
+  water counts);
+- the playermodel CPU side;
+- the final frame download.
+
+Sky uses the batch mvp (`st["sky_mvp"]`), matching torch's SKY_MVP
+semantics.
+
+Per-frame geometry is in `passes_frame.py` (VK_PASSES `cluster_visibility`
+and `lod_select`):
+- The decisions are the renderer's own torch calls.
+- The tables are resident on the device: all LOD levels concatenated, then
+  gathered per class by `gather_rows.comp`.
+- Triangles keep global vertex ids.
+- clip is `world_clip.comp` over the world vertex array. It is a
+  sequential fma chain and is **bit-identical** to torch's
+  `einsum("bij,nj->bni")` on every checked frame.
+- `80_render_window.py` captures `lod_idx` / `lod_lvl` (gated), so
+  `--vk-check` compares the visible cluster set and the LOD level per
+  chunk.
+
+Blend class: `passes_geom.blend_class` calls `st["blend_families"]`
+(passes_surf: effects, then water) between shade_albedo and the composite.
+This is the only effects call. Under check, `alb_b` is torch's
+pre-families value, and `rgb_b`/`a_raw_b` are post-families.
+
+**--vk-check with production flags** (REFERENCE_DUMPS.md argv, ticks
+530-546, 8 frames per view). All passes run on Vulkan, with no torch
+fallback.
+- lod_idx, lod_lvl, clip, every tri_* table and the gathered attributes
+  are identical at tolerance 0. This holds in 16/16 batches of the four
+  views and 2/2 batches of surf_fam.
+- The first non-identical AOV is always `rast_o`. This is the core raster
+  residual: 0.015-0.03% of pixels change triangle id at z ties.
+- Off the raster-id-mismatch pixels (dilated 2 px), every intermediate is
+  exact, with two exceptions:
+  - 1-ulp `alb` (torch's float64 weather tail);
+  - a handful of `ss_shadow` taps that march into mismatched pixels.
+- The frame has 0 px > 4/255 off the mismatch pixels in ego, and 1 px in
+  surf_fam.
+
+| window | frames | gate | PSNR (min..max) | worst % px > 4/255 | max region > 16 |
+|---|---|---|---|---|---|
+| p0_ego_prod | 8 | 8/8 PASS | 62.8..69.4 | 0.015 % | 4 |
+| p0_gow_prod | 8 | 8/8 PASS | 62.5..71.0 | 0.011 % | 4 |
+| p0_sm64_prod | 8 | 8/8 PASS | 61.2..70.0 | 0.008 % | 8 |
+| p0_ac_prod | 8 | 8/8 PASS | 63.0..66.9 | 0.015 % | 3 |
+| surf_fam (tests/data) | 4 | 3/4 | 45.5..61.0 | 0.057 % | **76** (f0) |
+
+**Why surf_fam f0 fails.** It fails only the region test, on 76 px.
+- Those pixels lie on a coplanar, reversed-winding duplicate surface:
+  material 297, two copies of a double-sided mesh, fully in the frustum,
+  with depth equal to 2e-7.
+- cudaraster resolves the exact depth tie to the later triangle. The
+  Vulkan raster's depth for the reversed copy rounds differently (BUILD.md:
+  "Coplanar duplicates with reversed winding match only about 68 %").
+- So the opposite-normal copy wins, and the normal, the baked lighting and
+  the frame flip on those pixels.
+- The fix belongs in the core raster: either evaluate depth from a
+  winding-canonical plane, or emulate cudaraster's u32 depth planes.
+
+**Speed.** p0_ego full path (ticks 0-886, 444 frames, batch 24,
+--lod-per-frame, video only), RTX 5090:
+- The torch backend runs at 9 fps.
+- The Vulkan backend runs at **72 fps pure-render** (68 end to end).
+- vk_render_window wall time is 14.1 ms/frame. GPU time (ctx.timings) is
+  2.0 ms/frame.
+
+Wall time per pass, with `VKR_PASS_SYNC=1`:
+
+| pass | ms/frame | breakdown |
+|---|---|---|
+| lod_select | 5.1 | D2H of the selection 1.5, uploads + gathers 1.5, torch LOD decisions 0.6, GPU gathers + world clip 0.7 |
+| playermodels | 4.1 | the torch CPU side (skinning, pose cache); same cost in the torch backend |
+| every other pass | 0.05-0.8 each, about 4.5 total | Python and dispatch overhead |
+
+Top GPU kernels, in ms/frame: gather_rows 0.51, raster 0.42,
+gt_baked_probe 0.19, world_clip 0.17, interpolate 0.13.

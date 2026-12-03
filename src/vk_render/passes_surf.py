@@ -137,7 +137,31 @@ def ttab_buf(env, names):
 
 
 def nmat(env):
-    return int(np.asarray(_np(env.g("MAT_FAM"))).shape[0])
+    return int(env.g("MAT_FAM").shape[0])         # shape only: no D2H
+
+
+def _host_g(env, name, dtype=None):
+    """numpy copy of a static renderer global, made once per env."""
+    c = env.__dict__.setdefault("_host_cache", {})
+    if name not in c:
+        a = np.asarray(_np(env.g(name)))
+        c[name] = a.astype(dtype) if dtype is not None else a
+    return c[name]
+
+
+def seen_mids(env, rast, f_mid, include_uncovered):
+    """Sorted material ids owning >= 1 pixel of `rast` (face_seen.comp,
+    keyed by the class's per-face f_mid); with include_uncovered, face 0's
+    too when a pixel is uncovered (torch's `(rast[...,3].long()-1)
+    .clamp(min=0)`). Reads back one word per material."""
+    ctx = env.ctx
+    rb = rast if _is_buf(rast) else _f(ctx, rast)
+    B, H, W = (int(x) for x in rb.shape[:3])
+    M = nmat(env)
+    seen = ctx.zeros((M,), "uint32")
+    env.K("face_seen")(_groups(B * H * W), [rb, _i32(ctx, f_mid), seen],
+                       struct.pack("<2I", B * H * W, 1 if include_uncovered else 0))
+    return np.nonzero(seen.numpy())[0]
 
 
 def ext2_buf(env):
@@ -145,7 +169,7 @@ def ext2_buf(env):
 
 
 def ncol(env):
-    return int(np.asarray(_np(env.g("MAT_EXT2"))).shape[1])
+    return int(env.g("MAT_EXT2").shape[1])
 
 
 def matfam_buf(env):
@@ -162,7 +186,7 @@ def _u8_words(t):
 
 
 def tf_edge(env):
-    return int(np.asarray(_np(env.g("FAMTEX"))).shape[1])
+    return int(env.g("FAMTEX").shape[1])
 
 
 def fam_id(env, glob, fname):
@@ -302,9 +326,13 @@ def k_simple_dispatch(env, rast_o, f_mid, fam_pix, uv_o, uv2_o, vc_o, nmap,
     a = env.args
     fs = fam_id(env, "FAM_SIMPLE", "csgo_simple.vfx")
     f3 = fam_id(env, "FAM_SIMPLE_3LP", "csgo_simple_3layer_parallax.vfx")
-    fp = _np(fam_pix) if not _is_buf(fam_pix) else fam_pix.numpy()
-    simple_any = bool((fp == fs).any())
-    s3lp_any = bool((fp == f3).any())
+    # host reductions (torch: bool((fam_pix == id).any())): covered
+    # pixels' fam_pix = MAT_FAM[mid of their face] -> the set of materials
+    # the opaque raster shows (face_seen.comp, one word per material back)
+    fv = _host_g(env, "MAT_FAM").astype(np.int32)[
+        seen_mids(env, rast_o, f_mid, False)]
+    simple_any = bool((fv == fs).any())
+    s3lp_any = bool((fv == f3).any())
     simple_on = bool(a.simple_shading if a.simple_shading is not None else 1)
     s3lp_on = bool(a.s3lp_shading if a.s3lp_shading is not None else 1)
     flags = (simple_on * 1 | s3lp_on * 2 | simple_any * 4 | s3lp_any * 8
@@ -372,16 +400,24 @@ def k_sf_effects(env, rast_b, f_norm, f_mid, uv_b, wp_e, vcb, zl, eye, fwd,
 def water_counts(env, rast_b, f_mid):
     """Host reductions of water_fancy_shade: n_iter (:153-156), ssr_n
     (:635-637) over x = MAT_EXT2[mid_b] (all pixels), and the rain gate."""
-    r = _np(rast_b) if not _is_buf(rast_b) else rast_b.numpy()
     fm = np.asarray(_np(f_mid)).astype(np.int64)
-    mids = np.unique(fm[np.clip(r[..., 3].astype(np.int64) - 1, 0, None)])
-    ext = np.asarray(_np(env.g("MAT_EXT2")), np.float32)
+    ext = _host_g(env, "MAT_EXT2", np.float32)
     idx = ext2_index(env)
-    col = lambda k: ext[mids, idx[k]]
-    n_iter = max(1, min(int(float(max(col("wf_wave_iter").max(), 1.0))), 16))
-    ssr_n = max(1, min(int(float(max(col("wf_ssr_steps").max(), 1.0))), 64))
-    rain = float(col("wf_rain_strength").max()) * float(env.args.water_rain or 0.0)
-    return n_iter, ssr_n, rain
+    wr = float(env.args.water_rain or 0.0)
+
+    def counts(mids):
+        col = lambda k: ext[mids, idx[k]]
+        return (max(1, min(int(float(max(col("wf_wave_iter").max(), 1.0))), 16)),
+                max(1, min(int(float(max(col("wf_ssr_steps").max(), 1.0))), 64)),
+                float(col("wf_rain_strength").max()) * wr)
+    # Exact shortcut: the pixel set's mids are a subset of the class's face
+    # mids, and every quantity is clamp(max(...)) from below; if the bound
+    # over ALL faces is already at the floor (1, 1, 0) it is the answer.
+    um = np.unique(fm)
+    bound = counts(um)
+    if bound == (1, 1, 0.0):
+        return bound
+    return counts(seen_mids(env, rast_b, f_mid, True))
 
 
 def k_water_fancy(env, rast_b, f_mid, f_norm, wpos, vcb, scene, scene_z,
@@ -542,6 +578,8 @@ class _Passes:
         N = B * H * W
         st["blend_families"] = self.blend_families
         f_mid = _get(st, "tri_mid_o", who)
+        if _is_buf(st.get("tri_mid_o_dev")):    # passes_frame's device copy
+            f_mid = st["tri_mid_o_dev"]
         nmap, rr, ao, mid = k_gt_ref_normal_rough(
             env, rast, _get(st, "uv_o", who), _get(st, "w_eff", who), f_mid, N)
         for k, v in (("nmap", nmap), ("ref_rough", rr), ("mid_o", mid)):
@@ -556,11 +594,15 @@ class _Passes:
                      ("wpos_o", wpos_o), ("tan4", tan4), ("n_geo_raw", n_raw)):
             _put(st, k, v)
         # fam_pix (80:575) and metal = 0 (--metal-mode zero): host ops
-        fg = np.asarray(_np(_get(st, "fg_o", who)) if not _is_buf(st["fg_o"])
-                        else st["fg_o"].numpy()).astype(bool)
-        mf = np.asarray(_np(env.g("MAT_FAM"))).astype(np.int32)
-        fp = np.where(fg, mf[mid.numpy()],
-                      np.int32(env.gi("FAM_UNATTRIBUTED", -1))).astype(np.int32)
+        if _is_buf(st.get("fam_pix")):
+            # passes_geom.opaque_init already wrote exactly this (80:575)
+            fp = st["fam_pix"]
+        else:
+            fg = np.asarray(_np(_get(st, "fg_o", who)) if not _is_buf(st["fg_o"])
+                            else st["fg_o"].numpy()).astype(bool)
+            mf = _host_g(env, "MAT_FAM").astype(np.int32)
+            fp = np.where(fg, mf[mid.numpy()],
+                          np.int32(env.gi("FAM_UNATTRIBUTED", -1))).astype(np.int32)
         alb = copy_buf(ctx, _get(st, "alb", who))
         rough = copy_buf(ctx, rr)   # rough = ref_rough (:886-894), rewritten in place
         metal = ctx.zeros((B, H, W), "float32")
@@ -568,7 +610,7 @@ class _Passes:
                                  _get(st, "uv2_o", who), _get(st, "vc_o", who),
                                  nmap, n_raw, tan4, wpos_o, eye, alb, rough,
                                  metal, ao, B, H, W)
-        _put(st, "fam_pix", ctx.buffer(fp))
+        _put(st, "fam_pix", fp if _is_buf(fp) else ctx.buffer(fp))
         for k, v in (("alb", alb), ("rough", rough), ("metal", metal), ("ao", ao)):
             _put(st, k, v)
         if emis is not None:

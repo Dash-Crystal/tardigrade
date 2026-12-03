@@ -1,0 +1,42 @@
+#version 460
+// face_seen.comp -- which faces own at least one pixel of a raster.
+//
+// Host reductions of render_window that only need the SET of faces a
+// raster shows, without reading the (B,H,W,4) raster back:
+//   * simple_any / s3lp_any (80_render_window.py:1201, simple_dispatch):
+//       bool((fam_pix == id).any()), fam_pix = where(fg_o, MAT_FAM[mid], -)
+//       -> the covered pixels' faces (include_uncovered = 0);
+//   * water_fancy_shade n_iter / ssr_n / rain gate (55_water.py:153-156,
+//       :635-637): max over x = MAT_EXT2[mid_b] at EVERY pixel, uncovered
+//       pixels reading face 0 through `(rast[...,3].long()-1).clamp(min=0)`
+//       -> include_uncovered = 1.
+// seen[map[f]] = 1 for each such face f (plain stores of the same value:
+// no race); map = the class's per-face material id (sub_mid[m_*]), so the
+// readback is one word per MATERIAL, not per face or pixel.
+//
+// Buffers (set 0):
+//   b0 rast float32 (B,H,W,4)   nvdiffrast layout, id+1 in .w
+//   b1 map  int32 (T)           per-face key (material id)
+//   b2 seen uint32 (K)          zero-filled by the caller, K > max(map)
+// Push: npix, include_uncovered.  Dispatch: ceil(npix/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Map { int fmap[]; };
+layout(std430, set = 0, binding = 2) buffer Seen { uint seen[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint include_uncovered;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.npix) return;
+    int id = int(rast[i].w);
+    if (id <= 0) {
+        if (pc.include_uncovered == 0u) return;
+        id = 1;
+    }
+    seen[uint(fmap[id - 1])] = 1u;
+}

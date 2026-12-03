@@ -15,14 +15,26 @@ through `tools/e2e_run.sh`, then checks:
     reference dump's PNGs (`aov/inferno_p0_ego_prod/png`, rendered by torch
     on the other GPU), an independent reference.
 
-While passes_surf is not merged the run adds the DEBUG option
-`--vk-torch-fallback surface_pbr,sfam` (only those two passes come from
-torch AOVs); the test says so in its output.
+  * test_surf_fam_window: the surf_fam camera (tests/data/surf_fam.camera.json,
+    the only window drawing water / vertexlit / black_unlit /
+    lightmappedgeneric): lod/culling EQUAL; frames 1-3 pass the gate.
+    Frame 0 is xfail-documented: a 76-px region on a coplanar
+    reversed-winding duplicate surface (material 297) where the Vulkan
+    raster breaks the exact depth tie differently from cudaraster
+    (BUILD.md raster residual); every pass is exact off raster-id-mismatch
+    pixels (KERNELS.md "End-to-end").
+
+If passes_surf.py is absent the run adds the DEBUG option
+`--vk-torch-fallback surface_pbr,sfam`; the test says so in its output.
 
 Skips when vkr, the built build/python, the world content or the dump are
 absent. Needs about 3 minutes and 30 GB of VRAM on one GPU.
 
     GPU=0 python -m pytest -q -s src/vk_render/tests/test_e2e.py
+
+Run it in its OWN pytest process: the renderer subprocess needs most of
+the GPU's memory, and the other suites keep CUDA/Vulkan contexts alive
+(collected together, the subprocess hits cudaMalloc OOM).
 """
 import os
 import re
@@ -115,3 +127,28 @@ def test_gate_vs_reference_dump(run):
         gate = parity.frame_gate(ref, got)
         print(f"test_e2e {p}: {gate}", flush=True)
         assert gate["pass"], (p, gate)
+
+
+def test_surf_fam_window():
+    why = _skip_reason()
+    if why:
+        pytest.skip(why)
+    out = OUT + "_fam"
+    cmd = [os.path.join(_VKR_DIR, "tools", "e2e_run.sh"), "fam", "0", "8",
+           out, "--vk-check"]
+    env = dict(os.environ, CAMJSON=os.path.join(_HERE, "data",
+                                                "surf_fam.camera.json"))
+    subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
+                   timeout=3600)
+    with open(os.path.join(out, "run.log")) as fh:
+        log = fh.read()
+    assert "RC=0" in log, log[-3000:]
+    lod = re.findall(r"VKCHECK lod/culling: (\w+)", log)
+    assert lod and all(v == "EQUAL" for v in lod), lod
+    g = dict((int(f), v) for f, v, _ in re.findall(
+        r"VKCHECK gate f(\d+): (PASS|FAIL) psnr (\S+)", log))
+    assert len(g) == 4, g
+    assert all(g[i] == "PASS" for i in (1, 2, 3)), g
+    if g[0] != "PASS":
+        pytest.xfail("f0: coplanar reversed-winding duplicate surface, raster "
+                     "depth-tie residual (BUILD.md); not a pass divergence")
