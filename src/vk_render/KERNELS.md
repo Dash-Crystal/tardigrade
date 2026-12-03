@@ -1459,3 +1459,22 @@ Wall time per pass, with `VKR_PASS_SYNC=1`:
 
 Top GPU kernels, in ms/frame: gather_rows 0.51, raster 0.42,
 gt_baked_probe 0.19, world_clip 0.17, interpolate 0.13.
+
+## Quirks removed by the renderer fixes (FIXES.md)
+
+The torch renderer is the reference, so these were reproduced for parity
+and are now gone from both sides:
+- **float64 tail** (FIXES.md #1): `tone_encode` no longer uses the float64 LUT
+  (`passes_geom.tone_lut`, kept but unused); its float32 path calls
+  `powf_cuda` with the float32 exponent, which is torch's arithmetic.
+  `post_chain_tail` rounds `(f * q) * ndl` in torch order with `vmul_t` (the
+  NVIDIA driver re-associated it to `f * (q * ndl)`). World path vs torch is now
+  bit-identical up to `post_encode_u8` (surf_fam window: whole frames identical).
+- **frame-0 sky camera** (FIXES.md #2): `sky_pass` inverts the CHUNK's own
+  `mvp` (gemm for a batch of one); `st["sky_mvp"]` removed; the exporter's
+  `frames/sky_inv` is the inverse of `mvp[c0:c1]`.
+- **players** (FIXES.md #4a): `vm_gt_shade.comp` linearises the colour page
+  (`pow22`), and `pm_composite.comp` applies the world's fp16 store + encode to
+  each layer sample before compositing.
+- Two-part items (FIXES.md #5) need no kernel change (CPU placement in
+  `pm_weapon_geom`).

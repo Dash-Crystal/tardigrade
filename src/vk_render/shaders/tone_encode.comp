@@ -66,8 +66,10 @@ void main() {
             return;
         }
     }
-    // fallback: float32 pow with the float32 exponent 0.45454547f
-    float s = pow(x, INV_GAMMA22);
+    // float32 path (torch's tail is float32 since FIXES.md #1): libdevice
+    // powf with the float32 exponent 0.45454547f, exactly as torch's
+    // `rgb.clamp(0, 1) ** (1 / 2.2)` on a float32 CUDA tensor.
+    float s = powf_cuda(x, INV_GAMMA22);
     if (pc.write_float != 0u) outf[i] = s;
     precise float v = s * 255.0;
     outb[i] = uint8_t(uint(v));                // float -> uint8 truncates

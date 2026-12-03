@@ -1,9 +1,11 @@
 #!/bin/bash
 # Production reference dump WITH weapons (full --content-root), torch backend.
-#   usage: src/vk_render/tools/prodw_dump.sh <view>   (ticks 530..546, frames 0:8)
+#   usage: src/vk_render/tools/prodw_dump.sh <view> [suffix]   (ticks 530..546, frames 0:8)
+#   suffix defaults to prodw; prodw2 = after the FIXES.md renderer fixes
 v=$1
+sfx=${2:-prodw}
 R=~/tardigrade-render
-od=$R/aov/inferno_p0_${v}_prodw
+od=$R/aov/inferno_p0_${v}_${sfx}
 mkdir -p "$od/png"
 ARGV=(src/counter_strike_render/gpu_render.py
   --content-root $R/content --map de_inferno

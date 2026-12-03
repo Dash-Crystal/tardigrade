@@ -52,8 +52,7 @@ the SFAM block (sf_black_unlit_shade / sf_vertexlit_shade, which need the
 lighting-side inputs); both are unvalidated. raster..blend_class use ONE
 geometry set for all B frames in st; under --lod-per-frame (production)
 the driver/lod_select must run them per inner chunk (one frame each) and
-concatenate, while sky_pass gets the whole batch's st["mvp"] (it then
-reproduces torch's frame-0 sky camera itself).
+concatenate; sky_pass uses the chunk's own st["mvp"] (FIXES.md #2).
 
 Measured parity (inferno_p0_ego_geom, KERNELS.md "Wave 2 parity"): every
 kernel here is bit-exact on the torch inputs, except hdr_store at exact
@@ -517,20 +516,16 @@ def pass_sky_pass(st):
     composed = _buf(ctx, st["composed"], np.float32)
     rgb = _flip_rows(ctx, composed, B, H, W * 3 * 4)
     fg_f = _flip_rows(ctx, st["fg"], B, H, W)
-    # torch reads SKY_MVP (= the whole BATCH's mvp, 80:17), not the inner
-    # chunk's; vk_render_window passes it as st["sky_mvp"].
-    mvp = st.get("sky_mvp")
-    mvp = st["mvp"] if mvp is None else mvp
+    # torch's sky camera is this chunk's own mvp (render_window sets
+    # SKY_MVP = mvp[c0:c1] per chunk, FIXES.md #2).
+    mvp = st["mvp"]
     mvp = mvp if torch.is_tensor(mvp) else torch.from_numpy(_np(mvp, np.float32))
     if not mvp.is_cuda and torch.cuda.is_available():
         mvp = mvp.cuda()
-    # same op as 45_sky.py:33 on the same batch shape. render_window sets
-    # SKY_MVP = the whole batch's mvp (80:17) and _post_chain takes
-    # SKY_MVP[:B_chunk]; with --lod-per-frame every inner chunk is ONE
-    # frame, so torch draws every frame's sky with frame 0's camera and a
-    # batch-1 inverse. Reproduced (measured on inferno_p0_*_prod).
-    tb = 1 if _flag(st, "lod_per_frame", False) else B   # torch's batch
-    inv = torch.linalg.inv(mvp[:tb].float()).expand(B, 4, 4)
+    # same op as 45_sky.py:33 on the same batch shape (the chunk's B; a
+    # batch of one takes torch's cuBLAS path -> push.gemm).
+    tb = B
+    inv = torch.linalg.inv(mvp.float())
     invb = ctx.buffer(inv.detach().cpu().numpy().astype(np.float32))
     th = float(_flag(st, "sky_cube_zrot", 115.0)) * 3.141592653589793 / 180.0
     import math
@@ -565,8 +560,9 @@ def pass_hdr_store(st):
 
 
 def tone_lut():
-    """Exact _tone_encode for every float16 in [0, 1]: torch runs this tail in
-    float64 (pow with the double 1/2.2, then trunc(x*255) in double)."""
+    """_tone_encode for every float16 in [0, 1] as it was when torch ran this
+    tail in float64. UNUSED since FIXES.md #1 (RIPPLE float32): the kernel's
+    float32 powf_cuda path is torch's arithmetic now (use_lut = 0)."""
     h = np.arange(HALF_ONE + 1, dtype=np.uint16).view(np.float16) \
         .astype(np.float64)
     e = np.power(h, 1 / 2.2)
@@ -583,7 +579,7 @@ def pass_tone_encode(st):
     chk = _checking(st)
     outf = ctx.empty(hdr.shape, "float32") if chk else hdr
     ctx.kernel("tone_encode")(groups=_groups(n), buffers=[hdr, out, outf, lf, lu],
-                              push=struct.pack("<III", n, 1 if chk else 0, 1))
+                              push=struct.pack("<III", n, 1 if chk else 0, 0))
     st["post_encode_u8"] = out
     _record(st, encoded=outf if chk else None, post_encode_u8=out)
 

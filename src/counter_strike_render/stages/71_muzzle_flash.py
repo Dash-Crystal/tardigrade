@@ -519,6 +519,9 @@ PM_ANIM_MOVED = [0.0]       # max vertex displacement vs bind, metres
 # difference in the asset, not a extraction bug, and it is why a vm bundle
 # is not reused here even before its view-space placement disqualifies it.
 PM_WPN_POSE = {}            # (clip, t) -> (mq, mt) of the rig's `wpn` bone
+PM_WPN_SOCK = {}            # (clip, t) -> {wpnHand_L/R: (mq, mt) or None}
+# rig hand sockets for two-part items (FIXES.md #5)
+PM_HAND_SOCKETS = {"L": "wpnHand_L", "R": "wpnHand_R"}
 PM_WBUNDLES = {}            # basename -> model-space weapon bundle
 PM_WBUNDLE_NOTE = {}        # basename -> why there is none
 PM_WEAPON_MAP = {}          # active_weapon_name -> bundle basename
@@ -1202,17 +1205,44 @@ class _PMClipSet(_anim.ClipSet):
     ])
 
     @staticmethod
-    def _weapon_tag(weapon_name):
+    def _weapon_tags(weapon_name):
+        """Clip-path tags to try, most specific first (FIXES.md #4d).
+
+        The clip set has its own clips for the bomb (equipment/c4), the
+        grenades (grenade/_default_grenade, grenade/grenade_molotov), dual
+        pistols (pistol/pistol_elite), the taser (pistol/pistol_taser) and
+        each knife; before this only rifle/pistol/knife were recognised, so
+        the C4 carrier fell through to the first moving clip -- a pistol
+        idle. Returns [] for an unknown item (unchanged fallback)."""
         if weapon_name is None:
-            return None
+            return []
         w = str(weapon_name)
+        lw = w.lower()
         if w in _PMClipSet._RIFLE_WEAPONS:
-            return "rifle"
+            return ["rifle"]
+        if w == "Dual Berettas":
+            return ["elite", "pistol"]
         if w in _PMClipSet._PISTOL_WEAPONS:
-            return "pistol"
-        if "knife" in w.lower() or "bayonet" in w.lower() or "karambit" in w.lower():
-            return "knife"
-        return None
+            return ["pistol"]
+        # Held items fall back to the PISTOL stance (the two-handed held
+        # pose) where the item's own clip for an event is additive-only.
+        if "c4" in lw:
+            return ["c4", "pistol"]
+        if "zeus" in lw or "taser" in lw:
+            return ["taser", "pistol"]
+        if "molotov" in lw or "incendiary" in lw:
+            return ["molotov", "grenade", "pistol"]
+        if "grenade" in lw or "flashbang" in lw or "decoy" in lw:
+            return ["grenade", "pistol"]
+        if "knife" in lw or "bayonet" in lw or "karambit" in lw \
+                or "dagger" in lw:
+            return ["knife"]
+        return []
+
+    @staticmethod
+    def _weapon_tag(weapon_name):
+        tags = _PMClipSet._weapon_tags(weapon_name)
+        return tags[0] if tags else None
 
     def pick(self, event, key=0, weapon=None, crouch=None):
         lst = self.events.get(event) or []
@@ -1221,9 +1251,19 @@ class _PMClipSet(_anim.ClipSet):
         absolute = [c for c in lst if not c.get("additive")
                     and "hostage" not in c["clip"].lower()]
         moving = [c for c in absolute if self.moves(c)]
-        tag = self._weapon_tag(weapon)
-        if tag:
-            for pool in (moving, absolute):
+        # A STANDING event prefers the authored STATIC stance (FIXES.md
+        # #4b): every absolute character idle in agents.clips.pt is a held
+        # pose (0 units of travel across its frames) except idles_pistol,
+        # whose 5 frames in 0.133 s are pose VARIANTS (14 units apart), not
+        # motion. "Prefer clips that move" is right for locomotion and
+        # picked that pose set here.
+        if event in _anim.STATIONARY_EVENTS:
+            static = [c for c in absolute if not self.moves(c)]
+            pools = (static, moving, absolute)
+        else:
+            pools = (moving, absolute)
+        for tag in self._weapon_tags(weapon):
+            for pool in pools:
                 matched = [c for c in pool if tag in c["clip"].lower()]
                 if matched and crouch is not None:
                     pref = [c for c in matched
@@ -1232,10 +1272,13 @@ class _PMClipSet(_anim.ClipSet):
                         matched = pref
                 if matched:
                     return matched[int(key) % len(matched)]
-        if moving:
-            return moving[int(key) % len(moving)]
-        if absolute:
-            return absolute[int(key) % len(absolute)]
+        for pool in pools:
+            if pool and crouch is not None:
+                pref = [c for c in pool
+                        if ("crouch" in c["clip"].lower()) == bool(crouch)]
+                pool = pref or pool
+            if pool:
+                return pool[int(key) % len(pool)]
         return super().pick(event, key=key)
 
     def census(self):
@@ -1472,6 +1515,12 @@ def pm_pose_arrays(name, b, clip, t_sec):
         _wi = _anim.bone_track(blk, "wpn")
         PM_WPN_POSE[_wk] = (None if _wi is None
                             else (mq[_wi].copy(), mt[_wi].copy()))
+        _socks = {}
+        for _sn in PM_HAND_SOCKETS.values():
+            _si = _anim.bone_track(blk, _sn)
+            _socks[_sn] = (None if _si is None
+                           else (mq[_si].copy(), mt[_si].copy()))
+        PM_WPN_SOCK[_wk] = _socks
     # 3. pose o inverse(bind) per palette bone, joined BY NAME, with the
     #    #90 nearest-posed-ancestor substitution and its per-bone sizes.
     xq, xt, rep = _skin.bone_transforms(
@@ -1567,6 +1616,53 @@ def pm_pose_arrays(name, b, clip, t_sec):
     return out
 
 
+def _pm_two_socket(b):
+    """({"L": (root, socket), "R": (root, socket)}, per-vertex side 0/1) for
+    a TWO-PART item, or None (FIXES.md #5).
+
+    Dual berettas and shadow daggers ship `weapon_l` / `weapon_r` (one
+    complete weapon per hand, each with its own children: slide_l,
+    hammer_l, ...); the molotov ships the bottle (`molotov`, held in the
+    right hand) and the lighter (`lighter`, left). None of them has a
+    `weapon_offset`. The rig has a socket per hand (`wpnHand_L`,
+    `wpnHand_R`, posed by every world clip). Each part's ROOT bone is hung
+    on its hand socket by the same `pose o inverse(bind)` the single-socket
+    path uses, and every vertex follows the part of its DOMINANT palette
+    bone -- a suffix `_l`/`_r`, or the lighter/molotov name prefix. A bone
+    that maps to neither side refuses the bundle (nothing is guessed)."""
+    skin = b.get("skin")
+    if not skin:
+        return None
+    pal = [str(p) for p in skin["palette"]]
+    low = [p.lower() for p in pal]
+    if "weapon_l" in low and "weapon_r" in low:
+        roots = {"L": pal[low.index("weapon_l")], "R": pal[low.index("weapon_r")]}
+    elif "lighter" in low and "molotov" in low:
+        roots = {"L": pal[low.index("lighter")], "R": pal[low.index("molotov")]}
+    else:
+        return None
+
+    def side(n):
+        n = n.lower()
+        if n.endswith("_l") or n.startswith("lighter"):
+            return 0
+        if n.endswith("_r") or n.startswith("molotov"):
+            return 1
+        return -1
+    ix = skin["index"]
+    ix = ix.cpu().numpy() if hasattr(ix, "cpu") else np.asarray(ix)
+    w = skin["weight"]
+    w = w.cpu().numpy() if hasattr(w, "cpu") else np.asarray(w)
+    ix = ix.reshape(ix.shape[0], -1)
+    w = w.reshape(w.shape[0], -1)
+    dom = ix[np.arange(ix.shape[0]), w.argmax(1)]
+    lut = np.array([side(p) for p in pal], dtype=np.int8)
+    vside = lut[dom]
+    if (vside < 0).any():
+        return None
+    return ({k: (r, PM_HAND_SOCKETS[k]) for k, r in roots.items()}, vside)
+
+
 def _pm_wbundle(name):
     """A model-space weapon bundle by basename, once, or None with a why."""
     if name in PM_WBUNDLES:
@@ -1595,6 +1691,18 @@ def _pm_wbundle(name):
         return None
     skin = b.get("skin")
     pal = list(skin["palette"]) if skin else []
+    two = _pm_two_socket(b) if "weapon_offset" not in pal else None
+    if two is not None:
+        b["_sockets"], b["_vside"] = two
+        PM_WBUNDLES[name] = b
+        print(f"playermodels: WEAPON bundle {name!r} <- {f} -- TWO-SOCKET "
+              f"item: {b['_sockets']['L'][0]!r} -> rig `wpnHand_L` "
+              f"({int((b['_vside'] == 0).sum())} verts), "
+              f"{b['_sockets']['R'][0]!r} -> rig `wpnHand_R` "
+              f"({int((b['_vside'] == 1).sum())} verts); each part's ROOT "
+              f"bind is hung on its hand socket the way `weapon_offset` "
+              f"is hung on `wpn` (FIXES.md #5)", flush=True)
+        return b
     if "weapon_offset" not in pal:
         # NAMED, not guessed. Without the attach bone there is no read of
         # where this weapon meets the hand, and picking the first palette
@@ -1602,10 +1710,11 @@ def _pm_wbundle(name):
         # and wrong.
         PM_WBUNDLE_NOTE[name] = (
             f"{f} has no `weapon_offset` bone in its skin palette "
-            f"({pal[:6]}) -- that bone IS the attach point (it equals the "
-            f"viewmodel bundle's bind_applied_src to every digit), so "
-            f"without it there is nothing to hang on the rig's `wpn` "
-            f"socket and none is invented.")
+            f"({pal[:6]}) and is not a recognised two-part item -- that "
+            f"bone IS the attach point (it equals the viewmodel bundle's "
+            f"bind_applied_src to every digit), so without it there is "
+            f"nothing to hang on the rig's `wpn` socket and none is "
+            f"invented.")
         return None
     PM_WBUNDLES[name] = b
     i = pal.index("weapon_offset")

@@ -31,6 +31,7 @@ cannot be, so it is derived from distance travelled and labelled so.
 from __future__ import annotations
 
 import os
+import zlib
 
 import numpy as np
 import torch
@@ -43,6 +44,8 @@ SCHEMA = "iji/model-clips/v2"
 # is STATED rather than fitted -- no metric was optimised against it.
 STILL_UPS = 8.0
 RUN_UPS = 140.0
+# loops whose phase is driven by time, not distance (FIXES.md #4b)
+STATIONARY_EVENTS = ("idle", "crouch")
 
 
 class ClipSet:
@@ -271,6 +274,18 @@ class Scripter:
                 st, clip = act[1], act[2]
             t = max(0.0, (tick - st) / self.tick_rate)
             why.append(f"t from event start tick {st} (READ)")
+        elif ev in STATIONARY_EVENTS:
+            # A STANDING loop is driven by TIME (FIXES.md #4b). Distance
+            # phase is right for a stride and meaningless when the entity
+            # does not move: it held idle at t=0 forever. Each entity gets
+            # a STATED, stable phase offset from its key so a group of
+            # idling players does not breathe in lockstep.
+            dur = max(float(clip["duration"]), 1e-6)
+            off = (zlib.crc32(str(key).encode()) % 1000) / 1000.0
+            t = ((tick / self.tick_rate) / dur + off) % 1.0 * dur
+            why.append(f"t is TIME phase of a stationary loop (tick {tick} "
+                       f"at {self.tick_rate:.0f} Hz, STATED per-entity "
+                       f"offset {off:.3f} of the cycle)")
         else:
             stride = 75.0        # STATED: source units per full walk cycle
             t = (self.dist.get(key, 0.0) % stride) / stride \

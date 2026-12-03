@@ -117,10 +117,16 @@ void main() {
         precise float a2 = (rf * rf) * (rf * rf);
         precise float d = ((ndh * ndh) * (a2 - 1.0)) + 1.0;
         precise float denom = ((d * d) * (vdh * vdh)) * ((rf * 4.0) + 2.0);
-        precise vec3 spec = f * div_rn(a2, denom) * ndl_in[p];   // IEEE div (torch tensor/tensor)
+        // (f * q) * ndl in torch order: the NVIDIA driver re-associates a
+        // vec*scalar*scalar chain to f*(q*ndl) despite NoContraction (measured:
+        // that form reproduced every 1-ulp `composed` mismatch), so vmul_t.
+        precise vec3 spec = vmul_t(vmul_t(f, div_rn(a2, denom)), ndl_in[p]);
         precise vec3 spec2 = spec * pc.spec_gain;                     // :803
         if ((pc.flags & 2u) != 0u) { precise vec3 s3 = spec2 * pm; spec2 = s3; } // :810-811
-        precise vec3 cc = c + spec2 * pc.sun_color.xyz;               // :812
+        // Torch rounds the product, then adds (two kernels). The driver fuses
+        // `c + a*b` despite NoContraction, so round the product explicitly.
+        precise vec3 sc = fma(spec2, pc.sun_color.xyz, vec3(-0.0));
+        precise vec3 cc = c + sc;                                     // :812
         c = cc;
     }
     if ((pc.flags & 4u) != 0u) {                                      // :828-832

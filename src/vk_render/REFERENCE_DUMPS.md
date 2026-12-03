@@ -220,3 +220,21 @@ Vulkan parity on these windows (vkr raster cudaraster-exact, da076aa):
   ≤ 1 ulp, as for team draws), vm_gt_shade max |d| ≤ 3.6e-6, alpha exact; whole
   GPU side: weapon pixels 99.97–100% exact, max |d| 1 code, per-slot weapon
   pixel counts equal to torch's per-entity counts.
+
+## After the renderer fixes (`src/vk_render/FIXES.md`): `_prodw2` and friends
+
+The torch renderer changed output in FIXES.md #1 (RIPPLE float32: lighting tail
+float32), #2 (sky uses each frame's own camera), #4 (player colour space,
+idle stance, weapon clip tags) and #5 (two-part items drawn). Dumps made
+before those fixes are no longer references for parity; use:
+
+| path (ws-2 `~/tardigrade-render/`) | what | argv |
+|---|---|---|
+| `aov/inferno_p0_<v>_prodw2/` (v = ego, gow, sm64, ac) | 8 frames (ticks 530–546), full `--content-root` incl. weapons; 14–15 GB each | `src/vk_render/tools/prodw_dump.sh <v> prodw2` (`argv.txt` beside each) |
+| `aov/players2_<v>/` | links to `chunk0003` + `globals.npz` of `_prodw2` (frames 6–7) for `test_val_players.py` | — |
+| `aov/inferno_p0_ego_prod2/png/` | 8 torch PNGs in the `tools/e2e_run.sh ego 530 546` configuration (no weapons dir) for `test_e2e.py` | `e2e_run.sh ego 530 546 … --backend torch --png-dir` |
+| `bundles/inferno_p0_ego_prodw2/` | scene bundle exported by the fixed renderer with the `ego_prodw2` argv, for `test_native.py` | `gpu_render.py <argv.txt minus outputs> --export-bundle` |
+
+Each `_prodw2` run: RC=0, no tracebacks; the G-buffer step no longer raises
+(FIXES.md #3). The pre-fix dumps (`_prod`, `_prodw`, `players_<v>`) are kept for
+history only.

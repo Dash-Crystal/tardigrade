@@ -188,7 +188,8 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
             if not bool(mk.any()):
                 continue
             rgb, a, _k = vm_gt_shade(uvp, nrmp, tanp, view, mk,
-                                     tex=pm_pages(team, mi), wpos=wposp)
+                                     tex=pm_pages(team, mi), wpos=wposp,
+                                     albedo_srgb=True)
             if AOV_ON:
                 for _sl, _pg in pm_pages(team, mi).items():
                     _aov(f"pm_page_{team}_{mi}_{_sl}", _pg, geo=True,
@@ -297,7 +298,7 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
                 continue
             rgb, a, _k = vm_gt_shade(wuvp, wnrmp, wtanp, wview, mk,
                                      tex=pm_weapon_pages(wname, mi),
-                                     wpos=wwpos)
+                                     wpos=wwpos, albedo_srgb=True)
             if AOV_ON:
                 for _sl, _pg in pm_weapon_pages(wname, mi).items():
                     _aov(f"pm_page_w_{wname}_{mi}_{_sl}", _pg, geo=True,
@@ -349,7 +350,13 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
                   f"geometry, which is a visibility result and not a "
                   f"missing asset", flush=True)
         return world_rgb
-    img = acc_rgb.flip(1)
+    # LINEAR -> DISPLAY exactly as the world frame was encoded (FIXES.md
+    # #4a): the HDR scene store, then _tone_encode. The world colour this
+    # composites over is already display-encoded; compositing linear light
+    # into it (the old behaviour) made players darker and more saturated
+    # than the world around them.
+    img = _tone_encode(_hdr_store(acc_rgb),
+                       torch.ones_like(acc_a, dtype=torch.bool)).flip(1)
     al = acc_a.flip(1).unsqueeze(-1)
     if args.supersample > 1:
         img = torch.nn.functional.avg_pool2d(

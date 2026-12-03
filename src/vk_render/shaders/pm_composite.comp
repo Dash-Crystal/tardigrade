@@ -29,6 +29,28 @@
 //   rw = float32(W)/float32(Wo)   (ATen area_pixel_compute_scale).
 // Dispatch: ceil(B*Ho*Wo / 256) x 1 x 1, one pixel per invocation.
 #include "common/fmath.glsl"
+#include "common/color.glsl"
+
+// FIXES.md #4a: torch encodes the linear player layer exactly like the world
+// frame before compositing -- img = _tone_encode(_hdr_store(acc_rgb)), i.e.
+// clamp [0, 65504] + fp16 RNE (hdr_store.comp), then clamp(0,1) ** (1/2.2).
+const float PM_HALF_MAX = 65504.0;
+float pm_quantize_half(float a) {              // a in [0, 65504]
+    float o;
+    if (a < 6.103515625e-05) {
+        o = roundEven(a / 5.9604644775390625e-08) * 5.9604644775390625e-08;
+    } else {
+        int e = int((floatBitsToUint(a) >> 23) & 0xffu) - 127;
+        o = ldexp(roundEven(ldexp(a, 10 - e)), e - 10);
+    }
+    return min(o, PM_HALF_MAX);
+}
+vec3 pm_encode(vec3 v) {
+    vec3 q = vec3(pm_quantize_half(clamp(v.x, 0.0, PM_HALF_MAX)),
+                  pm_quantize_half(clamp(v.y, 0.0, PM_HALF_MAX)),
+                  pm_quantize_half(clamp(v.z, 0.0, PM_HALF_MAX)));
+    return encode_pow22(q);
+}
 
 layout(local_size_x = 256) in;
 
@@ -54,7 +76,7 @@ layout(push_constant) uniform PC {
 // raster-orientation fetch of (rgb, a) at display row y, column x
 vec4 layer_at(uint b, uint y, uint x) {
     uint q = (b * pc.H + (pc.H - 1u - y)) * pc.W + x;
-    return vec4(acc_rgb[3u*q], acc_rgb[3u*q+1u], acc_rgb[3u*q+2u], acc_a[q]);
+    return vec4(pm_encode(vec3(acc_rgb[3u*q], acc_rgb[3u*q+1u], acc_rgb[3u*q+2u])), acc_a[q]);
 }
 
 void main() {

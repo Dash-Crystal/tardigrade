@@ -334,7 +334,8 @@ WPN_TRACE = {}
 _VM_IRR_NOTED = []
 
 
-def vm_gt_shade(uv4, nrm_g, tan_g, view, covered, tex=None, wpos=None):
+def vm_gt_shade(uv4, nrm_g, tan_g, view, covered, tex=None, wpos=None,
+                albedo_srgb=False, atten=None):
     """The bundle's colour/normal/mask/ao pages, lit by gt_direct().
 
     Returns (rgb, alpha, keep) -- vm_gt_shade is a drop-in for
@@ -352,10 +353,20 @@ def vm_gt_shade(uv4, nrm_g, tan_g, view, covered, tex=None, wpos=None):
     its own, built from its own bundle: the shading maths is one function
     so the two draws cannot drift, and the PAGES are per-draw so a
     character is never lit through a weapon's albedo.
+
+    `albedo_srgb=True` linearises the colour page (`** 2.2`, the world's
+    _post_chain:93 transform) before it enters F0 and the diffuse albedo,
+    and `atten` replaces the unit sun attenuation (the playermodel pass
+    passes the world's cascade shadow). Both default to the old behaviour,
+    which the viewmodel pass still uses (FIXES.md #4).
     """
     tex = vm_textures() if tex is None else tex
     uv = uv4[..., :2]
     C = vm_sample(tex["colour"], uv)[..., :3]
+    if albedo_srgb:
+        # the page is sRGB-encoded like every world colour page; lighting
+        # runs on the linear value (_post_chain:93)
+        C = C.clamp(min=0) ** 2.2
     ao = vm_sample(tex["ao"], uv)[..., 0]
     M = vm_sample(tex["mask"], uv)
     # mask.x IS the roughness and mask.y is spent as the metalness lerp --
@@ -382,7 +393,7 @@ def vm_gt_shade(uv4, nrm_g, tan_g, view, covered, tex=None, wpos=None):
     # would light the weapon by a different sun than the wall behind it,
     # which is a defect that looks like a shading difference.
     l = sun_dir.view(1, 1, 1, 3).expand_as(view)
-    atten = torch.ones_like(rough)
+    atten = torch.ones_like(rough) if atten is None else atten
     diff, spec = gt_direct(args.shader_quality, Wn, l, view, f0, rough,
                            SUN_COLOR.view(1, 1, 1, 3), atten)
     ao3 = ao.unsqueeze(-1)
