@@ -1087,6 +1087,55 @@ parser.add_argument("--png-dir", default=None,
                          "device->host copy. It takes end-to-end from 76 fps "
                          "to 11. Use --png-every to sample. Original help "
                          "follows: also write frames as lossless PNGs")
+# --- Vulkan backend integration (src/vk_render/CONTRACT.md) -------------
+# All five default OFF and leave the torch path byte-identical: --backend
+# torch makes stages/81_vk_backend.py a no-op, --encoder libx264 builds the
+# exact ffmpeg argv the two spawn sites always built, and --aov-dump unset
+# leaves every capture site behind a single `if AOV_ON:` test.
+parser.add_argument("--backend", choices=("torch", "vulkan"),
+                    default="torch",
+                    help="which implementation of render_window runs. "
+                         "'vulkan' swaps in vk_render_window "
+                         "(stages/81_vk_backend.py, needs the vkr module, "
+                         "src/vk_render/BUILD.md) and REFUSES while any "
+                         "pass is unported; setup, CPU logic, session "
+                         "handling and output stay in this namespace.")
+parser.add_argument("--vk-check", action="store_true",
+                    help="with --backend vulkan: render every batch with "
+                         "BOTH backends, compare their AOVs and frames "
+                         "with vk_render.parity and print the table. "
+                         "Diagnostic; roughly doubles render cost.")
+parser.add_argument("--encoder",
+                    choices=("libx264", "h264_nvenc", "hevc_nvenc"),
+                    default="libx264",
+                    help="video encoder for BOTH ffmpeg sinks (--out and "
+                         "the per-agent --session-out mp4s). libx264 keeps "
+                         "each sink's historical argv exactly; the nvenc "
+                         "arms use -preset p5 -rc vbr -cq 19 -b:v 0, "
+                         "still -pix_fmt yuv420p.")
+parser.add_argument("--aov-dump", default=None,
+                    help="directory: write render_window's named "
+                         "intermediates per batch as chunkNNNN.npz plus "
+                         "the per-run globals as globals.npz -- the "
+                         "reference the Vulkan kernels are checked against. "
+                         "Names, shapes and sources: src/vk_render/AOVS.md. "
+                         "Off by default; off is output-identical.")
+parser.add_argument("--aov-frames", default=None,
+                    help="A:B -- only dump batches overlapping frame rows "
+                         "[A, B) (the batch loop's absolute row index). "
+                         "Default: every batch.")
+AOV_ON = False      # set from --aov-dump / --vk-check in 81_vk_backend.py
+
+
+def _encoder_argv(libx264_argv):
+    """ffmpeg codec args for --encoder. Each sink passes its OWN historical
+    libx264 args (the --out sink names libx264 explicitly, the session sink
+    names nothing and takes ffmpeg's default), and libx264 returns them
+    unchanged, so the default argv is the pre-flag argv byte for byte."""
+    if args.encoder == "libx264":
+        return list(libx264_argv)
+    return ["-c:v", args.encoder, "-preset", "p5", "-rc", "vbr",
+            "-cq", "19", "-b:v", "0"]
 # --- Source 2 vmat feature set (fast_pack_shaders.py pack required) -----
 # Each is a distinct qualitative draw-call feature CS2 composes and this
 # renderer previously omitted entirely, NOT a tuning knob for one already

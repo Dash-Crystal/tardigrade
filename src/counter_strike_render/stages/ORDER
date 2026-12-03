@@ -32,5 +32,6 @@
 80_render_window.py
 32_part.py
 89_hud.py
+81_vk_backend.py
 90_selftests.py
 90_selftestsb.py

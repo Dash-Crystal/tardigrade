@@ -1,0 +1,235 @@
+# AOVs dumped by the torch backend (`--aov-dump DIR [--aov-frames A:B]`)
+
+These are the reference arrays the Vulkan kernels are checked against with
+`vk_render.parity.compare`. Capture code is `stages/81_vk_backend.py`
+(`_aov_begin/_aov/_aov_end/_aov_globals`); every capture site is a
+`if AOV_ON: _aov(...)` block, so with the flag off the torch path is
+byte-identical (verified, see bottom).
+
+## Files
+- `DIR/chunk{c:04d}.npz`: one per `render_window` call that overlaps
+  `--aov-frames` (c counts dumped and skipped calls alike, warm-up excluded,
+  so `c` = batch index of the batch loop). Load with `np.load(path)`.
+- `DIR/globals.npz`: written once, at the first dumped batch.
+
+## Conventions
+- **Batch axis.** Per-pixel arrays are `(B, H, W[, C])`, B = frames in this
+  batch (`--batch`). `frame0` = absolute row index of `[0]` (the batch loop's
+  `VS_FRAME0`). If `B > CHUNK` (32), or `--lod-per-frame`, render_window runs
+  several inner chunks; per-pixel arrays are concatenated over them in order
+  and `world_rows` (n, 2) lists each inner chunk's `[c0, c1)`. Empty-view
+  chunks (no world faces) contribute no world AOVs and no `world_rows` entry.
+- **Geometry arrays** (`geo`, per inner chunk, not per pixel): the first chunk
+  is stored as `name`, later ones as `name@1`, `name@2`, ...
+- **dtype.** float16 stays float16, other floats -> float32, bool -> uint8
+  (0/1), uint8 stays, other ints -> int32. Nothing in the production path is
+  float16 today, so every float AOV is float32.
+- **Orientation.** Everything up to and including `composed` is in RASTER
+  orientation: row 0 = NDC y = -1 (bottom of the image; nvdiffrast). The flip
+  is `40_post_chain.py:877` (`rgb = rgb.flip(1)`); `sky`, `scene_rgb`, `hdr`,
+  `encoded` and all `*_u8` are DISPLAY orientation (row 0 = top).
+- **Missing = not computed.** A name is absent when the torch value was
+  `None` in that run (e.g. `uvda_o` with mip off, `emis`, `trans`, `skyv`).
+- **Scopes.** `world` names are captured only inside render_window's world
+  chunk loop; `pc` names only inside `_post_chain`'s `--gt-lighting` block, so
+  calls of the same gt_* functions from other families (20_part B2 shading,
+  selftests) never land under these names.
+
+Line numbers are those of this commit's `src/counter_strike_render/stages/`.
+"80:" = `80_render_window.py`, "40:" = `40_post_chain.py`, "50:" =
+`50_lighting_csm.py`, "17:" = `17_part.py`.
+
+## Per-batch inputs
+| name | shape | dtype | meaning | captured |
+|---|---|---|---|---|
+| mvp | (B,4,4) | f32 | per-frame view-projection (row-major, `clip = mvp @ [p,1]`) | 81 `_aov_begin` |
+| eye | (B,3) | f32 | camera position (world, metres) | 81 |
+| fwd | (B,3) | f32 | camera forward | 81 |
+| tsec | (B,) | f32 | frame time, seconds | 81 |
+| frame0, chunk | () | i32 | first absolute row, batch index | 81 `_aov_end` |
+| world_rows | (n,2) | i32 | inner world chunks `[c0,c1)` (batch-relative) | 81 |
+
+## Geometry (geo, per inner chunk) — 80:173-181
+After visibility + LOD selection. `used` = unique vertex ids, `local` = faces
+remapped into `used`.
+| name | shape | dtype | meaning |
+|---|---|---|---|
+| clip | (B,V,4) | f32 | clip-space vertices, `einsum(mvp, VS_VPOS_H[used])` (80:164) — the raster input |
+| uv_attr | (V,2) | f32 | per-vertex UV interpolated by the raster (after secondary-UV select) |
+| tri_o / tri_k / tri_b | (T,3) | i32 | local faces of the OPAQUE / MASK / BLEND class (`local[m_op]`...) — the `tri` the raster gets; `rast[...,3]-1` indexes these |
+| tri_mat_o | (T_o,) | i32 | texture layer per opaque face (`sub_mat[m_op]`) |
+| tri_mid_o | (T_o,) | i32 | material id per opaque face (`sub_mid[m_op]`) |
+| tri_cut_k | (T_k,) | f32 | alpha cutoff per mask face (`sub_cut[m_mk]`, the cutoff table) |
+
+## Opaque raster + albedo
+| name | shape | dtype | meaning | source |
+|---|---|---|---|---|
+| rast_o | (B,H,W,4) | f32 | nvdiffrast `(u, v, z/w, tri_id+1)`, 0 = no cover | `_raster` 57_simple3lp.py:1016, cap 80:211 |
+| fg_o | (B,H,W) | u8 | `rast_o[...,3] > 0` | 80:211 |
+| uv_rast_o | (B,H,W,2) | f32 | UV straight out of `_raster` | 80:212 |
+| uvda_o | (B,H,W,4) | f32 | UV derivatives (only with mip on; absent in production) | 80:212 |
+| i_o | (B,H,W) | i32 | `clamp(rast_o[...,3]-1, 0)`: opaque face index into tri_o | 80:213 |
+| mat_o | (B,H,W) | i32 | texture layer of the pixel's face | 80:213 |
+| depth_o | (B,H,W) | f32 | `where(fg_o, z/w, 1e9)` | 80:214 |
+| uv_o | (B,H,W,2) | f32 | UV fed to shade_albedo (== uv_rast_o unless gt_uv remaps) | 80:439 |
+| uv2_o | (B,H,W,2) | f32 | second UV set, interpolated | 80:439 |
+| vc_o | (B,H,W,4) | f32 | vertex colour, interpolated | 80:440 |
+| w_eff | (B,H,W) | f32 | layer-2 blend weight shade_albedo uses | 80:440 |
+| mid_o | (B,H,W) | i32 | material id per pixel (`sub_mid[m_op][i_o]`) | 80:441 |
+| mat2_o, has2_o, params_o | (B,H,W)/(B,H,W)/(B,H,W,15) | i32/f32/f32 | layer-2 texture layer, has-layer-2 flag, per-face material params | 80:442-444 |
+| alb_shade | (B,H,W,4) | f32 | `shade_albedo(...)` output (57_simple3lp.py:856, samples via `sample_textures` 30_samplers.py:3), before GTSURF/family/PBR edits | 80:456 |
+| alb_opaque, fg_opaque, nrm_opaque, depth_opaque | | f32/u8/f32/f32 | state after the whole opaque block (family shading, simple_dispatch) | 80:1377 |
+
+## Mask class (alpha test) — 80:1290-1590
+| name | shape | dtype | meaning |
+|---|---|---|---|
+| rast_k, uv_k, mat_k, i_k | as opaque | | mask-class raster (faces tri_k) |
+| cut_k | (B,H,W) | f32 | cutoff of the pixel's face (`tri_cut_k[i_k]`) |
+| a_k | (B,H,W) | f32 | sampled alpha |
+| alb_k | (B,H,W,4) | f32 | mask-class albedo (`sample_textures` + GTSURF edits) |
+| keep_k | (B,H,W) | u8 | `fg_k & a_k >= cut & z_k < depth` — pixels the mask class wins (80:1544) |
+| alb_mask, fg_mask, depth_mask | | | state after the mask merge (80:1580) |
+
+## Blend class — `_shade_blend` 80:1588, merge 80:2170-2300
+| name | shape | dtype | meaning |
+|---|---|---|---|
+| rast_b, uv_b, mat_b, i_b, mid_b | as opaque | | blend-class raster (faces tri_b) |
+| rgb_b | (B,H,W,3) | f32 | `_shade_blend` colour |
+| a_raw_b | (B,H,W) | f32 | `_shade_blend` alpha before depth test |
+| a_b | (B,H,W,1) | f32 | `a_raw * (fg_b & zb < depth)` — the composite weight (80:2175) |
+| alb_blend, fg_blend, nrm_blend | | | state after the blend composite (80:2311) |
+
+## Lightmap UV — 80:2480-2565
+| name | shape | dtype | meaning |
+|---|---|---|---|
+| lm_interp | (B,H,W,3) | f32 | `_interp(lmattr[used], rast_o, tri_o)` = (lm_u, lm_v, valid) raw |
+| lm_ok | (B,H,W) | f32 | `lm_interp[...,2]`; lightmap used where `> LM_OK_T` (0.999) |
+| lm_u, lm_v | (B,H,W) | f32 | clamped atlas UV (after `--lm-flip-v`), = `gt_lm_u/v` |
+| indirect | (B,H,W,3) | f32 | `IRRMAP` sampled at (lm_u, lm_v) (80:2554) |
+| irr, amb_map | | | only with `--lightmap`/`--irradiance` (absent in production) |
+
+## Screen-space targets — 80:2600-2800
+| name | shape | dtype | meaning | source |
+|---|---|---|---|---|
+| dirocc_occ_rt | (B,H/2,W/2,4) | f32 | aoproxy_splat occlusion RT (85_class_matrix.py:1079) | 80:2628 |
+| dirocc_dep_rt | (B,H/2,W/2) | f32 | `dirocc_depth_target(zfc)` (13_part.py:370) | 80:2629 |
+| dirocc_n_ref | (B,H,W,3) | f32 | normal fed to dirocc_resolve / weather (`n_geo_o`) | 80:2630 |
+| ss_shadow_rt | (B,H,W,4) | f32 | `ss_shadow_target(wpos, zfc, fg, mvp)` (13_part.py:440) | 80:2660 |
+| zfc | (B,H,W) | f32 | `_frag_depth(depth, fg)` (13_part.py:221) | 80:2795 |
+| wpos | (B,H,W,3) | f32 | world position per pixel | 80:2795 |
+| dirocc | (B,H,W) | f32 | `dirocc_resolve` (13_part.py:381), 1 on overlay/glass | 80:2796 |
+| ss_shadow | (B,H,W) | f32 | `ss_shadow_read(ss_shadow_rt, fg)` (13_part.py:489), offset-88 `.z` | 80:2796 |
+| wet_f0, wet_scatter | (B,H,W) | f32 | `weather_wet` (13_part.py:530) outputs | 80:2797 |
+| vol | (B,H,W,3) | f32 | `sample_volume(wpos)` | 80:2798 |
+| skyv, ssao, shadow, alights | | | absent in production | 80:2798 |
+
+## Post-chain inputs (final surface) — 80:3194, just before `post_chain`
+| name | shape | dtype | meaning |
+|---|---|---|---|
+| alb | (B,H,W,4) | f32 | **pre-lighting albedo incl. mask + blend + SFAM** — exactly what `_post_chain` gets |
+| nrm | (B,H,W,3) | f32 | shading normal (normal-mapped) |
+| fg | (B,H,W) | u8 | final coverage (opaque ∪ mask ∪ blend>0.05) |
+| depth | (B,H,W) | f32 | z/w, 1e9 uncovered |
+| n_geo | (B,H,W,3) | f32 | geometric normal (opaque) |
+| tan4 | (B,H,W,4) | f32 | interpolated tangent + sign |
+| view | (B,H,W,3) | f32 | unit vector pixel -> eye |
+| rough, metal, ao | (B,H,W) | f32 | PBR terms |
+| own_o | (B,H,W) | u8 | pixels the opaque class still owns (`pbr_mask`) |
+| unlit | (B,H,W) | f32 | unlit weight |
+| fam_pix | (B,H,W) | i32 | shader family per pixel (index into `FAM_NAMES`, -1 = none) |
+
+## Lighting (`_post_chain`, 40_post_chain.py:3, and callees)
+| name | shape | dtype | meaning | source |
+|---|---|---|---|---|
+| linear | (B,H,W,3) | f32 | `alb[...,:3].clamp(0) ** 2.2` | 40:128 |
+| ndl | (B,H,W) | f32 | `clamp(n·sun_dir,0,1) * min(ss_shadow)`, fitted path | 40:129 |
+| baked_lm | (B,H,W,3) | f32 | **baked lighting**: `gt_baked_lightmap` (72_scope.py:1302) + `_gt_lm_directional` | gt_baked, 50:1377 |
+| baked_lm_occ | (B,H,W,4) | f32 | lightmap per-light baked occlusion page | 50:1377 |
+| baked_probe | (B,H,W,3) | f32 | **probe lighting**: `gt_baked_probe` (72_scope.py:843) irradiance | 50:1378 |
+| baked_probe_occ, baked_probe_w | (B,H,W,4)/(B,H,W) | f32 | probe occlusion (0, unbound) and volume weight | 50:1378 |
+| baked_sel_lm | (B,H,W,1) | u8 | `lm_ok > LM_OK_T`: lightmap chosen over probe | 50:1379 |
+| baked, baked_occ | (B,H,W,3)/(4) | f32 | `gt_baked` result = `where(sel, lm, probe)` | 40:460 |
+| gao | (B,H,W) | f32 | AO into gt_compose (dirocc × material AO page) | 40:593 |
+| csm_cascade | (B,H,W) | i32 | cascade index per pixel (`found`; -1 = outside every cascade) | gt_csm_shadow 50:441, cap 50:561 |
+| csm_uvz | (B,H,W,3) | f32 | atlas uv + depth in that cascade | 50:561 |
+| csm_fade | (B,H,W) | f32 | cascade-edge fade | 50:562 |
+| csm_pcf | (B,H,W) | f32 | PCF result (`gt_pcf` 72_scope.py:1488) after cascade blend, before distance fade | 50:562 |
+| csm_distfade | (B,H,W) | f32 | distance-fade k; `csm = pcf + (1-pcf)*k` | 50:563 |
+| csm | (B,H,W) | f32 | **CSM attenuation** = `gt_csm_shadow(...)` | 40:594 |
+| sun_shadow | (B,H,W) | f32 | `min(csm, ss_shadow)` — the gsh gt_compose gets | 40:623 |
+| sun_atten | (B,H,W) | f32 | `sun_shadow * (1 - baked_occ·gt_sun_occ_mask)` | 17:54 |
+| direct | (B,H,W,3) | f32 | **sun direct diffuse** from `gt_direct` (50:593), pre-albedo | 17:55 |
+| direct_spec | (B,H,W,3) | f32 | `gt_direct` specular | 17:56 |
+| indirect_diffuse | (B,H,W,3) | f32 | `_gt_lm_tint(baked*(1-E)*ao)` (q1) / `baked*ao` (q0) | 17:89 |
+| env_spec, env_resp, env_ms | (B,H,W,3) | f32 | `gt_spec_cube`, `gt_env_brdf` (50:889) response / multiscatter | 17:89 |
+| gt_rgb | (B,H,W,3) | f32 | `gt_compose` (17:3) output | 40:624 |
+| lmg_ndl, lmg_direct | | f32 | lmg path sun wrap + `sun_diffuse` | 40:676 |
+| lmg_baked, lmg_rgb, lmg_alpha | | f32 | `lmg_family_shade` (52_lightmap_shading.py:152) baked input, output rgb, alpha | 40:725 |
+| sun_spec | (B,H,W,3) | f32 | fitted sun GGX lobe (runs ALSO under gt-lighting; `composed = lmg_rgb + sun_spec*SUN_COLOR`) | 40:836 |
+| composed | (B,H,W,3) | f32 | **composed linear rgb** before flip and sky (raster orientation) | 40:876 |
+| sky | (B,H,W,3) | f32 | `sky_pass` (45_sky.py:6), display orientation | 40:892 |
+| scene_rgb | (B,H,W,3) | f32 | `where(fg_flipped, composed_flipped, sky)` | 40:940 |
+| hdr | (B,H,W,3) | f32 | `_hdr_store` (40:974) quantised scene | 40:943 |
+| encoded | (B,H,W,3) | f32 | `_tone_encode` (72_scope.py:185) — production: `clamp(hdr,0,1)**(1/2.2)` | 40:946 |
+| post_encode_u8 | (B,H,W,3) | u8 | **post-encode** `(encoded*255).to(uint8)` (truncation, not round) | 40:963 |
+
+## Frame level (render_window after the chunk loop)
+| name | shape | dtype | meaning | source |
+|---|---|---|---|---|
+| pre_blur_u8 | (B,H,W,3) | u8 | after playermodels (80:3271), flash, viewmodel; == post_encode_u8 when none draw | 80:3445 |
+| post_blur_u8 | (B,H,W,3) | u8 | **post-blur**: `round(b3_blur(pre/255)*255)` (sf_batch3_filters.py:183) = the returned frame = the PNG | 80:3484 |
+
+## globals.npz
+Scalars/arrays read by the passes; arrays over 512 MiB would be stored as
+`shape:NAME` only (none are today).
+| name | shape | meaning (defined at) |
+|---|---|---|
+| SUN_COLOR, SUN_AMBIENT, sun_dir | (3,) | sun radiance, ambient, unit direction (07_part.py:107-231) |
+| SUN_ANGULAR_W | () | sun roughness floor 0.04 |
+| SKY_LEVEL | () | sky cube gain (07_part.py:261) |
+| SKY_CUBE | (6,1024,1024,3) | sky cube faces (07_part.py:409) |
+| AMBIENT_SKY, AMBIENT_GROUND, VOL_REF | | fitted ambient (zero) and volume reference |
+| LM_OK_T | () | 0.999 lightmap validity threshold (85_class_matrix.py:354) |
+| IRRMAP | (2048,2048,3) | baked irradiance atlas after `--irr-scale`/downsample (03_part.py:1309-1328) |
+| lmattr | (Nv,3) | per-vertex (lm_u, lm_v, valid) for the whole world (03_part.py:1167); `lmattr[used]` is interpolated |
+| GT_CSM_MVP{i}, GT_CSM_EXT{i} | (4,4), () | cascade matrices + extents (50_lighting_csm.py:118) |
+| GT_CSM_DEPTH | (3,2048,2048) | cascade depth maps, 1e9 = empty (50_lighting_csm.py:354) |
+| PROBE_ATLAS, PROBE_T, PROBE_REF, PROBE_BAND | (840,208,160,3), (116,32) | probe volumes (72_scope.py:371-399) |
+| MAT_FAM, MAT_EXT2, MAT_PBR, MAT_AO | (327,), (327,715), (327,4), (327,) | per-material family, extended params, PBR factors, AO page id |
+| EXT2_NAMES, EXT2_COLS | (715,) | column names of MAT_EXT2 |
+| FAM_NAMES, FAM_* | | family names and the ids the passes test |
+| DIROCC_*, RTV_*, SS_* | | dirocc / ss-shadow target sizes, basis, view weights (45_sky.py:58-91) |
+| WEATHER_TINT, PROJ_NEAR, PROJ_FAR, H, W, CHUNK, S, lod_dist | | misc constants |
+| args_json | () str | `json.dumps(vars(args))` — every resolved flag (gt_csm_bias, gt_csm_fade, gt_csm_distance_fade, gt_sun_occ_mask, shader_quality=1, irr_gain, ...) |
+
+Texture arrays (`T`, `TA`, page tables) are NOT dumped: they are the world
+pack, loaded by the renderer from `--world` / `--fam-side`.
+
+## Shared dump: `ws-2:~/tardigrade-render/aov/inferno_p0_ego/`
+Produced by the known-good command (`--tick-begin 0 --tick-end 64`, batch 2)
+plus `--png-dir ... --aov-dump ../aov/inferno_p0_ego --aov-frames 0:8`, i.e.
+frames 0-7 = ticks 0-14 (`tick = 2*frame`):
+
+| file | frames | size |
+|---|---|---|
+| chunk0000.npz | 0-1 | 958 MiB |
+| chunk0001.npz | 2-3 | 957 MiB |
+| chunk0002.npz | 4-5 | 957 MiB |
+| chunk0003.npz | 6-7 | 956 MiB |
+| globals.npz | - | 585 MiB |
+| total | | 4.4 GiB (uncompressed `np.savez`, for load speed) |
+
+Each chunk holds 125 arrays (every name above except uvda_o, irr, amb_map,
+skyv, ssao, shadow, alights, emis, trans, two_sided — all None in this run).
+Checked on the dump: `post_blur_u8` == the run's PNGs byte for byte;
+`post_encode_u8 == pre_blur_u8` (no playermodels in this command); b3_blur
+changes ~30% of pixels, max |d| 145; `scene_rgb == where(fg_flip,
+composed_flip, sky)`; `baked == where(baked_sel_lm, baked_lm, baked_probe)`;
+`sun_shadow == min(csm, ss_shadow)`; `post_encode_u8 == uint8(encoded*255)`;
+`linear == alb**2.2` and `encoded == clamp(hdr,0,1)**(1/2.2)` to 6e-8.
+
+## No-behaviour-change evidence
+Same command, before (5ad9582) and after this change: 32/32 PNGs and the
+libx264 mp4 byte-identical, both with the new flags absent and with
+`--aov-dump` on; session sink (2 agents, `--session-out`) mp4s byte-identical
+with the default encoder.
