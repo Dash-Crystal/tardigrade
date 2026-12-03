@@ -71,7 +71,14 @@ TRAILER = 0xFFEEDD00
  ARRAY_TYPED, INT32, UINT32, BOOLEAN_TRUE, BOOLEAN_FALSE, INT64_ZERO,
  INT64_ONE, DOUBLE_ZERO, DOUBLE_ONE, FLOAT, INT16, UINT16, UNKNOWN_22,
  INT32_AS_BYTE, ARRAY_TYPE_BYTE_LENGTH,
- ARRAY_TYPE_AUXILIARY_BUFFER) = range(1, 26)
+ ARRAY_TYPE_AUXILIARY_BUFFER, INT_ZERO_26, INT_ONE_27) = range(1, 28)
+# 26 and 27 first appear in CS2 build 2000951 (1.42.0.1); 2000880 has none.
+# MEASURED, not looked up: on de_inferno's entity lump the only reading of
+# both that passes the strict every-buffer-consumed parse is "consumes
+# nothing", and the same entities' keys in the 2000880 lump hold 0 for every
+# type-26 node (46/46) and 1 for the type-27 one (1/1) -- integer constants,
+# like INT64_ZERO / INT64_ONE. Seen on `spawnflags` (that build also turned
+# many string keyvalues such as '0' into typed integers).
 
 
 class Kv3Error(Exception):
@@ -259,6 +266,10 @@ def _read_value(ctx, t):
     if t == INT64_ZERO:
         return 0
     if t == INT64_ONE:
+        return 1
+    if t == INT_ZERO_26:
+        return 0
+    if t == INT_ONE_27:
         return 1
     if t == DOUBLE_ZERO:
         return 0.0
