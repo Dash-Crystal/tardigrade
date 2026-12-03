@@ -180,13 +180,23 @@ def pm_weapon_geom(name, wb, ents, nslots):
     """
     skin = wb["skin"]
     pal = list(skin["palette"])
-    ai = pal.index("weapon_offset")
-    bt = skin["bind_t"][ai].numpy().astype(np.float64)
-    bq = skin["bind_q"][ai].numpy().astype(np.float64)
-    iq = _skin.qinv(bq)
     loc = wb["loc"].cpu().numpy().astype(np.float64)
     nrm = _pm_to_src_axes_np(wb["nrm"].cpu().numpy().astype(np.float64))
     tan = _pm_to_src_axes_np(wb["tan"].cpu().numpy().astype(np.float64))
+    # (root bone, rig socket, vertex mask) per attached part: ONE part on
+    # `wpn` for a normal weapon, one per hand socket for a two-part item
+    # (FIXES.md #5). Each part gets the same pose o inverse(bind) below.
+    if wb.get("_sockets") is not None:
+        parts = [(wb["_sockets"][s][0], wb["_sockets"][s][1],
+                  wb["_vside"] == k) for k, s in ((0, "L"), (1, "R"))]
+    else:
+        parts = [("weapon_offset", "wpn", None)]
+    binds = []
+    for root, sock, mask in parts:
+        ai = pal.index(root)
+        bt = skin["bind_t"][ai].numpy().astype(np.float64)
+        bq = skin["bind_q"][ai].numpy().astype(np.float64)
+        binds.append((sock, mask, bt, _skin.qinv(bq)))
     pos_l, nrm_l, tan_l = [], [], []
     any_placed = False
     for i in range(nslots):
@@ -194,20 +204,30 @@ def pm_weapon_geom(name, wb, ents, nslots):
         got = None
         if e is not None and e.get("_clip") is not None:
             key = (e["_clip"]["clip"], round(float(e["_t"]), 4))
-            wp = PM_WPN_POSE.get(key)
-            if wp is not None:
-                mq, mt = wp
-                # x = pose_wpn o inverse(bind_attach): the SAME form
-                # skin_anim.bone_transforms builds per palette bone. It is
-                # written out here rather than called, because the join is
-                # not by NAME -- the weapon's bone is `weapon_offset` and
-                # the rig's socket is `wpn`, two different names for one
-                # attachment, and bone_transforms joins by name by design.
-                xq = _skin.qmul(mq, iq)
-                xt = mt + _skin.qrot(mq, -_skin.qrot(iq, bt))
-                XQ = np.broadcast_to(xq, (loc.shape[0], 4))
-                got = (_skin.qrot(XQ, loc) + xt,
-                       _skin.qrot(XQ, nrm), _skin.qrot(XQ, tan))
+            socks = dict(PM_WPN_SOCK.get(key) or {})
+            socks["wpn"] = PM_WPN_POSE.get(key)
+            if all(socks.get(s) is not None for s, _m, _b, _i in binds):
+                P = np.empty_like(loc)
+                Nn = np.empty_like(nrm)
+                Tt = np.empty_like(tan)
+                for sock, mask, bt, iq in binds:
+                    mq, mt = socks[sock]
+                    # x = pose_socket o inverse(bind_root): the SAME form
+                    # skin_anim.bone_transforms builds per palette bone. It
+                    # is written out here rather than called, because the
+                    # join is not by NAME -- the weapon's bone is
+                    # `weapon_offset` (or a part root) and the rig's socket
+                    # is `wpn` (or `wpnHand_L/R`), two different names for
+                    # one attachment, and bone_transforms joins by name.
+                    xq = _skin.qmul(mq, iq)
+                    xt = mt + _skin.qrot(mq, -_skin.qrot(iq, bt))
+                    sel = slice(None) if mask is None else mask
+                    n = loc[sel].shape[0]
+                    XQ = np.broadcast_to(xq, (n, 4))
+                    P[sel] = _skin.qrot(XQ, loc[sel]) + xt
+                    Nn[sel] = _skin.qrot(XQ, nrm[sel])
+                    Tt[sel] = _skin.qrot(XQ, tan[sel])
+                got = (P, Nn, Tt)
         if got is None:
             pos_l.append(None)
             nrm_l.append(None)
@@ -284,8 +304,30 @@ def pm_script(ents, tick):
         if wpn_name and hasattr(cs, '_weapon_tag'):
             ducking = e.get("duck_button") or e.get("duck_amount", 0) > 0.5
             better = cs.pick(ev, key=0, weapon=wpn_name, crouch=ducking)
-            if better is not None:
+            if better is not None and better is not clip:
+                # t was computed against the scripter's clip. A one-shot's t
+                # is elapsed seconds and carries over; a cycle's t is a PHASE
+                # of that clip's duration, so rescale it to the new clip
+                # (FIXES.md #4d -- before, a swapped cycle could sample past
+                # the new clip's end).
+                if ev not in ("shoot", "draw", "reload"):
+                    t = float(t) / max(float(clip["duration"]), 1e-6) \
+                        * float(better["duration"])
                 clip = better
+            # An item whose own clips for this event are ALL ADDITIVE (C4,
+            # grenades, molotov, dual berettas, taser idles -- measured in
+            # agents.clips.pt) cannot be honoured: additive layers need a
+            # base pose this lane has no read of, and composing them under
+            # a guessed convention is refused. Say so on the line it drives
+            # (FIXES.md #4d) instead of letting another weapon's clip pass
+            # for the item's own.
+            _tags = cs._weapon_tags(wpn_name) if hasattr(cs, "_weapon_tags") \
+                else []
+            if _tags and _tags[0] not in clip["clip"].lower():
+                why = list(why) + [
+                    f"ITEM CLIP UNAVAILABLE: {wpn_name!r} has no absolute "
+                    f"{ev!r} clip (its own are additive); fallback "
+                    f"{clip['clip'].rsplit('/', 1)[-1]} used"]
         if not cs.moves(clip):
             # SAID ON THE LINE IT DRIVES. The event, the clip name and the
             # advancing t are all true here and all of them read as motion;

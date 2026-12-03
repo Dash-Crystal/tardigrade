@@ -42,6 +42,7 @@
 //   has_vol, vol_d, vol_h, vol_w (VOL.shape[2:5]).
 // Dispatch: ceil(N / 256) x 1 x 1.
 #include "common/pm_vec.glsl"
+#include "common/color.glsl"
 
 layout(local_size_x = 256) in;
 
@@ -168,7 +169,8 @@ void main() {
     int m = matpix[i];
     if (m < 0) return;
     vec2 uv = vec2(uvb[2u*i], uvb[2u*i+1u]);
-    vec3 C = vm_sample(m, 0, uv, 3).xyz;
+    // sRGB colour page -> linear, torch `C.clamp(min=0) ** 2.2` (FIXES.md #4a)
+    vec3 C = pow22(max(vm_sample(m, 0, uv, 3).xyz, vec3(0.0)));
     float ao = vm_sample(m, 3, uv, 1).x;
     vec4 M = vm_sample(m, 1, uv, 2);
     float rough = clamp(M.x, 0.03, 1.0);

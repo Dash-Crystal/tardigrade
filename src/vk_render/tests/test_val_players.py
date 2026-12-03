@@ -1,6 +1,7 @@
 """Playermodel pass (passes_players.py) against the torch AOV dumps.
 
-Fixtures (ws-2): `~/tardigrade-render/aov/players_<view>/chunk0000.npz`
+Fixtures (ws-2): `~/tardigrade-render/aov/players2_<view>/chunk0000.npz`
+(links to chunk0003 of the post-FIXES.md `inferno_p0_<view>_prodw2` dumps)
 (frames 6-7 of the production window, with the `pm_*` capture sites of
 AOVS.md "Playermodel pass") and the bundles in `content/pm_bundles/`.
 Override with VKR_PM_AOV (directory holding players_<view>/) and
@@ -34,7 +35,7 @@ VIEWS = ("ego", "gow", "sm64", "ac")
 
 # ------------------------------------------------------------- fixtures --
 def _have_dump(v):
-    return os.path.exists(os.path.join(AOV, f"players_{v}", "chunk0000.npz"))
+    return os.path.exists(os.path.join(AOV, f"players2_{v}", "chunk0000.npz"))
 
 
 _CACHE = {}
@@ -42,7 +43,7 @@ _CACHE = {}
 
 def load_view(v):
     if v not in _CACHE:
-        d = os.path.join(AOV, f"players_{v}")
+        d = os.path.join(AOV, f"players2_{v}")
         z = np.load(os.path.join(d, "chunk0000.npz"))
         g = np.load(os.path.join(d, "globals.npz"))
         dz = {k: z[k] for k in z.files if k.startswith("pm_") or k in (
@@ -55,8 +56,11 @@ def load_view(v):
 
 
 def teams_of(dz):
-    """Team keys in torch draw order (sorted), with rasterised geometry."""
-    return sorted(k[len("pm_rast_"):] for k in dz if k.startswith("pm_rast_"))
+    """Team keys in torch draw order (sorted), with rasterised geometry.
+    Weapon draws (`pm_rast_w_<name>`, present once weapons content exists)
+    are test_val_weapons.py's; this file checks the character draws."""
+    return sorted(k[len("pm_rast_"):] for k in dz
+                  if k.startswith("pm_rast_") and not k.startswith("pm_rast_w_"))
 
 
 _BUNDLE = {}
@@ -319,7 +323,17 @@ def test_e2e_gpu_side(ctx, v):
     _need(v)
     dz, _ = load_view(v)
     got, counts = run_e2e(ctx, v)
-    m = player_metrics(dz["pre_blur_u8"], got, dz["pm_world_u8"])
+    ref = np.asarray(dz["pre_blur_u8"])
+    # Weapon pixels are drawn over the hands in the reference; this test runs
+    # the CHARACTER draws only (weapons are gated by test_val_weapons.py), so
+    # those pixels are excluded here (raster rows are bottom-up: flip).
+    wk = [k for k in dz if k.startswith("pm_keep_w_")]
+    if wk:
+        wm = np.any([np.asarray(dz[k]).astype(bool) for k in wk], axis=0)[:, ::-1]
+        got = np.array(got, copy=True)
+        got[wm] = ref[wm]
+        print(f"\n[{v}] excluded {int(wm.sum())} weapon px")
+    m = player_metrics(ref, got, dz["pm_world_u8"])
     print(f"\n[{v}] e2e: {m}")
     for t, c in zip(teams_of(dz), counts):
         if f"pm_cnt_{t}" in dz:

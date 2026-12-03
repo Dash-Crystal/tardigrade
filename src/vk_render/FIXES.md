@@ -1,0 +1,176 @@
+# Renderer fixes (approved 2026-12-03: "fix all 5")
+
+Each fix changes the TORCH renderer (the reference) first, then the Vulkan
+passes (`src/vk_render/passes_*.py` + shaders), the native driver
+(`src/vk_render/native/`) and the exporter where they reproduced the old
+behaviour. One commit per fix.
+
+## 1. RIPPLE float64 promoted the lighting tail to float64
+
+**Wrong.** The procedural weather-ripple stand-in (`stages/45_sky.py`, offset 116)
+is built in numpy float64 (`meshgrid` + division) and was uploaded without a
+dtype, so `RIPPLE` was a float64 tensor. Through `weather_wet` it made wet
+`alb`/`rough` float64, and from there every lighting term, `composed`, `hdr`
+and `encoded` was evaluated in double. The AOV dumps cast it back to float32,
+which hid it; it was the only residual left between Vulkan and torch
+(KERNELS.md "Torch's own float64 promotion").
+
+**Changed.**
+- torch: `RIPPLE = torch.tensor(..., dtype=torch.float32)` (both the file and the
+  procedural branch).
+- `tone_encode`: the exact float64 LUT (built to reproduce the double tail) is
+  no longer used; the kernel's float32 path now calls `powf_cuda` (libdevice
+  `__nv_powf` port) with the float32 exponent, which is torch's arithmetic for
+  `rgb.clamp(0, 1) ** (1 / 2.2)` on a float32 CUDA tensor (Python and native).
+- `post_chain_tail.comp`: once torch's tail was float32 the remaining 1-ulp
+  `composed` mismatch was isolated by recomputing torch's expression from the
+  dumped inputs (exact) and emulating candidate driver rewrites: the NVIDIA
+  driver re-associates `f * q * ndl` (vec·scalar·scalar) to `f * (q * ndl)`
+  despite `precise`. Fixed with `vmul_t` (the surface agent's helper), and the
+  `rgb + spec * SUN_COLOR` product is rounded explicitly before the add.
+
+**Effect.** torch frames change by 1 code on ~0.001% of pixels (ego prod window).
+Vulkan world path vs torch: `post_encode_u8` (everything before players) is now
+**bit-identical** (was ≤1 code); `composed`, `hdr`, `encoded` exact.
+
+## 2. Sky drew the batch's first camera under `--lod-per-frame`
+
+**Wrong.** `render_window` set `SKY_MVP = mvp` for the whole batch, and
+`_post_chain` takes `SKY_MVP[:B_chunk]`. Under `--lod-per-frame` every inner
+chunk is one frame, so every frame of a batch drew frame 0's sky (production
+batch 24: the sky lagged the camera by up to 23 frames). The Vulkan passes, the
+native driver and the exporter all reproduced the quirk for parity.
+
+**Changed.** torch: `SKY_MVP = mvp[c0:c1]` at the top of each chunk
+(`80_render_window.py`), so `_post_chain` gets the chunk's own cameras; without
+`--lod-per-frame` one chunk is the whole batch, so that path is unchanged.
+Vulkan Python (`passes_geom.pass_sky_pass` uses the chunk's `st["mvp"]`, inverse
+on the chunk's batch, `gemm` when it is one frame), native
+(`passes_geom.cpp`, `tb = st.B`), exporter (`frames/sky_inv` = torch inverse of
+`mvp[c0:c1]`; manifest notes updated); `st["sky_mvp"]` removed.
+
+**Effect.** Measured with `--batch 8 --vk-check` (ego prod window): torch's
+`sky` for frames 4–7 (camera moving) now differs from frame 0's by up to 1.55
+(mean 0.03–0.18 linear) where before all 8 were identical; Vulkan `sky` is
+bit-identical to torch. This window shows no sky pixels on screen, so final
+frames are unchanged here; any view with visible sky changes on every
+non-first frame of a batch.
+
+## 3. G-buffer pack raised on every batch under `--lod-per-frame`
+
+**Wrong.** The `--dgb-gbuffer` step (on by default) packs albedo/normal/depth/
+lighting-terms after the chunk loop, but read `depth`, which is chunk-local: the
+LAST chunk's. Under `--lod-per-frame` that is one frame against `frame`'s B, so
+`torch.cat` raised `Sizes of tensors must match ... Expected size B but got size
+1` on every batch; it was caught and logged, so no output was affected but the
+G-buffer was never built in production.
+
+**Changed.** `render_window` collects each chunk's `depth` in `douts` (beside
+`zouts`), with empty-view chunks recorded by frame count and materialised as
+`FAR` (the value an uncovered pixel's depth is initialised to) — the same
+convention `zouts`/`zbuf_all` already use. The pack concatenates them.
+
+**Output / Vulkan.** The packed G-buffer is carried, not consumed: its only
+reader is the reach counter (`GBUF_STATE["packed"]`). Rendered frames are
+byte-identical before/after (8/8, `--batch 8`). The Vulkan backend replaces
+`render_window` and has nothing to mirror.
+
+**Effect.** `gbuffer=53913600` packed values for an 8-frame batch (was RAISED).
+
+## 4. Player rendering
+
+Image: `scratchpad/fixes/gow_f4_before_after.png` (gow, frame 4; left = old
+torch, right = fixed torch).
+
+### 4a. Colour space — fixed
+**Wrong.** `vm_gt_shade` used the sRGB colour page as linear albedo, and the
+lit (linear) result was composited straight into the display-encoded world
+frame, with no `hdr_store` and no `** (1/2.2)`. Players were lit and encoded
+unlike the world around them (darker, over-saturated).
+**Changed.** torch: `vm_gt_shade(..., albedo_srgb=True)` linearises the page
+(`** 2.2`, the world's `_post_chain:93`) before F0/diffuse; `playermodel_pass`
+encodes the layer with the world's own `_tone_encode(_hdr_store(acc_rgb))`
+before compositing. Default `albedo_srgb=False` keeps the (off-in-production)
+viewmodel unchanged. Vulkan: `vm_gt_shade.comp` (`pow22`), `pm_composite.comp`
+(fp16 RNE store + `encode_pow22` per layer sample) — used by both the Python
+passes and the native driver (no CPU change needed).
+**Effect.** Players now sit in the world's lighting (vest/skin/cloth match the
+plaster brightness). `--vk-check` gow with weapons: 8/8 PASS, PSNR 97–104 dB,
+max |d| 1.
+
+### 4b. "Idle frozen at t=0" — root cause was the clip choice
+**Measured.** Every absolute character idle in `agents.clips.pt` is a HELD pose
+(0 source units of travel across its frames) except `idles_pistol.vnmclip`,
+whose 5 frames in 0.133 s are pose variants 14 units apart, not motion.
+`_PMClipSet.pick` prefers clips that move, so every standing player got that
+pose set at t=0. Driving it by time (first attempt) flickered through the
+variants (a squat appeared) — wrong.
+**Changed.** `anim_script.STATIONARY_EVENTS = ("idle", "crouch")`: their phase is
+TIME (`tick / tick_rate`, plus a stated per-entity offset from a crc32 of the
+key, so groups do not breathe in lockstep) instead of distance travelled, and
+`pick()` prefers the authored STATIC stance for those events (`idle_pistol`,
+`idle_rifle`, `idle_knife`, …). Walk/run keep distance phase.
+**Effect.** Standing players use the authored idle stance. They do not
+visibly "breathe": CS2's idle motion is in ADDITIVE layers, which this renderer
+refuses (no read of the base pose they apply to). Genuinely animated stationary
+loops (e.g. the 5 s hostage idles) now play instead of freezing.
+
+### 4c. Sun shadow on players — NOT applied: the world CSM is built from the wrong side
+Implemented (`vm_gt_shade(..., atten=...)` + `gt_csm_shadow` at player
+positions), measured, and backed out. Every player pixel read **0.000**. Probe
+at the player positions, offset along the sun direction:
+
+| offset toward sun | -2 m | 0 | +5 m | +15 m | +25 m | +40 m |
+|---|---|---|---|---|---|---|
+| mean CSM (1 = lit) | 0.992 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+
+A point 40 m above the rooftops toward the sun cannot be shadowed, and a point
+2 m below the floor cannot be lit. Cause: `gt_build_csm`
+(`stages/50_lighting_csm.py:38-47`) places the light camera at
+`center - sun_dir * radius`, i.e. on the side OPPOSITE the sun, so the shadow
+map is captured from below; world receivers sit on their own depth and pass
+partially through the bias (world `csm` mean ≈ 0.3, almost never > 0.9).
+Fixing it changes WORLD lighting everywhere (the file documents earlier metric
+regressions around this sign), so it is outside these five fixes and needs a
+decision. The `atten` parameter is kept so players can take the CSM once it is
+correct. The screen-space shadow was not added (its target is the world's depth).
+
+### 4d. Weapon-specific clips — fixed where the clip set allows
+**Changed.** `_PMClipSet._weapon_tags` returns an ordered tag list: C4 → `c4`,
+grenades → `grenade`, molotov/incendiary → `molotov`, `grenade`, dual berettas →
+`elite`, Zeus → `taser`, knives/daggers → `knife`, each falling back to the
+`pistol` stance; `pick` tries them in order (crouch preference applied to the
+fallback too). When a cycle clip is swapped for the weapon's clip, `t` is
+rescaled to the new clip's duration (it was computed against the scripter's
+clip). The log line says `ITEM CLIP UNAVAILABLE` when the item's own clip is
+missing.
+**Measured limit.** The C4, grenade, molotov, elite and taser IDLE clips are all
+additive (refused, see 4b); their absolute clips are draw/pull/throw/plant (now
+selected for those events). Holding the end of `draw_c4` was tried and rejected:
+in that clip the bomb is driven by the C4's own skeleton block, so the rigid
+`wpn` attachment drew 0 px. Standing C4 carriers therefore use the pistol
+stance, stated on the log line; the bomb is drawn in both hands (3,117 px, gow f4).
+
+## 5. Two-part items (Dual Berettas, Shadow Daggers, Molotov) were not drawn
+
+**Wrong.** `elite`, `knife_push` and `molotov` have no `weapon_offset` bone (one
+gun per hand; bottle + lighter), so `_pm_wbundle` refused them and the player
+held nothing.
+**Changed.** torch: `_pm_two_socket` recognises `weapon_l`/`weapon_r` and
+`molotov`/`lighter`, assigns every vertex to a side by its DOMINANT palette
+bone (`_l`/`_r` suffix, lighter/molotov prefix; any unmapped bone still
+refuses), and hangs each part's ROOT bind on the rig's own hand socket
+(`wpnHand_L`, `wpnHand_R`, posed by every world clip and now cached in
+`PM_WPN_SOCK` beside `PM_WPN_POSE`) with the same `pose o inverse(bind)` the
+single-socket path uses (`pm_weapon_geom`, one loop over parts; a normal
+weapon is the one-part case with identical arithmetic). Vulkan Python
+(`passes_players`) and the exporter/native driver consume `pm_weapon_geom`, so
+they need no change.
+**Evidence.** Replay 0, CT holding Dual Berettas, close-up test camera
+(`scratchpad/fixes/elite_closeup_f4.png`, `elite_hands_zoom.png`): 482 weapon px,
+one pistol in each hand (stance is the generic two-hand pistol idle — the
+item's own idle is additive-only, #4d). Molotov / Shadow Daggers were tested by
+substituting the held item in a copy of the player rows
+(`molotov_daggers_zoom.png`): bottle in the right hand + lighter in the left
+(883 px); one dagger in each fist (52 px). `--vk-check` on that close-up: 8/8
+PASS, 100–110 dB.

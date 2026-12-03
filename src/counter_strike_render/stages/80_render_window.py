@@ -25,11 +25,18 @@ def render_window(mvp, eye, fwd, tsec=None):
     # be occluded by the world -- and `zfc_o` was chunk-local, i.e. the one
     # thing the pass could not have reconstructed afterwards from `frame`.
     zouts = []
+    # Per-chunk shading-chain depth, for the G-buffer pack after the loop
+    # (FIXES.md #3): `depth` itself is chunk-local.
+    douts = []
     # chunk of 1 => eye[c0:c1].mean(dim=0) IS that frame's eye, so the
     # LOD below becomes per-frame and therefore --batch-invariant.
     _ck = 1 if args.lod_per_frame else CHUNK
     for c0 in range(0, B, _ck):
         c1 = min(c0 + _ck, B)
+        # The sky camera is THIS chunk's frames. _post_chain takes
+        # SKY_MVP[:B_chunk]; with the whole batch's mvp there, every inner
+        # chunk under --lod-per-frame drew frame 0's sky (FIXES.md #2).
+        SKY_MVP = mvp[c0:c1]
         if VS_ON:
             # One evaluation per CHUNK; `--lod-per-frame` makes the chunk 1
             # and therefore makes the animation per-frame.  The time is the
@@ -127,6 +134,7 @@ def render_window(mvp, eye, fwd, tsec=None):
             # dtype of the window's REAL z-buffers, so supersampled runs
             # stay consistent by construction.
             zouts.append(c1 - c0)
+            douts.append(c1 - c0)
             continue
 
         used, remapped = torch.unique(sub_faces.reshape(-1),
@@ -3353,6 +3361,7 @@ def render_window(mvp, eye, fwd, tsec=None):
         if AOV_ON:
             _aov_scope(None)
         zouts.append(zfc_o)
+        douts.append(depth)
     frame = torch.cat(outs)
     # THE PLAYERMODEL PASS, before the viewmodel and after the three world
     # classes. That order is the geometry's: other players are world
@@ -3521,7 +3530,20 @@ def render_window(mvp, eye, fwd, tsec=None):
             # across a silhouette produces a value that lies on neither
             # surface, and the G-buffer's whole purpose is that a
             # deferred pass can trust the depth it reads.
-            _gb_z = depth
+            # The WHOLE batch's depth (FIXES.md #3). `depth` after the loop
+            # is the LAST chunk's, so under --lod-per-frame (one-frame
+            # chunks) it had 1 frame against frame's B and the pack raised
+            # on every batch. Empty-view chunks hold FAR, which is what an
+            # uncovered pixel's depth is initialised to.
+            _dreal = [d for d in douts if torch.is_tensor(d)]
+            if not _dreal:
+                raise RuntimeError("no chunk drew world geometry, so there "
+                                   "is no depth to pack")
+            _gb_z = torch.cat([
+                d if torch.is_tensor(d) else
+                torch.full((d, *_dreal[0].shape[1:]), FAR,
+                           dtype=_dreal[0].dtype, device=_dreal[0].device)
+                for d in douts])
             if _gb_z.shape[-2:] != frame.shape[-3:-1]:
                 _sy = _gb_z.shape[-2] // max(frame.shape[-3], 1)
                 _sx = _gb_z.shape[-1] // max(frame.shape[-2], 1)

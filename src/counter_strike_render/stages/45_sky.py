@@ -115,7 +115,7 @@ if args.weather:
             _r = np.stack([_r] * 4, axis=-1)
         if _r.shape[-1] == 3:
             _r = np.concatenate([_r, np.ones_like(_r[..., :1])], axis=-1)
-        RIPPLE = torch.tensor(_r[..., :4], device=device)
+        RIPPLE = torch.tensor(_r[..., :4], device=device, dtype=torch.float32)
     else:
         # A STAND-IN, and it is one on purpose: the offset-116 texture is
         # engine-supplied and none of the six shaders carries its content.
@@ -141,7 +141,10 @@ if args.weather:
         _v = _a * (1 - _ty) + _b * _ty
         # .xy centred on 0.5 so the decoded normal is flat on average
         _v[..., 0:2] = 0.5 + (_v[..., 0:2] - 0.5) * 0.5
-        RIPPLE = torch.tensor(_v, device=device)
+        # float32 EXPLICITLY: _v is float64 (meshgrid/division in numpy), and a
+        # float64 RIPPLE silently promoted wet albedo/roughness and every
+        # downstream lighting term to float64 (FIXES.md #1).
+        RIPPLE = torch.tensor(_v, device=device, dtype=torch.float32)
     print(f"per-view offset 116 (weather ripple): {tuple(RIPPLE.shape)} "
           f"{'from ' + args.weather_ripple if args.weather_ripple else 'PROCEDURAL STAND-IN'}",
           flush=True)

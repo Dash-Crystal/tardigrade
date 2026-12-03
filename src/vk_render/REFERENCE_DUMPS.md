@@ -221,7 +221,7 @@ Vulkan parity on these windows (vkr raster cudaraster-exact, da076aa):
   GPU side: weapon pixels 99.97–100% exact, max |d| 1 code, per-slot weapon
   pixel counts equal to torch's per-entity counts.
 
-### Native driver (`vkr_render`) against the `*_prodw` dumps
+### Native driver (`vkr_render`) against the `*_prodw` dumps (PRE-fix reference; see `_prodw2` below)
 Bundles exported with the exact prodw argv (`--content-root`, weapons; minus
 `--png-dir/--out/--aov-*`, plus `--export-bundle`) by the vk-phase6 exporter, rendered
 by `vkr_render --aov-dump`, compared by `tools/native_prodw_check.py` (weapon pixels =
@@ -235,3 +235,21 @@ pixels whose `pre_blur_u8` differs between the `_prodw` and the no-weapon `_prod
 | ac | 8/8 | 96.1–97.5 | 0 % | 19,660 | 99.995 % | 1 |
 
 Identical to the Python-driven Vulkan path's numbers on the same dumps.
+
+## After the renderer fixes (`src/vk_render/FIXES.md`): `_prodw2` and friends
+
+The torch renderer changed output in FIXES.md #1 (RIPPLE float32: lighting tail
+float32), #2 (sky uses each frame's own camera), #4 (player colour space,
+idle stance, weapon clip tags) and #5 (two-part items drawn). Dumps made
+before those fixes are no longer references for parity; use:
+
+| path (ws-2 `~/tardigrade-render/`) | what | argv |
+|---|---|---|
+| `aov/inferno_p0_<v>_prodw2/` (v = ego, gow, sm64, ac) | 8 frames (ticks 530–546), full `--content-root` incl. weapons; 14–15 GB each | `src/vk_render/tools/prodw_dump.sh <v> prodw2` (`argv.txt` beside each) |
+| `aov/players2_<v>/` | links to `chunk0003` + `globals.npz` of `_prodw2` (frames 6–7) for `test_val_players.py` | — |
+| `aov/inferno_p0_ego_prod2/png/` | 8 torch PNGs in the `tools/e2e_run.sh ego 530 546` configuration (no weapons dir) for `test_e2e.py` | `e2e_run.sh ego 530 546 … --backend torch --png-dir` |
+| `bundles/inferno_p0_ego_prodw2/` | scene bundle exported by the fixed renderer with the `ego_prodw2` argv, for `test_native.py` | `gpu_render.py <argv.txt minus outputs> --export-bundle` |
+
+Each `_prodw2` run: RC=0, no tracebacks; the G-buffer step no longer raises
+(FIXES.md #3). The pre-fix dumps (`_prod`, `_prodw`, `players_<v>`) are kept for
+history only.
