@@ -2,7 +2,10 @@
 #
 # src/vk_render/CONTRACT.md "Native driver": Python keeps setup and every
 # per-frame DECISION, C++ (vkr_render) does every per-frame GPU step. This
-# stage runs after setup (all of 00..81) when --export-bundle is given, walks
+# stage runs after setup (all of 00..81) AND 90_selftests (ORDER puts it
+# just before 90_selftestsb, so every global torch's own warm-up sees --
+# e.g. AOPROXY_SET, which cs2filt_reachability_selftest caches from its
+# synthetic scene -- exists here too) when --export-bundle is given, walks
 # the SAME call schedule 90_selftestsb would (warm-up call first, then the
 # batch schedule incl. session agents and --lod-per-frame inner chunks), and
 # calls the SAME decision functions in the same order as render_window and
@@ -505,13 +508,15 @@ if args.export_bundle:
                 continue
             if n == "_aoproxy_set_for" and callable(v) \
                     and G.get("AOPROXY_SET") is not None:
-                out[n] = {"callable": n, "result": "AOPROXY_SET (built by "
-                          "the warm-up render's first chunk)"}
+                out[n] = {"callable": n, "result": "AOPROXY_SET (cached by "
+                          "the first _aoproxy_set_for call: "
+                          "cs2filt_reachability_selftest's synthetic "
+                          "wpos, 13_part.py:123)"}
                 continue
             if n == "_aoproxy_set_for" and callable(v):
                 out[n] = {"callable": n, "gap": (
-                    "AOPROXY_SET is built by torch from the FIRST CHUNK'S "
-                    "per-pixel wpos; not exportable without rendering"
+                    "AOPROXY_SET is cached by torch's first _aoproxy_set_for "
+                    "call; nothing built it before export"
                     + ("" if not args.dirocc else " -- AND --dirocc IS ON"))}
                 continue
             if n in out:
@@ -602,7 +607,10 @@ if args.export_bundle:
             for p in r["passes"]:
                 owner.setdefault(p, mod)
         out = []
-        for name in VK_PASSES:
+        # The registry as it stands AFTER every pass module's register():
+        # under --backend torch nothing registered, so entries a module adds
+        # (passes_surf's "sfam") are applied here from its INSERT_AFTER.
+        for name in _xb.pipeline_order(VK_PASSES):
             mod = owner.get(name)
             ent = {"name": name, "module": mod,
                    "status": "ported" if mod else "unported"}
@@ -668,7 +676,9 @@ if args.export_bundle:
         # The warm-up is the REAL one (90_selftestsb.py:363-371): it is the
         # only render whose results are setup state -- pm_script advances
         # through rows [0, warm), and lazily built globals the passes read
-        # are created by it (AOPROXY_SET is synthesised from the first
+        # are created by it (AOPROXY_SET is normally ALREADY cached by
+        # cs2filt_reachability_selftest in 90_selftests, which is why this
+        # stage runs after it; otherwise the warm-up synthesises it from the first
         # chunk's per-pixel wpos, GT_DFG_LUT by gt_env_brdf). Rendering it
         # is the only way to get those values exactly; its frames are
         # discarded, as in a real run.
@@ -856,8 +866,9 @@ if args.export_bundle:
                 "advance (already reflected in the records).",
                 "warm-up: 90_selftestsb renders rows [0, batch) once before "
                 "the schedule; the exporter runs that same torch render, so "
-                "pm_script state and lazily built globals (AOPROXY_SET from "
-                "the first chunk's wpos) are exactly a real run's. Its "
+                "pm_script state and lazily built globals (AOPROXY_SET: cached "
+                "by 90_selftests' reachability selftest from SYNTHETIC wpos, "
+                "a torch quirk reproduced as-is) are exactly a real run's. Its "
                 "frames are not output and the C++ driver does not "
                 "repeat it."],
             "passes": _xb_pass_table(reads),

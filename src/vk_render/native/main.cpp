@@ -188,16 +188,15 @@ int main(int argc, char** argv) {
         if (bundle.m.contains("passes"))
             for (auto& p : bundle.m["passes"]) passes.push_back(p.is_string() ? p.get<std::string>() : p.at("name").get<std::string>());
         if (passes.empty()) passes = kDefaultPasses;
-        // passes_surf.register inserts "sfam" right after "weather" at import
-        // time; a manifest written from a registry without it gets it here
-        if (!std::count(passes.begin(), passes.end(), "sfam")) {
-            auto it = std::find(passes.begin(), passes.end(), "weather");
-            if (it != passes.end()) {
-                passes.insert(it + 1, "sfam");
-                fprintf(stderr, "vkr_render: manifest pass list lacks 'sfam'; inserted after 'weather' "
-                                "(passes_surf.register)\n");
-            }
-        }
+        // passes_surf.register inserts "sfam" right after "weather"; the
+        // exporter applies the same INSERT_AFTER, so a manifest without it
+        // was written by an older exporter and would silently skip the SFAM
+        // block -- refuse rather than guess the order.
+        if (bundle.m.contains("passes")
+                && std::count(passes.begin(), passes.end(), "weather")
+                && !std::count(passes.begin(), passes.end(), "sfam"))
+            throw std::runtime_error("REFUSED: manifest pass list has 'weather' but no 'sfam' "
+                                     "(bundle from an exporter before passes_surf.INSERT_AFTER); re-export it");
         std::string missing;
         for (auto& p : passes) if (!reg.fns.count(p)) missing += " " + p;
         if (!missing.empty()) throw std::runtime_error("REFUSED: vkr_render has no port of passes:" + missing);

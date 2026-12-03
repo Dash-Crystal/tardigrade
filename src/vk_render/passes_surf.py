@@ -682,6 +682,27 @@ class _Passes:
 SURF_PASSES = ("surface_pbr", "sfam")
 
 
+# Registry entries this module ADDS, and the entry each goes right after
+# (the SFAM block's place in render_window). A literal, so the bundle
+# exporter can read the pass order statically (export_bundle.pass_inserts)
+# without importing this module.
+INSERT_AFTER = {"sfam": "weather"}
+
+
+def insert_entries(VK_PASSES):
+    """Insert this module's extra registry entries (value None) in place."""
+    for name, after in INSERT_AFTER.items():
+        if name in VK_PASSES:
+            continue
+        items = list(VK_PASSES.items())
+        VK_PASSES.clear()
+        for k, v in items:
+            VK_PASSES[k] = v
+            if k == after:
+                VK_PASSES[name] = None
+        VK_PASSES.setdefault(name, None)
+
+
 def register(VK_PASSES, G):
     """Fill VK_PASSES["surface_pbr"] and insert VK_PASSES["sfam"] right
     after "weather" (the SFAM block's place in render_window)."""
@@ -689,13 +710,6 @@ def register(VK_PASSES, G):
     if "surface_pbr" not in VK_PASSES:
         raise KeyError("VK_PASSES has no entry 'surface_pbr'")
     VK_PASSES["surface_pbr"] = p.surface_pbr
-    if "sfam" not in VK_PASSES:
-        items = list(VK_PASSES.items())
-        VK_PASSES.clear()
-        for k, v in items:
-            VK_PASSES[k] = v
-            if k == "weather":
-                VK_PASSES["sfam"] = None
-        VK_PASSES.setdefault("sfam", None)
+    insert_entries(VK_PASSES)
     VK_PASSES["sfam"] = p.sfam
     return p
