@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gt_spec_cube.comp -- the environment specular `env` input of
+// gt_compose.comp, in the ONLY state production reaches.
+//
+// Ports stages/50_lighting_csm.py:951-1014, gt_spec_cube(), called from
+// gt_compose (stages/17_part.py:81-83):
+//     d = gt_spec_dir(n, view, rough)            # computed, then unused
+//     if CUBE is None and SH is None:
+//         _gt_note("spec-cube: neither --ibl-cube nor --cube-probes ...")
+//         return torch.zeros_like(baked_irr)
+// CUBE is set only by --ibl-cube (stages/03_part.py:1515-1518) and SH only
+// by --ibl-sh/--ibl-spec/--cubemap-refraction with --cube-probes
+// (:1448-1454). The production command line passes none of them, so the
+// function returns ZEROS. --probe-npz does NOT feed it: PROBE_T is read
+// only for the q1 box projection (:1089), which sits after the early
+// return. EVIDENCE: headfix.log (the working production run on ws-2)
+// prints "GAP spec-cube: neither --ibl-cube nor --cube-probes given; the
+// environment specular has no radiance to fetch" and "specular IBL: OFF
+// (no --ibl-cube/--cube-probes)". Wave 1's KERNELS.md note "non-zero in
+// production with --probe-npz" is therefore wrong.
+//
+// gt_compose then does `rgb + env * (resp + ms) * ao3` (17_part.py:83):
+// with env == +0 that is rgb + (+0 or -0 or NaN), i.e. rgb exactly unless
+// resp/ms/ao are Inf/NaN.  Binding this kernel's output (or any zero
+// buffer) as gt_compose.comp's `env` is exact.
+//
+// The q0 / q1 cube branches (cube_sample, sh_radiance, the box-projected
+// volume walk) need --ibl-cube / --cube-probes assets and are NOT ported;
+// Python must refuse to use this kernel if CUBE or SH is not None.
+//
+// Buffers (set 0):
+//   b0 env  float32 (N,3)  OUT, zero-filled (flat float[3N])
+// Push: n3 = 3*N.   Dispatch: ceil(3N/256) x 1 x 1.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Env { float env[]; };
+
+layout(push_constant) uniform PC { uint n3; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n3) return;
+    env[i] = 0.0;
+}

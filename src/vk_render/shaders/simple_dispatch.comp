@@ -1,0 +1,311 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// simple_dispatch.comp -- csgo_simple / csgo_simple_3layer_parallax, the
+// OPAQUE-class family dispatch that rewrites albedo/rough/metal/ao/emissive.
+//
+// Ports:
+//  * call site stages/80_render_window.py:1201-1216 (FAMILY and SIMPLE_ON/
+//    S3LP_ON and fam_pix is not None -- all true in production):
+//      _nm = nmap (gt_ref_normal_rough.comp output; never None here)
+//      alb.rgb, rough, metal, ao_o, emis = simple_dispatch(fam_pix, alb.rgb,
+//          rough, metal, ao_o, emis, MAT_EXT2[mid_o], mid_o, uv_o, uv2_o,
+//          vc_o, _nm, n_geo, tan4, wpos_o, eye, MAT_UVSCALE[mid_o])
+//  * simple_dispatch   stages/57_simple3lp.py:262-332
+//  * simple_surface    stages/56_alpha_test.py:521-590 (+ _axis3 :502)
+//  * simple3lp         stages/57_simple3lp.py:3-259
+//  * gt_decode_normal  stages/57_simple3lp.py:506-522
+//  * sample_fam        stages/30_samplers.py:54-84 (no-mip branch)
+// INPUT STATE (production): emis is None on entry (--emissive/--self-illum
+// off, no NONWORLD families), rough = ref_rough, metal = zeros, ao_o = the
+// AO page; `n_geo` is the RAW interpolated vertex normal (not _nrm'd).
+//
+// CHUNK GATING. torch skips a family's whole branch when
+// `bool(m.any())` is False for the chunk (:283, :315). Python computes the
+// two any()s over fam_pix and passes them as flag bits; with s3lp_any = 0
+// `emis` stays None in torch, so Python must then NOT add an emissive term
+// (post_chain_tail.comp flag has_emis = 0). With s3lp_any = 1 this kernel
+// writes emis_out on EVERY pixel (zeros*(1-f) + e*f).
+// PER-PIXEL: torch evaluates both family functions over the whole frame
+// and blends with x*(1-f) + y*f. This kernel evaluates them only where
+// f = 1 and copies the input elsewhere -- identical unless the family
+// function produces Inf/NaN on a NON-member pixel (where torch's y*0
+// gives NaN). Listed in KERNELS.md.
+//
+// Derivative floor (simple_surface :561-567, simple3lp :176-182): torch
+// takes n = _nrm(n_geo) over the WHOLE (B,H,W) grid and forward
+// differences dx[x] = n[x]-n[x-1] (x >= 1, else 0) along W and
+// dy[y] = n[y]-n[y-1] along H (bottom-up rows, as stored). Reproduced by
+// re-normalising the neighbour's raw n_geo here.
+//
+// Buffers (set 0):
+//   b0  rast_o    float32 (B,H,W,4)
+//   b1  f_mid     int32   (F,)       sub_mid[m_op]
+//   b2  fam_pix   int32   (B,H,W)    fam_pix as it stands at :1201 (opaque
+//                                    class only: where(fg_o, MAT_FAM[mid_op],
+//                                    FAM_UNATTRIBUTED))
+//   b3  ext2      float32 (M,NC)     MAT_EXT2
+//   b4  cols      int32   (20,)      EXT2[k] for k in COLS below, in order
+//   b5  uv_o      float32 (B,H,W,2)
+//   b6  uv2_o     float32 (B,H,W,2)
+//   b7  vc_o      float32 (B,H,W,4)
+//   b8  nmap      float32 (B,H,W,4)
+//   b9  n_geo     float32 (B,H,W,3)  raw interpolated VS_VNRM (flat)
+//   b10 tan4      float32 (B,H,W,4)
+//   b11 wpos_o    float32 (B,H,W,3)
+//   b12 eye       float32 (B,3)
+//   b13 uvscale   float32 (M,)       MAT_UVSCALE (05_part.py:762)
+//   b14 t_slots   int32   (6,M)      rows: T_SIMPAO, T_L1COL, T_L2COL,
+//                                    T_L0MASK, T_S3TINT, T_L2CUBE
+//   b15 l1em      float32 (M,3)      MAT_L1EM
+//   b16 l2em      float32 (M,3)      MAT_L2EM
+//   b17 famtex    uint32  (LF,TF,TF) FAMTEX uint8 (LF,TF,TF,4), 1 word/texel
+//   b18 alb       float32 (B,H,W,4)  IN/OUT (rgb rewritten, alpha kept)
+//   b19 rough     float32 (B,H,W)    IN/OUT
+//   b20 metal     float32 (B,H,W)    IN/OUT
+//   b21 ao        float32 (B,H,W)    IN/OUT
+//   b22 emis      float32 (B,H,W,3)  OUT (written on every pixel iff s3lp_any)
+// COLS (cols[j] = EXT2[name]):
+//   0 has_simple_ao        1 f_simple_metal_tex    2 simple_metalness
+//   3 f_s3lp_secondary_uv  4 layer1_offset         5 s3lp_refract1
+//   6 has_s3lp_refract1    7 layer2_offset         8 s3lp_refract2
+//   9 has_s3lp_refract2   10 has_l0mask           11 f_s3lp_tint_mask
+//  12 has_s3lp_tint       13 has_s3lp_layer2_fresnel 14 s3lp_layer2_fresnel
+//  15 f_s3lp_layer2_cube  16 has_s3lp_layer2_cube 17 layer2_emissive
+//  18 layer1_emissive     19 f_s3lp_transmissive
+// Push (std430):
+//   vec4 sun_dir (xyz)  vec4 sun_color (xyz = SUN_COLOR)
+//   uint npix, W, H, TF, ncol, nmat (M), fam_simple (FAM_SIMPLE), fam_s3lp
+//   uint flags: bit0 SIMPLE_ON, bit1 S3LP_ON, bit2 simple_any, bit3 s3lp_any,
+//               bit4 args.simple_ao_texture == "0"
+//   uint axes: 2 bits each, 0 = "0", 1 = "1", 2 = "auto":
+//               [1:0] simple_metalness_texture  [3:2] s3lp_secondary_uv
+//               [5:4] s3lp_tint_mask  [7:6] s3lp_metalness_texture
+//               [9:8] s3lp_second_layer_cubemap  [11:10] s3lp_transmissive
+//   float refract1 = args.s3lp_refract1, refract2 = args.s3lp_refract2,
+//         fres_def = args.s3lp_layer2_fresnel, depth_scale = args.s3lp_depth_scale
+//   (all float32 of the Python doubles; production 0, 0, 1.0, 0.0254;
+//    every axis 'auto')
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/sample_u8.glsl"
+#include "common/ggx.glsl"
+#include "common/tmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rast { vec4 rast[]; };
+layout(std430, set = 0, binding = 1) readonly buffer FMid { int f_mid[]; };
+layout(std430, set = 0, binding = 2) readonly buffer FamPix { int fam_pix[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Ext2 { float ext2[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Cols { int cols[]; };
+layout(std430, set = 0, binding = 5) readonly buffer UV { vec2 uv[]; };
+layout(std430, set = 0, binding = 6) readonly buffer UV2 { vec2 uv2[]; };
+layout(std430, set = 0, binding = 7) readonly buffer VC { vec4 vc[]; };
+layout(std430, set = 0, binding = 8) readonly buffer NMap { vec4 nmap[]; };
+layout(std430, set = 0, binding = 9) readonly buffer NGeo { float n_geo[]; };
+layout(std430, set = 0, binding = 10) readonly buffer Tan4 { vec4 tan4[]; };
+layout(std430, set = 0, binding = 11) readonly buffer WPos { float wpos[]; };
+layout(std430, set = 0, binding = 12) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 13) readonly buffer UVScale { float uvscale[]; };
+layout(std430, set = 0, binding = 14) readonly buffer TSlots { int t_slots[]; };
+layout(std430, set = 0, binding = 15) readonly buffer L1Em { float l1em[]; };
+layout(std430, set = 0, binding = 16) readonly buffer L2Em { float l2em[]; };
+layout(std430, set = 0, binding = 17) readonly buffer FamTex { uint famtex[]; };
+layout(std430, set = 0, binding = 18) buffer Alb { vec4 alb[]; };
+layout(std430, set = 0, binding = 19) buffer Rough { float rough_io[]; };
+layout(std430, set = 0, binding = 20) buffer Metal { float metal_io[]; };
+layout(std430, set = 0, binding = 21) buffer Ao { float ao_io[]; };
+layout(std430, set = 0, binding = 22) writeonly buffer Emis { float emis[]; };
+
+layout(push_constant) uniform PC {
+    vec4 sun_dir;
+    vec4 sun_color;
+    uint npix, W, H, TF, ncol, nmat, fam_simple, fam_s3lp, flags, axes;
+    float refract1, refract2, fres_def, depth_scale;
+} pc;
+
+VKR_DEFINE_SAMPLE_U8(sample_fam, famtex, pc.TF)
+
+float E2(int m, int j) { return VKR_E2(ext2, cols, pc.ncol, m, j); }
+int TSLOT(int row, int m) { return t_slots[row * int(pc.nmat) + m]; }
+
+// _axis3 (56_alpha_test.py:502): "0" -> 0, "1" -> 1, "auto" -> column
+float axis3(uint shift, float per_material) {
+    uint c = (pc.axes >> shift) & 3u;
+    return c == 0u ? 0.0 : (c == 1u ? 1.0 : per_material);
+}
+
+vec3 ld3(uint p) { return vec3(n_geo[3u*p], n_geo[3u*p+1u], n_geo[3u*p+2u]); }
+
+// the derivative floor, 56_alpha_test.py:561-567 == 57_simple3lp.py:176-182
+//   dfloor = max(|dx|^2, |dy|^2).clamp(0,1) ** 0.333000004291534423828125
+float dfloor_at(uint p) {
+    uint x = p % pc.W;
+    uint y = (p / pc.W) % pc.H;
+    vec3 n = nrm_t(ld3(p));
+    vec3 dx = vec3(0.0), dy = vec3(0.0);
+    if (x > 0u) { precise vec3 d = n - nrm_t(ld3(p - 1u)); dx = d; }
+    if (y > 0u) { precise vec3 d = n - nrm_t(ld3(p - pc.W)); dy = d; }
+    float v = max(dot3_t(dx, dx), dot3_t(dy, dy));
+    return pow_scalar_t(clamp(v, 0.0, 1.0), 0.333000004291534423828125);
+}
+
+// gt_decode_normal (57_simple3lp.py:506-522)
+vec3 gt_decode_normal(vec4 tex) {
+    precise float nx = (tex.x + tex.y) - 1.00392162799835205078125;
+    precise float ny = tex.x - tex.y;
+    precise float nz = (1.0 - abs(nx)) - abs(ny);
+    return nrm_t(vec3(nx, ny, nz));
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    uint bidx = p / (pc.W * pc.H);
+    int m = f_mid[max(int(rast[p].w) - 1, 0)];
+    int fp = fam_pix[p];
+    bool simple_on = (pc.flags & 1u) != 0u && (pc.flags & 4u) != 0u;
+    bool s3lp_on = (pc.flags & 2u) != 0u && (pc.flags & 8u) != 0u;
+    bool write_emis = s3lp_on;
+
+    vec4 a4 = alb[p];
+    vec3 rgb = a4.rgb;
+    vec3 out_alb = rgb;
+    float out_r = rough_io[p], out_m = metal_io[p], out_ao = ao_io[p];
+    vec3 out_e = vec3(0.0);
+    vec2 u = uv[p];
+    vec4 vcol = vc[p];
+    vec4 nm = nmap[p];
+
+    // ---------------- csgo_simple (simple_dispatch :281-312) -----------
+    if (simple_on && fp == int(pc.fam_simple)) {
+        float dfl = dfloor_at(p);
+        float r = clamp(max(nm.z, dfl), 0.03, 1.0);                  // :567
+        vec4 aotex = sample_fam(u, TSLOT(0, m));                     // :570
+        float have_ao = E2(m, 0);
+        precise float ao = aotex.x * have_ao + (1.0 - have_ao);      // :572
+        if ((pc.flags & 16u) != 0u) ao = 1.0;                        // :573-576
+        precise float mtex = axis3(0u, E2(m, 1)) * have_ao;          // :579-582
+        precise float mt = E2(m, 2) * (1.0 - mtex) + aotex.w * mtex;
+        mt = clamp(mt, 0.0, 1.0);                                    // :583-584
+        precise vec3 a = rgb * vcol.rgb;                             // :586
+        // f = mf = 1 on this pixel: x*(1-1) + y*1, kept in torch's form
+        out_alb = blend01_t(out_alb, a, 1.0);                        // :287
+        out_r = blend01_t(out_r, r, 1.0);                            // :290
+        out_m = blend01_t(out_m, mt, 1.0);                           // :292
+        float keep = clamp(have_ao, 0.0, 1.0);                       // :308
+        precise float mk = 1.0 * keep;
+        precise float oa = out_ao * (1.0 - mk) + ao * mk;            // :309
+        out_ao = oa;
+    }
+
+    // ------- csgo_simple_3layer_parallax (simple_dispatch :313-331) ----
+    if (s3lp_on && fp == int(pc.fam_s3lp)) {
+        vec3 n_v = nrm_t(ld3(p));                                    // :90
+        vec4 t4 = tan4[p];
+        vec3 t_raw = t4.xyz;
+        precise vec3 tt = t_raw - n_v * dot3_t(n_v, t_raw);
+        vec3 t = nrm_t(tt);                                          // :92
+        float sgn = t4.w > 0.0 ? 1.0 : -1.0;                         // :93
+        precise vec3 bt = cross_t(n_v, t) * sgn;                     // :95
+        vec3 e = vec3(eye[3u*bidx], eye[3u*bidx+1u], eye[3u*bidx+2u]);
+        vec3 wp = vec3(wpos[3u*p], wpos[3u*p+1u], wpos[3u*p+2u]);
+        precise vec3 wme = wp - e;
+        vec3 v = nrm_t(wme);                                         // :96
+        float dvn = dot3_t(v, n_v);                                  // :97
+        float inv_ndv = abs(dvn) < 0.15
+            ? clamp(sign_t(dvn), -1.0, 1.0) * 0.15 : dvn;            // :103-105
+        inv_ndv = (inv_ndv == 0.0) ? -0.15 : inv_ndv;                // :106
+        inv_ndv = div_rn(1.0, inv_ndv);                              // :108 (reciprocal)
+        float ndv = clamp(-dot3_t(v, n_v), 0.0, 1.0);                // :109
+        float k = clamp(pow_scalar_t(ndv, 0.699999988079071044921875), 0.0, 1.0);
+        float vts_x = dot3_t(v, t);                                  // :111
+        float vts_y = dot3_t(v, bt);                                 // :112
+        vec3 nts = gt_decode_normal(nm);                             // :114
+        float rough0 = nm.z;                                         // :115
+
+        float sec = axis3(2u, E2(m, 3));                             // :118
+        vec2 u2 = uv2[p];
+        precise vec2 uv_m = u * (1.0 - sec) + u2 * sec;              // :120-122
+        vec2 uv_k = uv_m, uv_t = uv_m;
+
+        float inv_uv = div_rn(1.0, max(uvscale[m], 1e-4));           // :130
+        precise float dscale = pc.depth_scale * inv_uv;              // :131
+
+        // _layer (:133-141), layer 1 then layer 2
+        precise float d1 = E2(m, 4) * dscale;
+        float hr1 = E2(m, 6);
+        precise float refr1 = E2(m, 5) * hr1 + pc.refract1 * (1.0 - hr1);
+        precise float dk1 = d1 * k * inv_ndv;
+        precise float du1 = nts.x * refr1 + (uv_m.x + vts_x * dk1);
+        precise float dv1 = nts.y * refr1 + (uv_m.y + vts_y * dk1);
+        vec4 l1 = sample_fam(vec2(du1, dv1), TSLOT(1, m));           // :143-145
+        precise float d2 = E2(m, 7) * dscale;
+        float hr2 = E2(m, 9);
+        precise float refr2 = E2(m, 8) * hr2 + pc.refract2 * (1.0 - hr2);
+        precise float dk2 = d2 * k * inv_ndv;
+        precise float du2 = nts.x * refr2 + (uv_m.x + vts_x * dk2);
+        precise float dv2 = nts.y * refr2 + (uv_m.y + vts_y * dk2);
+        vec4 l2 = sample_fam(vec2(du2, dv2), TSLOT(2, m));           // :146-148
+
+        float hm = E2(m, 10);
+        precise float mask = sample_fam(uv_k, TSLOT(3, m)).x * hm + (1.0 - hm); // :151-153
+        float a1 = l1.w;                                             // :154
+        precise vec3 inner = l2.rgb * (1.0 - a1) + l1.rgb * a1;      // :155
+        precise vec3 layers = inner * (1.0 - mask) + rgb * mask;     // :156
+
+        precise float tm_on = axis3(4u, E2(m, 11)) * E2(m, 12);      // :159-160
+        float tmv = sample_fam(uv_t, TSLOT(4, m)).x;                 // :161
+        precise float tm = tmv * tm_on + (1.0 - tm_on);              // :162
+        precise vec3 tint = 1.0 + (vcol.rgb - 1.0) * tm;             // :163
+        precise vec3 albedo = layers * tint;                         // :164
+
+        vec4 aotex = sample_fam(u, TSLOT(0, m));                     // :167
+        float have_ao = E2(m, 0);
+        precise float ao = aotex.x * have_ao + (1.0 - have_ao);      // :169
+        precise float mtex = axis3(6u, E2(m, 1)) * have_ao;          // :170-171
+        precise float mt = (E2(m, 2) * (1.0 - mtex) + aotex.w * mtex) * mask;
+        mt = clamp(mt, 0.0, 1.0);                                    // :172-173
+
+        float r = clamp(max(rough0, dfloor_at(p)), 0.03, 1.0);       // :176-182
+
+        float hf = E2(m, 13);
+        precise float e2exp = E2(m, 14) * hf + pc.fres_def * (1.0 - hf);
+        float fres = clamp(powf_t(max(ndv, 1e-6), e2exp), 0.0, 1.0); // :185-188
+        precise float cube_on = axis3(8u, E2(m, 15)) * E2(m, 16);    // :189-191
+        float hr2b = E2(m, 9);
+        precise float refr2b = E2(m, 8) * hr2b + pc.refract2 * (1.0 - hr2b); // :196-197
+        precise vec3 cd = v + vec3(nts.x, nts.y, 0.0) * refr2b;
+        vec3 cdir = nrm_t(cd);                                       // :198-200
+        // atan2 / acos: CUDA atan2f / acosf vs GLSL atan / acos (KERNELS.md)
+        precise float cu = atan(cdir.y, -cdir.x) * 0.15915493667125701904296875 + 0.5;
+        precise float cv = acos(clamp(cdir.z, -1.0, 1.0)) * 0.3183098733425140380859375;
+        vec3 cube = sample_fam(vec2(cu, cv), TSLOT(5, m)).rgb;       // :205
+        precise vec3 cube2 = cube * cube_on + (1.0 - cube_on);       // :206
+        vec3 L2EM = vec3(l2em[3*m], l2em[3*m+1], l2em[3*m+2]);
+        vec3 L1EM = vec3(l1em[3*m], l1em[3*m+1], l1em[3*m+2]);
+        precise vec3 e2 = l2.rgb * cube2 * fres * E2(m, 17) * L2EM;   // :207-208
+        precise vec3 e1 = l1.rgb * E2(m, 18) * L1EM;                 // :209-210
+        precise vec3 em = (e2 * (1.0 - a1) + e1 * a1) * tint * (1.0 - mask); // :211
+
+        float trans = axis3(10u, E2(m, 19));                         // :214
+        precise vec3 nsh_raw = t * nts.x - bt * nts.y + n_v * nts.z;
+        vec3 nsh = nrm_t(nsh_raw);                                   // :234
+        float back = max(-dot3_t(nsh, pc.sun_dir.xyz), 0.0);         // :235
+        precise vec3 trans_rgb = back * pc.sun_color.xyz * trans;    // :236-237
+        precise vec3 e_tot = em + trans_rgb;                         // :259
+
+        out_alb = blend01_t(out_alb, albedo, 1.0);                   // :320
+        out_r = blend01_t(out_r, r, 1.0);                            // :323
+        out_m = blend01_t(out_m, mt, 1.0);                           // :325
+        out_ao = blend01_t(out_ao, ao, 1.0);                         // :327
+        out_e = blend01_t(vec3(0.0), e_tot, 1.0);                    // :328-330
+    }
+
+    alb[p] = vec4(out_alb, a4.w);
+    rough_io[p] = out_r;
+    metal_io[p] = out_m;
+    ao_io[p] = out_ao;
+    if (write_emis) {
+        emis[3u*p] = out_e.x; emis[3u*p+1u] = out_e.y; emis[3u*p+2u] = out_e.z;
+    }
+}

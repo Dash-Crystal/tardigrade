@@ -1,0 +1,965 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// water_fancy_shade.comp -- csgo_water_fancy, the BLEND-class family path.
+//
+// Ports
+//   * water_fancy_shade        stages/55_water.py:3-791 (r17_m2), at the
+//                              production call site's arguments
+//                              amb = lm = None (-> 0.5), shadow = None
+//                              (-> 1), moit_t = moit_final = None;
+//   * its call-site composite  stages/80_render_window.py:1743-1770
+//       on    = float(MAT_FAM[mid_b] == FAM_WATER_FANCY)
+//       rgb_b = rgb_b*(1-on) + w_rgb*on ;  a_raw = a_raw*(1-on) + w_a*on
+//     applied IN PLACE to the blend scratch `alb_b` (shade_albedo.comp's
+//     output for rast_b, already rewritten by sf_effects_shade.comp), so
+//     wave-1 shade_blend.comp consumes it unchanged afterwards;
+//   * helpers, inlined:
+//       _water_defaults        stages/20_part.py:1085  flat (.5,.5,.5,1) / white
+//       _water_blue_noise      stages/20_part.py:1056  128^2 tile, wrapped
+//                              texelFetch (TILE supplied by Python, see b9)
+//       _water_effects         stages/20_part.py:1093  WEFFECT bilinear REPEAT
+//                              blended with the material slot by has_weffect
+//       _water_slot            stages/20_part.py:1118  sample_fam(slot.clamp(0))
+//                              * has + fallback * (1 - has)
+//       water_axis             stages/20_part.py:1130  (WATER_OV all None)
+//       _lin_depth             stages/13_part.py:255   + passes/loopfam/depth.py:39
+//       _fwidth_len/_scalar    stages/13_part.py:779/:790  forward difference,
+//                              ZERO in the last column / last row
+//       _water_reflect         stages/60_character.py:1214
+//       _water_project         stages/60_character.py:1219 (_WPROJ_SX/SY :1210)
+//       _water_tap             stages/60_character.py:1240  bilinear CLAMP
+//       sample_fam             stages/30_samplers.py:54 (no-mip branch)
+//
+// TWO DISPATCHES OF THIS ONE KERNEL (push `pass`):
+//   pass 0  writes cx = cau[..., 0] (55_water.py:519) into `cx_buf` for every
+//           pixel that is a water pixel or whose -x / -y neighbour is one
+//           (0 elsewhere).  _fwidth_scalar(cx) (:520) at pixel (y,x) reads
+//           cx at (y,x+1) and (y+1,x), so those are exactly the cells a
+//           water pixel needs.
+//   pass 1  recomputes the identical front half, reads cx (own + the two
+//           neighbours) from cx_buf, finishes the shade and composites.
+// The other two neighbour terms are recomputed inline at the neighbour:
+//   * lodk = 0.5*|fwidth(wuv)|^0.1*detail_fade (:132): wuv at (y,x+1),
+//     (y+1,x), with the NEIGHBOUR's own material (plane offset) and wpos;
+//   * floor_n (:208-214): floor_p = wpos + disp*below at (y,x+-1),
+//     (y+-1,x); F.pad(..., replicate) means the last column/row reuse the
+//     previous difference (x=W-1 -> fp[W-1]-fp[W-2]).
+// Requires H >= 2 and W >= 2.
+//
+// PER-PIXEL GATING (deviation, see KERNELS.md): torch evaluates the whole
+// function on every pixel of the batch and blends with on in {0,1}; this
+// kernel evaluates it only where on == 1 (pass 1) and leaves alb_b
+// untouched elsewhere.  Identical unless torch's w_rgb/w_a is non-finite
+// at a NON-water pixel (x*1 + NaN*0).
+//
+// NOT PORTED (production-dead, Python must refuse to dispatch otherwise):
+//   * the rain loop (:274-315): taken iff max over the batch's blend
+//     pixels of wf_rain_strength * args.water_rain > 0.  de_inferno's only
+//     water material (85) has wf_rain_strength 0 -> rain_off = 0, rain_h = 0
+//     (the additions `+ rain_h*400`, `+ rain_off*0.5` are kept as +0);
+//   * WATER_OV overrides (--water-reflection-type/-refraction/-caustics/
+//     -interaction/-blur-refraction != 'material'): axes read the column;
+//   * CUBE (--ibl-cube): env = SKY_TOP (:616), so lod6 (:605) is unused;
+//   * amb / lm / shadow / MOIT inputs (production passes None).
+//   ev[1], ev[2] (:238-244, offsets (1,0) and (0,-1)) are computed by torch
+//   and never read; they are not fetched here.
+//
+// Buffers (set 0, std430):
+//   b0  rast_b   float32 (B,H,W,4)  raster of the blend class
+//   b1  f_mid    int32   (Fb,)      sub_mid[m_bl]           (int64 -> int32)
+//   b2  f_norm   float32 (Fb,3)     sub_norm[m_bl]  (nrm_b, NOT normalised)
+//   b3  mat_fam  int32   (M,)       MAT_FAM
+//   b4  ext2     float32 (M,NC)     MAT_EXT2
+//   b5  cols     int32   (NK=97)    EXT2[key] for the K_* keys below, in order
+//   b6  slots    int32   (M,5)      [T_WWAVES, T_WFOAM, T_WDEBRIS, T_WDEBRISN,
+//                                    T_WEFFECT] stacked per material
+//   b7  famtex   uint32  (L,TF,TF)  FAMTEX uint8 RGBA, one word per texel
+//   b8  weffect  float32 (N,N,4)    WEFFECT (45_sky.py:164-202), N = 256
+//   b9  noise    float32 (128,128,4) _WATER_NOISE, built ONCE by the torch
+//                                    code (sin hash -- GLSL sin cannot
+//                                    reproduce it) and uploaded
+//   b10 wpos     float32 (B,H,W,3)  dr.interpolate(VS_VPOS) on rast_b (wp_w)
+//   b11 vcb      float32 (B,H,W,4)  dr.interpolate(vcolor) on rast_b
+//   b12 scene    float32 (B,H,W,4)  `alb` AFTER the mask class (read .rgb):
+//                                    g_tRefractionMap stand-in (:1762)
+//   b13 scene_z  float32 (B,H,W)    _frag_depth(depth, fg) after the mask
+//                                    class (frag_depth.comp)
+//   b14 frame    float32 (B,7)      per frame [eye.xyz, fwd.xyz (raw, as
+//                                    passed: fwd[c0:c1]), tsec]
+//   b15 cx_buf   float32 (B,H,W)    scratch: pass 0 writes, pass 1 reads
+//   b16 alb_b    float32 (B,H,W,4)  IN/OUT blend scratch (pass 1 only)
+// Push (std430, 104 B): see PC.  Dispatch: ceil(B*H*W/256) x 1 x 1, twice
+// (pass 0 then pass 1, with a buffer barrier on cx_buf between).
+#include "common/fmath.glsl"
+#include "common/tex.glsl"
+#include "common/ggx.glsl"
+#include "common/tmath.glsl"
+#include "common/sample_u8.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RastB { vec4 rast_b[]; };
+layout(std430, set = 0, binding = 1) readonly buffer FMid { int f_mid[]; };
+layout(std430, set = 0, binding = 2) readonly buffer FNorm { float f_norm[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MatFam { int mat_fam[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Ext2 { float ext2[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Cols { int cols[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Slots { int slots[]; };
+layout(std430, set = 0, binding = 7) readonly buffer FamTex { uint famtex[]; };
+layout(std430, set = 0, binding = 8) readonly buffer WEff { vec4 weffect[]; };
+layout(std430, set = 0, binding = 9) readonly buffer Noise { vec4 noise[]; };
+layout(std430, set = 0, binding = 10) readonly buffer WPos { float wpos[]; };
+layout(std430, set = 0, binding = 11) readonly buffer VCB { vec4 vcb[]; };
+layout(std430, set = 0, binding = 12) readonly buffer Scene { vec4 scene[]; };
+layout(std430, set = 0, binding = 13) readonly buffer SceneZ { float scene_z[]; };
+layout(std430, set = 0, binding = 14) readonly buffer Frame { float frame[]; };
+layout(std430, set = 0, binding = 15) buffer CxBuf { float cx_buf[]; };
+layout(std430, set = 0, binding = 16) buffer AlbB { vec4 alb_b[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    int H;
+    int W;
+    int ncol;          // MAT_EXT2.shape[1]
+    int TF;            // FAMTEX edge
+    int weff_n;        // WEFFECT.shape[0] (256)
+    int fam_water;     // FAM_WATER_FANCY
+    int n_iter;        // 55_water.py:153-156, computed by Python (see KERNELS.md)
+    int ssr_n;         // :635-637, computed by Python
+    uint pass_id;      // 0 = cx pre-pass, 1 = shade + composite
+    float inv_W;       // float32(1)/float32(W)   ((xx+0.5)/Ww, :90)
+    float inv_H;       // float32(1)/float32(H)
+    float inv_ssr_n;   // float32(1)/float32(ssr_n)  (:675)
+    float lin_sc;      // float32(2/p23)          (_recip_depth_scale_bias)
+    float lin_bi;      // float32((p22-1)/p23)    PROJ_NEAR 0.05, FAR 800
+    float proj_sx;     // float32(float(proj[0,0]) * 0.5)   (_WPROJ_SX)
+    float proj_sy;     // float32(float(proj[1,1]) * 0.5)   (_WPROJ_SY)
+    float sun_x, sun_y, sun_z;       // sun_dir
+    float sunc_r, sunc_g, sunc_b;    // SUN_COLOR
+    float sky_r, sky_g, sky_b;       // SKY_TOP (env when CUBE is None)
+} pc;
+
+// ---- side-table column order for b5 `cols` ---------------------------
+#define K_REFL_TYPE 0      // wf_reflection_type
+#define K_REFRACTION 1     // wf_refraction
+#define K_CAUSTICS 2       // wf_caustics
+#define K_INTERACTION 3    // wf_interaction
+#define K_BLUR_REFR 4      // wf_blur_refraction
+#define K_MAP_MIN_U 5      // wf_map_uv_min_u
+#define K_MAP_MIN_V 6      // wf_map_uv_min_v
+#define K_MAP_MAX_U 7      // wf_map_uv_max_u
+#define K_MAP_MAX_V 8      // wf_map_uv_max_v
+#define K_ROUGH_MIN 9      // wf_rough_min
+#define K_ROUGH_MAX 10     // wf_rough_max
+#define K_FOAM_MIN 11      // wf_foam_min
+#define K_FOAM_MAX 12      // wf_foam_max
+#define K_DEBRIS_MIN 13    // wf_debris_min
+#define K_DEBRIS_MAX 14    // wf_debris_max
+#define K_PLANE_OFF 15     // wf_plane_offset
+#define K_DETAIL_FADE 16   // wf_detail_fade
+#define K_HAS_WEFFECT 17   // has_weffect
+#define K_EFF_DISTURB 18   // wf_eff_disturb
+#define K_SCALE_U 19       // wf_wave_scale_u
+#define K_SCALE_V 20       // wf_wave_scale_v
+#define K_INIT_DIR 21      // wf_waves_init_dir
+#define K_SPEED 22         // wf_waves_speed
+#define K_SHARP 23         // wf_waves_sharp
+#define K_LOW 24           // wf_low_freq
+#define K_MED 25           // wf_med_freq
+#define K_HIGH 26          // wf_high_freq
+#define K_HEIGHT_OFF 27    // wf_waves_height_off
+#define K_NORMAL_STR 28    // wf_waves_normal_str
+#define K_HAS_WWAVES 29    // has_wwaves
+#define K_EDGE_SHAPE 30    // wf_edge_shape
+#define K_EFF_RIPPLE 31    // wf_eff_ripple
+#define K_EFF_SILT 32      // wf_eff_silt
+#define K_EFF_FOAM 33      // wf_eff_foam
+#define K_FOAM_SCALE 34    // wf_foam_scale
+#define K_FOAM_WOBBLE 35   // wf_foam_wobble
+#define K_HAS_WFOAM 36     // has_wfoam
+#define K_DEB_SCALE 37     // wf_debris_scale
+#define K_DEB_WOBBLE 38    // wf_debris_wobble
+#define K_HAS_WDEBRIS 39   // has_wdebris
+#define K_DEB_SHARP 40     // wf_debris_edge_sharp
+#define K_HAS_WDEBRISN 41  // has_wdebrisn
+#define K_DEB_NSTR 42      // wf_debris_normal_str
+#define K_SPEC_NMULT 43    // wf_spec_normal_mult
+#define K_N_JITTER 44      // wf_waves_normal_jitter
+#define K_FRES_EXP 45      // wf_fresnel_exp
+#define K_FOAM_R 46        // wf_foam_r
+#define K_FOAM_G 47        // wf_foam_g
+#define K_FOAM_B 48        // wf_foam_b
+#define K_CAU_DIST 49      // wf_caustic_dist
+#define K_REFR_LIMIT 50    // wf_refract_limit
+#define K_REFR_OFF 51      // wf_refract_sample_off
+#define K_REFR_CHROMA 52   // wf_refract_chroma
+#define K_UNDER_DARK 53    // wf_underwater_dark
+#define K_CAU_CUT 54       // wf_caustic_cutoff
+#define K_CAU_SHARP 55     // wf_caustic_sharp
+#define K_CAU_UVS 56       // wf_caustic_uvscale
+#define K_CAU_FALL 57      // wf_caustic_falloff
+#define K_EFF_CAU 58       // wf_eff_caustic
+#define K_CAU_TR 59        // wf_caustics_tint_r
+#define K_CAU_TG 60        // wf_caustics_tint_g
+#define K_CAU_TB 61        // wf_caustics_tint_b
+#define K_CAU_STR 62       // wf_caustic_str
+#define K_MAX_DEPTH 63     // wf_max_depth
+#define K_DECAY_R 64       // wf_decay_r
+#define K_DECAY_G 65       // wf_decay_g
+#define K_DECAY_B 66       // wf_decay_b
+#define K_DECAY_STR 67     // wf_decay_strength
+#define K_FOG_R 68         // wf_fog_r
+#define K_FOG_G 69         // wf_fog_g
+#define K_FOG_B 70         // wf_fog_b
+#define K_FOG_STR 71       // wf_fog_strength
+#define K_DEB_TR 72        // wf_debris_tint_r
+#define K_DEB_TG 73        // wf_debris_tint_g
+#define K_DEB_TB 74        // wf_debris_tint_b
+#define K_ROUGH_X 75       // wf_roughness_x
+#define K_ROUGH_Y 76       // wf_roughness_y
+#define K_ENV_BRIGHT 77    // wf_env_bright
+#define K_LOWEND 78        // wf_lowend_cube_int
+#define K_SKY_R 79         // wf_simple_sky_r
+#define K_SKY_G 80         // wf_simple_sky_g
+#define K_SKY_B 81         // wf_simple_sky_b
+#define K_SSR_JIT 82       // wf_ssr_jitter
+#define K_SSR_THICK 83     // wf_ssr_thick
+#define K_SSR_STEP 84      // wf_ssr_step
+#define K_SSR_BTH 85       // wf_ssr_boost_thresh
+#define K_SSR_BOOST 86     // wf_ssr_boost
+#define K_SSR_BRIGHT 87    // wf_ssr_bright
+#define K_GLOSS 88         // wf_glossiness
+#define K_SPEC_POW 89      // wf_spec_power
+#define K_DEB_REFL 90      // wf_debris_reflectance
+#define K_BLOOM_TH 91      // wf_bloom_thresh
+#define K_BLOOM_STR 92     // wf_bloom_str
+#define K_REFLECTANCE 93   // wf_reflectance
+#define K_DEB_OILY 94      // wf_debris_oily
+#define K_SKYBOX_FADE 95   // wf_skybox_fade
+#define K_FOG_SHADOW 96    // wf_fog_shadow_str
+// NK = 97
+
+#define E(m, j) VKR_E2(ext2, cols, pc.ncol, m, j)
+
+VKR_DEFINE_SAMPLE_U8(sample_fam, famtex, pc.TF)
+
+// ---------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------
+vec3 wpos_at(uint q) { return vec3(wpos[3u*q], wpos[3u*q+1u], wpos[3u*q+2u]); }
+int mid_at(uint q) {
+    int i = max(int(rast_b[q].w) - 1, 0);   // (rast.w.long()-1).clamp(min=0)
+    return f_mid[i];
+}
+float sum2_t(vec2 v) { precise float s = v.x + v.y; return s; }
+
+// _lin_depth: clamp((z-0)/(1-0),0,1)*sc + bi ; 1 / where(|k|<1e-9, -1e-9, k)
+// (python_scalar / tensor -> reciprocal: IEEE, hence div_rn)
+float lin_depth_t(float zfc) {
+    precise float k = clamp(zfc, 0.0, 1.0) * pc.lin_sc + pc.lin_bi;
+    k = (abs(k) < 1e-9) ? -1e-9 : k;
+    return div_rn(1.0, k);
+}
+
+// _water_slot(uv, slot, has, fallback)
+vec4 water_slot(vec2 uv, int slot, float has, vec4 fb) {
+    vec4 t = sample_fam(uv, max(slot, 0));
+    precise vec4 r = t * has + fb * (1.0 - has);
+    return r;
+}
+
+// _water_effects(uv, slot, has): WEFFECT bilinear REPEAT at texel centres
+int imod_t(int a, int n) { int r = a % n; return r < 0 ? r + n : r; }
+vec4 water_effects(vec2 uv, int slot, float has) {
+    int n = pc.weff_n;
+    precise float xw = uv.x * float(n) - 0.5;
+    precise float yw = uv.y * float(n) - 0.5;
+    float x0f = floor(xw), y0f = floor(yw);
+    precise float fx = xw - x0f;
+    precise float fy = yw - y0f;
+    int x0 = imod_t(int(x0f), n), y0 = imod_t(int(y0f), n);
+    int x1 = (x0 + 1) % n, y1 = (y0 + 1) % n;
+    vec4 c00 = weffect[y0 * n + x0], c01 = weffect[y0 * n + x1];
+    vec4 c10 = weffect[y1 * n + x0], c11 = weffect[y1 * n + x1];
+    precise vec4 eng = (c00 * (1.0 - fx) + c01 * fx) * (1.0 - fy)
+                     + (c10 * (1.0 - fx) + c11 * fx) * fy;
+    vec4 s = sample_fam(uv, max(slot, 0));
+    precise vec4 r = s * has + eng * (1.0 - has);
+    return r;
+}
+
+// _water_tap on the (B,H,W,4) scene buffer (.rgb) -- bilinear CLAMP
+struct TapW { int x0, x1, y0, y1; float fx, fy; };
+TapW tap_setup(float u, float v) {
+    TapW t;
+    precise float x = u * float(pc.W) - 0.5;
+    precise float y = v * float(pc.H) - 0.5;
+    float x0f = floor(x), y0f = floor(y);
+    t.fx = x - x0f; t.fy = y - y0f;
+    t.x0 = clamp(int(x0f), 0, pc.W - 1); t.y0 = clamp(int(y0f), 0, pc.H - 1);
+    t.x1 = clamp(t.x0 + 1, 0, pc.W - 1); t.y1 = clamp(t.y0 + 1, 0, pc.H - 1);
+    return t;
+}
+vec3 tap_scene(uint b, float u, float v) {
+    TapW t = tap_setup(u, v);
+    uint base = b * uint(pc.H) * uint(pc.W);
+    vec3 c00 = scene[base + uint(t.y0 * pc.W + t.x0)].rgb;
+    vec3 c01 = scene[base + uint(t.y0 * pc.W + t.x1)].rgb;
+    vec3 c10 = scene[base + uint(t.y1 * pc.W + t.x0)].rgb;
+    vec3 c11 = scene[base + uint(t.y1 * pc.W + t.x1)].rgb;
+    precise vec3 r = (c00 * (1.0 - t.fx) + c01 * t.fx) * (1.0 - t.fy)
+                   + (c10 * (1.0 - t.fx) + c11 * t.fx) * t.fy;
+    return r;
+}
+float tap_z(uint b, float u, float v) {
+    TapW t = tap_setup(u, v);
+    uint base = b * uint(pc.H) * uint(pc.W);
+    float c00 = scene_z[base + uint(t.y0 * pc.W + t.x0)];
+    float c01 = scene_z[base + uint(t.y0 * pc.W + t.x1)];
+    float c10 = scene_z[base + uint(t.y1 * pc.W + t.x0)];
+    float c11 = scene_z[base + uint(t.y1 * pc.W + t.x1)];
+    precise float r = (c00 * (1.0 - t.fx) + c01 * t.fx) * (1.0 - t.fy)
+                    + (c10 * (1.0 - t.fx) + c11 * t.fx) * t.fy;
+    return r;
+}
+
+// GLSL reflect(I, N) = I - 2*dot(N, I)*N   (60_character.py:1214)
+vec3 water_reflect(vec3 i, vec3 n) {
+    precise vec3 r = i - (2.0 * dot3_t(n, i)) * n;
+    return r;
+}
+
+// _water_project(p, eye, fwd) -> (u, v, zc)
+vec3 water_project(vec3 p, vec3 eye, vec3 fwd) {
+    precise vec3 d = p - eye;
+    float zc = max(dot3_t(d, fwd), 1e-4);
+    vec3 right = nrm_t(cross_t(fwd, vec3(0.0, 0.0, 1.0)));
+    vec3 up = nrm_t(cross_t(right, fwd));
+    float xs = div_rn(dot3_t(d, right), zc);
+    float ys = div_rn(dot3_t(d, up), zc);
+    precise float u = xs * pc.proj_sx + 0.5;
+    precise float v = 0.5 - ys * pc.proj_sy;
+    return vec3(u, v, zc);
+}
+
+// :301-307 view basis -> disp
+vec3 disp_of(vec3 wp, vec3 eye) {
+    precise vec3 d_eye = wp - eye;
+    vec3 V = nrm_t(d_eye);
+    vec3 Vn = -V;
+    float vz = max(Vn.z, 1e-3);
+    return vec3(div_rn(Vn.x, vz), div_rn(Vn.y, vz), sqrt(vz));
+}
+// :98-101 below
+float below_at(uint q, vec3 wp, vec3 eye, vec3 fwd) {
+    float z_lin = lin_depth_t(scene_z[q]);
+    precise vec3 d = wp - eye;
+    float own_lin = max(dot3_t(d, fwd), 1e-4);
+    precise float bl = z_lin - own_lin;
+    return max(bl, 0.0);
+}
+// :208 floor_p = wpos + disp * below
+vec3 floor_p_at(uint q, vec3 eye, vec3 fwd) {
+    vec3 wp = wpos_at(q);
+    vec3 dp = disp_of(wp, eye);
+    float bl = below_at(q, wp, eye, fwd);
+    precise vec3 r = wp + dp * bl;
+    return r;
+}
+// :130 wuv
+vec2 wuv_at(uint q, vec3 eye) {
+    vec3 wp = wpos_at(q);
+    vec3 dp = disp_of(wp, eye);
+    float po = E(mid_at(q), K_PLANE_OFF);
+    precise float s = 0.5 - po;
+    precise vec3 a = wp + dp * s;
+    precise vec2 r = a.xy * 0.0333333350718021392822265625;
+    return r;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    uint HW = uint(pc.H) * uint(pc.W);
+    uint b = p / HW;
+    uint rem = p - b * HW;
+    int y = int(rem / uint(pc.W));
+    int x = int(rem - uint(y) * uint(pc.W));
+
+    int fi = max(int(rast_b[p].w) - 1, 0);
+    int mid = f_mid[fi];
+    bool on = mat_fam[mid] == pc.fam_water;
+
+    if (pc.pass_id == 0u) {
+        bool need = on;
+        if (x > 0) need = need || (mat_fam[mid_at(p - 1u)] == pc.fam_water);
+        if (y > 0) need = need || (mat_fam[mid_at(p - uint(pc.W))] == pc.fam_water);
+        if (!need) { cx_buf[p] = 0.0; return; }
+    } else if (!on) {
+        return;
+    }
+
+    vec3 eye = vec3(frame[7u*b], frame[7u*b+1u], frame[7u*b+2u]);
+    vec3 fwd = vec3(frame[7u*b+3u], frame[7u*b+4u], frame[7u*b+5u]);
+    float t = frame[7u*b+6u];
+    const vec3 lw = vec3(0.2125000059604644775390625, 0.7153999805450439453125,
+                         0.07209999859333038330078125);
+    const vec4 flat_n = vec4(0.5, 0.5, 0.5, 1.0);
+    const vec4 white = vec4(1.0);
+    const vec3 amb = vec3(0.5);   // amb=None -> 0.5 (:45-47)
+    const vec3 lm = vec3(0.5);    // lm=None  -> 0.5
+    vec3 sun_dir = vec3(pc.sun_x, pc.sun_y, pc.sun_z);
+    vec3 sun_col = vec3(pc.sunc_r, pc.sunc_g, pc.sunc_b);
+    int s_waves = slots[5 * mid + 0], s_foam = slots[5 * mid + 1];
+    int s_deb = slots[5 * mid + 2], s_debn = slots[5 * mid + 3];
+    int s_eff = slots[5 * mid + 4];
+
+    // ---- combo axes (:50-61) -----------------------------------------
+    float a_refl = E(mid, K_REFL_TYPE);
+    float a_refr = E(mid, K_REFRACTION);
+    float a_caus = E(mid, K_CAUSTICS);
+    float a_int = E(mid, K_INTERACTION);
+    float a_blur = E(mid, K_BLUR_REFR);
+    float refl_cube = a_refl >= 0.5 ? 1.0 : 0.0;
+    float refl_ssr = a_refl >= 1.5 ? 1.0 : 0.0;
+
+    // ---- :69 normal, :72-84 view basis --------------------------------
+    vec3 nb = vec3(f_norm[3 * fi], f_norm[3 * fi + 1], f_norm[3 * fi + 2]);
+    vec3 n_geo = nrm_t(nb);
+    vec4 nz4 = noise[uint(y % 128) * 128u + uint(x % 128)];
+    float n_x = nz4.x;
+    vec2 n_xy = nz4.xy;
+    vec3 wp = wpos_at(p);
+    precise vec3 d_eye = wp - eye;
+    vec3 V = nrm_t(d_eye);
+    vec3 Vn = -V;
+    float dist = len3_t(d_eye);
+    float vz = max(Vn.z, 1e-3);
+    vec3 disp = vec3(div_rn(Vn.x, vz), div_rn(Vn.y, vz), sqrt(vz));
+    precise float vz25 = vz + 0.25;
+    vec2 par = vec2(div_rn(-Vn.x, vz25), div_rn(-Vn.y, vz25));
+    precise float suv_u = (float(x) + 0.5) * pc.inv_W;
+    precise float suv_v = (float(y) + 0.5) * pc.inv_H;
+    vec3 scene_col = scene[p].rgb;
+
+    // ---- :98-106 S_REFRACTION first block -----------------------------
+    float below = below_at(p, wp, eye, fwd);
+    precise float bias = clamp(dot3_t(scene_col, lw), 0.0, 0.4) * (-0.03);
+    precise float wd_in = below * 0.01 + bias;
+    float wdepth = lerp_t(1.0, wd_in, a_refr);
+    precise float shore = max(wdepth - 0.02, 0.0);
+    precise float edge_v = wdepth * vz;
+
+    // ---- :109-112 map UV ----------------------------------------------
+    float mn_u = E(mid, K_MAP_MIN_U), mn_v = E(mid, K_MAP_MIN_V);
+    float mx_u = E(mid, K_MAP_MAX_U), mx_v = E(mid, K_MAP_MAX_V);
+    precise float den_u = (mx_u - mn_u) + 1e-6;
+    precise float den_v = (mx_v - mn_v) + 1e-6;
+    float map_u = div_rn(wp.x - mn_u, den_u);
+    precise float map_v = 1.0 - div_rn(wp.y - mn_v, den_v);
+
+    // ---- :121-126 vertex-colour ramps ----------------------------------
+    vec4 vc = vcb[p];
+    float amp = max(lerp_t(E(mid, K_ROUGH_MIN), E(mid, K_ROUGH_MAX), vc.x), 0.0);
+    float foam_k = max(lerp_t(E(mid, K_FOAM_MIN), E(mid, K_FOAM_MAX), vc.y), 0.0);
+    float debris_k = max(lerp_t(E(mid, K_DEBRIS_MIN), E(mid, K_DEBRIS_MAX), vc.z), 0.0);
+
+    // ---- :129-133 wave UV and lodk (fwidth over neighbours) ------------
+    float plane_off = E(mid, K_PLANE_OFF);
+    vec2 wuv = wuv_at(p, eye);
+    vec2 dxw = (x < pc.W - 1) ? wuv_at(p + 1u, eye) - wuv : vec2(0.0);
+    vec2 dyw = (y < pc.H - 1) ? wuv_at(p + uint(pc.W), eye) - wuv : vec2(0.0);
+    precise vec2 fwa = abs(dxw) + abs(dyw);
+    float fwl = len2_t(fwa);
+    precise float lodk = 0.5 * pow_scalar_t(max(fwl, 1e-12), 0.100000001490116119384765625)
+                         * E(mid, K_DETAIL_FADE);
+
+    // ---- :138-143 effects map at the screen coordinate -----------------
+    float has_weff = E(mid, K_HAS_WEFFECT);
+    vec4 eff0 = water_effects(vec2(suv_u, suv_v), s_eff, has_weff);
+    precise vec2 e_fs = clamp((eff0.yz - 0.5) * 2.0, 0.0, 1.0);
+    float dist_str = E(mid, K_EFF_DISTURB);
+    precise float disturb0 = (e_fs.x + e_fs.y) * dist_str * a_int;
+    precise float disturb_q = disturb0 * 0.25;
+
+    // ---- :153-201 THE WAVE LOOP ----------------------------------------
+    vec2 sc0 = max(vec2(E(mid, K_SCALE_U), E(mid, K_SCALE_V)), vec2(1e-3));
+    float ph0 = E(mid, K_INIT_DIR);
+    float speed = E(mid, K_SPEED);
+    float sharp = max(E(mid, K_SHARP), 1e-3);
+    float w_low = E(mid, K_LOW), w_med = E(mid, K_MED), w_high = E(mid, K_HIGH);
+    float par_amt = E(mid, K_HEIGHT_OFF);
+    float nrm_amt = E(mid, K_NORMAL_STR);
+    float has_wwaves = E(mid, K_HAS_WWAVES);
+    precise float tsp = (t * speed) * 0.5;
+    vec2 acc_par = vec2(0.0), acc_uv = vec2(0.0), acc_n = vec2(0.0);
+    float acc_h = 0.0;
+    vec2 sc = sc0;
+    float ph = ph0;
+    float kden = max(float(pc.n_iter) - 1.0, 1.0);
+    for (int i = 0; i < pc.n_iter; ++i) {
+        float k = (float(i) / kden) * 2.0;           // Python double; see KERNELS.md
+        float k0 = min(max(k, 0.0), 1.0);
+        float k1 = min(max(k - 1.0, 0.0), 1.0);
+        precise float wa = w_low + disturb0 * 0.05;
+        precise float wb = w_med + disturb_q;
+        precise float wc = w_high * amp + disturb_q;
+        float w = lerp_t(lerp_t(wa, wb, k0), wc, k1);
+        precise vec2 u0 = (wuv + acc_par * 3.0) + acc_uv;
+        vec2 u = vec2(div_rn(u0.x, sc.x), div_rn(u0.y, sc.y));
+        vec2 rot = vec2(sin(ph), cos(ph));
+        vec2 isq = sqrt(vec2(div_rn(1.0, sc.x), div_rn(1.0, sc.y)));
+        precise vec2 u1 = u + rot * tsp * isq;
+        precise vec3 wv = water_slot(u1, s_waves, has_wwaves, flat_n).xyz - 0.5;
+        precise float h = (wv.z * w) * len2_t(sc) * 0.01;
+        precise vec2 g = wv.xy * 2.0;
+        vec2 ar = vec2(min(div_rn(sc.y, sc.x), 1.0), min(div_rn(sc.x, sc.y), 1.0));
+        precise vec2 gn = g * ar * (w * 0.1);
+        precise vec2 ap = acc_par + (-par) * (h * par_amt * amp);
+        acc_par = ap;
+        precise vec2 au = acc_uv + (gn * nrm_amt) * sc * sharp;
+        acc_uv = au;
+        precise float ah = acc_h + h;
+        acc_h = ah;
+        precise vec2 an = acc_n + gn;
+        acc_n = an;
+        precise vec2 sc2 = sc * sharp;
+        sc = sc2;
+        precise float ph2 = ph + div_rn(3.5, float(i + 1));
+        ph = ph2;
+    }
+    precise vec2 scroll = acc_uv * 0.1;
+    precise vec2 wave_n = acc_n * amp;
+    precise float wave_h = (acc_h * amp) * 60.0;
+
+    // ---- :207-224 reconstructed-floor normal (neighbour recompute) ------
+    float edge_shape = E(mid, K_EDGE_SHAPE);
+    vec3 fp = floor_p_at(p, eye, fwd);
+    vec3 dxp, dyp;
+    if (x < pc.W - 1) { precise vec3 d = floor_p_at(p + 1u, eye, fwd) - fp; dxp = d; }
+    else { precise vec3 d = fp - floor_p_at(p - 1u, eye, fwd); dxp = d; }
+    if (y < pc.H - 1) { precise vec3 d = floor_p_at(p + uint(pc.W), eye, fwd) - fp; dyp = d; }
+    else { precise vec3 d = fp - floor_p_at(p - uint(pc.W), eye, fwd); dyp = d; }
+    vec3 fn = -nrm_t(cross_t(dxp, dyp));
+    precise vec2 fn_xy = fn.xy + (n_xy - 0.5) * 0.05;
+    vec3 floor_n = nrm_t(vec3(fn_xy, fn.z));
+    floor_n = lerp_t(vec3(0.0, 0.0, 1.0), floor_n, a_refr);
+    precise float dk_in = edge_shape * clamp(1.2 - floor_n.z
+                          * (1.0 - clamp(edge_v * 8.0, 0.0, 1.0)), 0.0, 1.0);
+    float disp_k = lerp_t(edge_shape, dk_in, a_refr);
+
+    // ---- :234-265 interaction effects ----------------------------------
+    precise float pe_s = lerp_t(0.0, wave_h, disp_k) - plane_off;
+    precise vec3 p_eff0 = wp + disp * pe_s;
+    precise vec3 p_eff = p_eff0 + vec3(wave_n, 0.0) * (-16.0);
+    vec4 ev0, ev3, ev4;
+    {
+        precise vec3 q0 = p_eff + vec3(0.0, 0.0, 0.0);
+        precise vec3 q3 = p_eff + vec3(0.004999999888241291046142578125, 0.0, 0.0);
+        precise vec3 q4 = p_eff + vec3(0.0, 0.004999999888241291046142578125, 0.0);
+        precise float u0 = div_rn(q0.x - mn_u, den_u);
+        precise float v0 = 1.0 - div_rn(q0.y - mn_v, den_v);
+        precise float u3 = div_rn(q3.x - mn_u, den_u);
+        precise float v3 = 1.0 - div_rn(q3.y - mn_v, den_v);
+        precise float u4 = div_rn(q4.x - mn_u, den_u);
+        precise float v4 = 1.0 - div_rn(q4.y - mn_v, den_v);
+        precise vec4 e0 = water_effects(vec2(u0, v0), s_eff, has_weff) - 0.5;
+        precise vec4 e3 = water_effects(vec2(u3, v3), s_eff, has_weff) - 0.5;
+        precise vec4 e4 = water_effects(vec2(u4, v4), s_eff, has_weff) - 0.5;
+        ev0 = e0; ev3 = e3; ev4 = e4;
+    }
+    precise vec2 c_fs = clamp(ev0.yz * 2.0, 0.0, 1.0);
+    precise vec2 n3 = clamp(ev3.yz * 2.0, 0.0, 1.0);
+    precise vec2 n4 = clamp(ev4.yz * 2.0, 0.0, 1.0);
+    float ai = a_int;
+    float eff_ripple = E(mid, K_EFF_RIPPLE);
+    precise vec2 ripple_n = vec2(-(ev3.x - ev0.x), (ev4.x - ev0.x))
+                            * (abs(ev0.x) * 4.0) * eff_ripple * ai;
+    precise vec2 foam_n = vec2(-(c_fs.x - n3.x), (c_fs.x - n4.x)) * ai;
+    precise vec2 silt_n = vec2(-(c_fs.y - n3.y), (c_fs.y - n4.y))
+                          * pow_scalar_t(max(c_fs.y, 1e-4), 3.5) * ai;
+    precise float silt = c_fs.y * E(mid, K_EFF_SILT) * a_int;
+    precise float eff_foam = c_fs.x * E(mid, K_EFF_FOAM) * a_int;
+    precise float dis_b = ((c_fs.x + c_fs.y) * dist_str) * 0.25;
+    float disturb = lerp_t(disturb_q, dis_b, a_int);
+    precise float wh_b = wave_h + ev0.x * eff_ripple * 12.0;
+    float wave_h2 = lerp_t(wave_h, wh_b, a_int);
+
+    // ---- :274-318 rain loop NOT taken (rain.max() == 0) ----------------
+    precise float disturb_z = disturb + 0.0 * 400.0;      // rain_h = 0
+    vec3 p_disp = wp;                                     // + (rain_off*0.5, 0)
+
+    // ---- :321-381 foam then debris -------------------------------------
+    precise float pf_s = lerp_t(0.5, wave_h2, disp_k * 0.5) - plane_off;
+    precise vec3 p_foam0 = p_disp + disp * pf_s;
+    precise vec3 p_foam = p_foam0 + vec3(ripple_n, 0.0) * (-2.0);
+    precise float w_t = (t * 3.0) + sin(t * 0.5) * 0.1;
+    precise float wa1 = w_t + p_eff.y * 0.07;
+    precise float wb1 = w_t + p_eff.x * 0.07;
+    vec2 wob = vec2(sin(wa1), cos(wb1));
+    float f_scale = max(E(mid, K_FOAM_SCALE), 1e-3);
+    vec2 fuv0 = vec2(div_rn(p_foam.x, f_scale), div_rn(p_foam.y, f_scale));
+    vec2 sn_f = vec2(div_rn(silt_n.x, f_scale), div_rn(silt_n.y, f_scale));
+    precise vec2 fuv = (fuv0 + (scroll * E(mid, K_FOAM_WOBBLE) * 0.5)
+                        * (1.0 - foam_k)) - sn_f;
+    precise float amt = 0.05 + disturb_z;
+    float mixk = clamp(shore * 10.0, 0.0, 1.0);
+    float has_wfoam = E(mid, K_HAS_WFOAM);
+    precise vec2 f1e = fuv + wob * amt * 0.03;
+    vec4 f1t = water_slot(lerp_t(fuv0, f1e, mixk), s_foam, has_wfoam, flat_n);
+    precise float wa2 = w_t + p_eff.y * 0.06;
+    precise float wb2 = w_t + p_eff.x * 0.06;
+    vec2 wob2 = vec2(sin(wa2), cos(wb2));
+    precise vec2 f2s = fuv0.yx * 0.731000006198883056640625;
+    precise vec2 f2e = fuv.yx * 0.731000006198883056640625 + wob2 * amt * 0.02;
+    vec4 f2t = water_slot(lerp_t(f2s, f2e, mixk), s_foam, has_wfoam, flat_n);
+    precise float fh = max(f1t.z, f2t.z) + sin(n_x) * 0.125;
+    precise float foam_a = clamp((foam_k * (1.0 + disturb_z * 0.008)
+                                  * (1.0 - clamp(disturb * 2.0, 0.0, 1.0))) + eff_foam,
+                                 0.0, 1.0);
+    float dz = pow_scalar_t(max(disturb_z, 0.0), 1.5);
+
+    float d_scale = max(E(mid, K_DEB_SCALE), 1e-3);
+    vec2 duv0 = vec2(div_rn(p_foam.x, d_scale), div_rn(p_foam.y, d_scale));
+    precise vec2 dwob = scroll * E(mid, K_DEB_WOBBLE);
+    float sx = abs(silt_n.x);
+    precise float sy_ = silt_n.y * ((abs(silt_n.y) > sx) ? 1.0 : 0.0);
+    precise float snx = silt_n.x * ((sx > abs(sy_)) ? 1.0 : 0.0);
+    precise vec2 sn = vec2(div_rn(snx, d_scale), div_rn(sy_, d_scale)) * 400.0;
+    precise float dsc = (1.0 + (sin(disturb_z * 50.0) * 4.0
+                                * clamp(0.1 - dz, 0.0, 1.0))) * dz;
+    precise vec2 duvA = duv0 + dwob * (1.0 - debris_k);
+    precise vec2 duvB = duvA + par * dsc * 0.1;
+    precise vec2 duvC = duvB + wob * (0.1 + disturb_z) * 0.02;
+    precise vec2 duv1 = duvC - sn;
+    vec2 duv = lerp_t(duv0, duv1, clamp(shore * 4.0, 0.0, 1.0));
+    vec4 deb = water_slot(duv, s_deb, E(mid, K_HAS_WDEBRIS), white);
+    precise float dh = deb.w - 0.5;
+    precise float dh2 = dh * 2.0;
+    float lrp = lerp_t(1.0, 0.4000000059604644775390625, deb.w);
+    precise float thr = 1.0 - clamp(debris_k * (1.39999997615814208984375
+                                    - div_rn(disturb_z, lrp)), 0.0, 1.0);
+    precise float deb_a = clamp((deb.w - thr) * E(mid, K_DEB_SHARP), 0.0, 1.0);
+    precise float open_w = max(2.0 * dz - dh2, 0.0);
+    precise float deb_edge = clamp(1.0 - open_w * 10.0, 0.0, 1.0) * deb_a;
+    vec4 dn = water_slot(duv, s_debn, E(mid, K_HAS_WDEBRISN), flat_n);
+    precise vec2 dn_xy = vec2(dn.x - 0.5, -(dn.y - 0.5)) * E(mid, K_DEB_NSTR);
+    precise float foam_cov = clamp(((foam_a * fh) * 0.25
+                                    + clamp(foam_a - (1.0 - fh), 0.0, 1.0) * 0.75)
+                                   - deb_edge, 0.0, 1.0);
+    precise float wh3b = wave_h2 * 0.5 + dh2;
+    float wave_h3 = lerp_t(wave_h2, wh3b, deb_edge);
+
+    // ---- :384-412 composite tangent normal -----------------------------
+    precise vec2 nt0 = wave_n * 2.0 * E(mid, K_SPEC_NMULT) * lerp_t(1.0, 2.0, lodk);
+    precise vec2 nt1 = nt0 * (1.0 + clamp(0.2 - wdepth, 0.0, 1.0) * 8.0);
+    precise vec2 nt2 = nt1 + dn_xy * deb_edge * 1.5;
+    float pick = (f2t.z > f1t.z) ? 1.0 : 0.0;
+    vec2 fl = lerp_t(f1t.xy - 0.5, f2t.xy - 0.5, pick);
+    precise vec2 nt3 = nt2 + fl * foam_cov;
+    precise vec2 nt4 = nt3 + foam_n * foam_cov * 0.5;
+    precise vec2 nt5 = nt4 + ripple_n * (1.0 - clamp(deb_edge + foam_cov, 0.0, 1.0)) * 2.0;
+    precise vec2 nt6 = nt5 + vec2(0.0) * 0.5;               // rain_off = 0
+    precise vec2 n_ts = nt6 * (1.0 + (n_xy - 0.5) * 2.0 * E(mid, K_N_JITTER));
+    precise float nn2 = n_ts.x * n_ts.x + n_ts.y * n_ts.y;
+    float nzs = sqrt(max(1.0 - clamp(nn2, 0.0, 1.0), 0.0));
+    vec3 n_shade = vec3(n_ts, nzs);
+    precise vec2 w3 = n_ts * 3.0;
+    precise float ww3 = w3.x * w3.x + w3.y * w3.y;
+    float nz3 = sqrt(max(1.0 - clamp(ww3, 0.0, 1.0), 0.0));
+    vec3 n_fres = vec3(w3, nz3);
+    float lo = lerp_t(60.0, 120.0, floor_n.z);
+    precise float ksa = clamp((div_rn(1.0, lo) - wdepth) * lo, 0.0, 1.0)
+                        + clamp((0.025 - wdepth) * 8.0, 0.0, 1.0);
+    precise float ksd = 1.0 + dist * 0.002;
+    precise float k_sh = div_rn(clamp(ksa, 0.0, 1.0), ksd) * 0.6 * a_refr;
+    n_shade = nrm_t(lerp_t(n_shade, floor_n, k_sh));
+    n_fres = nrm_t(lerp_t(n_fres, floor_n, k_sh));
+
+    // ---- :415-419 Fresnel + foam colour ---------------------------------
+    float ndv = clamp(dot3_t(Vn, n_fres), 0.0, 1.0);
+    float fres = powf_t(max(1.0 - ndv, 0.0), E(mid, K_FRES_EXP));
+    precise vec3 foam_rgb = vec3(E(mid, K_FOAM_R), E(mid, K_FOAM_G), E(mid, K_FOAM_B))
+                            * (1.0 + foam_cov * 0.5);
+
+    // ---- :428-461 refraction + blur -------------------------------------
+    vec3 right = cross_t(Vn, vec3(0.0, 0.0, -1.0));
+    vec2 ro0 = vec2(sum2_t(n_fres.xy * right.xy), sum2_t(n_fres.xy * Vn.xy));
+    precise vec2 ro1 = (ro0 + (n_xy - 0.5) * 0.002 * E(mid, K_CAU_DIST))
+                       * min(E(mid, K_REFR_LIMIT), wdepth);
+    precise vec2 ro = ro1 * clamp(wdepth * 10.0, 0.0, 1.0);
+    precise float ru = suv_u + ro.x;
+    precise float rv = suv_v + ro.y;
+    vec3 refr = tap_scene(b, clamp(ru, 0.0, 1.0), clamp(rv, 0.0, 1.0));
+    float off = E(mid, K_REFR_OFF);
+    float chr = E(mid, K_REFR_CHROMA);
+    precise vec3 blur = refr * lerp_t(vec3(1.0), vec3(1.0), chr);
+    for (int k = 0; k < 4; ++k) {
+        float dxo = (k == 2) ? 1.0 : ((k == 3) ? -1.0 : 0.0);
+        float dyo = (k == 0) ? 1.0 : ((k == 1) ? -1.0 : 0.0);
+        vec3 cw = (k == 0) ? vec3(0.0, 0.0, 3.0) : ((k == 1) ? vec3(0.0, 3.0, 0.0)
+                  : ((k == 2) ? vec3(2.0, 2.0, 0.0) : vec3(2.0, 0.0, 0.0)));
+        precise float g = 1.0 + chr * float(k + 1);
+        precise float bu = (suv_u + ro.x * g) + off * dxo;
+        precise float bv = (suv_v + ro.y * g) + off * dyo;
+        vec3 c = tap_scene(b, clamp(bu, 0.0, 1.0), clamp(bv, 0.0, 1.0));
+        precise vec3 nb2 = blur + c * lerp_t(vec3(1.0), cw, chr);
+        blur = nb2;
+    }
+    precise vec3 blur2 = blur * 0.20000000298023223876953125;
+    refr = lerp_t(refr, blur2, a_blur);
+    vec3 rp = max(refr, vec3(0.0));
+    precise vec3 under = vec3(pow_scalar_t(rp.x, 1.10000002384185791015625),
+                              pow_scalar_t(rp.y, 1.10000002384185791015625),
+                              pow_scalar_t(rp.z, 1.10000002384185791015625))
+                         * E(mid, K_UNDER_DARK);
+
+    // ---- :469-534 caustics ----------------------------------------------
+    float cut = E(mid, K_CAU_CUT);
+    precise float c_gate = clamp((dot3_t(under, lw) - cut) * (2.0 + cut), 0.0, 1.0) * a_caus;
+    float c_sharp = E(mid, K_CAU_SHARP);
+    precise float c_scale = E(mid, K_CAU_UVS) * 0.0333333350718021392822265625;
+    float fall = max(E(mid, K_CAU_FALL), 1e-3);
+    float c_t = div_rn(below, fall);
+    precise float c_near = clamp(1.0 - c_t, 0.0, 1.0);
+    precise vec3 recv = wp + disp * below;
+    precise vec2 cuv0 = recv.xy * c_scale;
+    vec2 c_sc = sc0;
+    float c_ph = ph0;
+    vec2 warp = vec2(0.0);
+    for (int i = 0; i < 3; ++i) {
+        precise vec2 u0 = cuv0 + warp;
+        vec2 u = vec2(div_rn(u0.x, c_sc.x), div_rn(u0.y, c_sc.y));
+        vec2 rot = vec2(sin(c_ph), cos(c_ph));
+        vec2 isq = sqrt(vec2(div_rn(1.0, c_sc.x), div_rn(1.0, c_sc.y)));
+        precise vec2 u1 = u + rot * tsp * isq;
+        vec4 tx = water_slot(u1, s_waves, has_wwaves, flat_n);
+        precise vec2 nw = warp + ((tx.xy - 0.5) * 0.5 * c_sharp)
+                          * (1.0 + c_sc) * (0.25 + c_t);
+        warp = nw;
+        precise vec2 sc2 = c_sc * sharp;
+        c_sc = sc2;
+        precise float ph2 = c_ph + div_rn(3.5, float(i + 1));
+        c_ph = ph2;
+    }
+    c_sc = sc0;
+    c_ph = ph0;
+    vec3 cau = vec3(0.0);
+    precise float lam = c_sharp * (1.0 - clamp(c_t, 0.0, 1.0));
+    for (int i = 0; i < 3; ++i) {
+        float k = (float(i) / kden) * 2.0;
+        float k0 = min(max(k, 0.0), 1.0);
+        float k1 = min(max(k - 1.0, 0.0), 1.0);
+        precise vec2 u0 = cuv0 + warp;
+        vec2 u = vec2(div_rn(u0.x, c_sc.x), div_rn(u0.y, c_sc.y));
+        vec2 rot = vec2(sin(c_ph), cos(c_ph));
+        vec2 isq = sqrt(vec2(div_rn(1.0, c_sc.x), div_rn(1.0, c_sc.y)));
+        precise vec2 u1 = u + rot * tsp * isq;
+        vec4 tx = water_slot(u1, s_waves, has_wwaves, flat_n);
+        precise float lam5 = lam * 5.0;
+        float h3 = powf_t(max(tx.z, 1e-4), lam5);
+        precise float wa = w_low + disturb * 0.1;
+        precise float wb = w_med + disturb;
+        precise float wc = w_high * amp + disturb;
+        float w = clamp(lerp_t(lerp_t(wa, wb, k0), wc, k1), 0.1, 0.4);
+        precise vec3 nc = cau + ((h3 * w) * (1.0 + cau * 2.0) * c_near * lam) * 2.0;
+        cau = nc;
+        precise vec2 sc2 = c_sc * sharp;
+        c_sc = sc2;
+        precise float ph2 = c_ph + div_rn(3.5, float(i + 1));
+        c_ph = ph2;
+    }
+    if (pc.pass_id == 0u) { cx_buf[p] = cau.x; return; }
+
+    // _fwidth_scalar(cx) from the pre-pass (:519-520)
+    float cx0 = cx_buf[p];
+    float fdx = (x < pc.W - 1) ? cx_buf[p + 1u] - cx0 : 0.0;
+    float fdy = (y < pc.H - 1) ? cx_buf[p + uint(pc.W)] - cx0 : 0.0;
+    precise float fws = abs(fdx) + abs(fdy);
+    precise float cxd = fws * 1000.0 + 0.5;
+    precise float cx = cx0 + div_rn(cx0, cxd);
+    float eff_c = E(mid, K_EFF_CAU);
+    precise float cadd = (clamp(cx, 0.0, 1.0) * 4.0) * eff_c
+                         - clamp(-cx, 0.0, 1.0) * 0.15 * eff_c;
+    precise vec3 cau2 = cau + cadd;
+    precise float c_amt = c_gate * clamp(below * 0.05, 0.0, 1.0) * c_near;
+    vec3 c_tint = vec3(E(mid, K_CAU_TR), E(mid, K_CAU_TG), E(mid, K_CAU_TB));
+    precise vec3 cb8 = max(cau2, vec3(0.001000000047497451305389404296875)) * 8.0;
+    precise vec3 c_col = vec3(pow_scalar_t(cb8.x, 2.5), pow_scalar_t(cb8.y, 2.5),
+                              pow_scalar_t(cb8.z, 2.5))
+                         * c_amt * sun_col * c_tint * E(mid, K_CAU_STR) * 0.1;
+    precise vec3 ufc = under * (1.0 + c_col);
+    vec3 lit_floor = lerp_t(under, ufc, a_caus);
+
+    // ---- :537-556 water body --------------------------------------------
+    float dmax = max(E(mid, K_MAX_DEPTH), 1e-3);
+    float d_eff = min(dmax, wdepth);
+    vec3 decay = vec3(E(mid, K_DECAY_R), E(mid, K_DECAY_G), E(mid, K_DECAY_B));
+    precise vec3 ab_in = (decay - 1.0) * E(mid, K_DECAY_STR) * d_eff;
+    vec3 absorb = exp(ab_in);
+    precise float tA = E(mid, K_CAU_DIST) + silt * 2.0;
+    precise float tB = c_fs.y * a_int;
+    float turb = max(tA, tB);
+    precise float surf = foam_a + clamp(c_fs.y * a_int - 0.5, 0.0, 1.0);
+    precise float ex_in = (-d_eff) * turb;
+    precise float opac = (1.0 - exp(ex_in)) + (surf - clamp(n_x, 0.0, 1.0) * 0.25) * 0.1;
+    vec3 fogc = vec3(E(mid, K_FOG_R), E(mid, K_FOG_G), E(mid, K_FOG_B));
+    precise vec3 body = lerp_t(fogc, foam_rgb, surf * 0.1)
+                        * lerp_t(absorb, vec3(1.0), clamp(turb * 0.04, 0.0, 1.0));
+    precise float clarity = 1.0 - opac;
+    precise float thru = (clamp((1.0 - deb_a) + open_w, 0.0, 1.0)
+                          * clamp(1.0 - foam_cov * 4.0, 0.0, 1.0)) * clarity;
+
+    // ---- :567-572 shadow (None -> 1) and the sun ------------------------
+    float vis = lerp_t(1.0, 1.0, thru * 0.5);
+    float ndl = dot3_t(n_shade, sun_dir);
+    precise vec3 direct = amb + (max(ndl, 0.0) * vis) * sun_col;
+    precise float ndv_gate = ndl * vis;
+    if (!(ndv_gate > 0.0)) direct = amb;
+
+    // ---- :578-590 surface composite --------------------------------------
+    float fog_str = E(mid, K_FOG_STR);
+    precise vec3 in_a = (body * opac) * fog_str;
+    vec3 inner = lerp_t(in_a, foam_rgb, foam_cov);
+    vec3 d_tint = vec3(E(mid, K_DEB_TR), E(mid, K_DEB_TG), E(mid, K_DEB_TB));
+    precise vec3 d_col = deb.rgb * (0.5 + deb_edge * 0.5) * d_tint;
+    precise vec3 rgb0 = (direct + lm) * lerp_t(inner, d_col, clamp(deb_a - open_w, 0.0, 1.0));
+    precise vec3 lfa = lit_floor * absorb;
+    vec3 rgb1 = lerp_t(rgb0, lfa, thru);
+    precise float k_amb = (opac * clamp((1.0 - clamp(deb_a + foam_cov, 0.0, 1.0)) + open_w,
+                                        0.0, 1.0)) * (1.0 - fog_str);
+    precise vec3 b4lm = (body * 4.0) * lm;
+    vec3 rgb2 = lerp_t(rgb1, b4lm, k_amb);
+
+    // ---- :599-624 reflection (CUBE None -> SKY_TOP) ---------------------
+    precise vec3 env = vec3(pc.sky_r, pc.sky_g, pc.sky_b)
+                       * (dot3_t(lm, lw) * E(mid, K_ENV_BRIGHT)) * E(mid, K_LOWEND);
+    vec3 simple = vec3(E(mid, K_SKY_R), E(mid, K_SKY_G), E(mid, K_SKY_B));
+    vec3 refl = lerp_t(simple, env, refl_cube);
+
+    // ---- :635-696 SSR march -------------------------------------------------
+    precise float jit = ((n_x - 0.5) * 2.0) * E(mid, K_SSR_JIT);
+    precise float thick = E(mid, K_SSR_THICK) + jit;
+    precise float st_n = E(mid, K_SSR_STEP) + jit;
+    precise float st_d = 1.0 + lodk * 2.0;
+    precise float stepv = div_rn(st_n, st_d) * lerp_t(20.0, 1.0, ndv);
+    vec3 Rv = nrm_t(vec3(n_shade.xy * 3.0, n_shade.z));
+    vec3 Rr = nrm_t(water_reflect(V, Rv));
+    vec3 hp = water_project(wp, eye, fwd);
+    float hit_u = hp.x, hit_v = hp.y;
+    float prev_u = hit_u, prev_v = hit_v;
+    vec3 pos = wp;
+    float dz_prev = 0.0, frac = 0.0, used_n = 0.0;
+    bool done = false;
+    for (int i = 0; i < pc.ssr_n; ++i) {
+        // once `done`, torch freezes pos/hit/prev/frac/used_n/dz_prev and
+        // only stepv keeps scaling (unused afterwards) -> breaking is exact
+        if (done) break;
+        precise float sv2 = stepv * 1.14999997615814208984375;
+        stepv = sv2;
+        precise vec3 np = pos + Rr * stepv;
+        pos = np;
+        vec3 pj = water_project(pos, eye, fwd);
+        float sd = lin_depth_t(tap_z(b, clamp(pj.x, 0.0, 1.0), clamp(pj.y, 0.0, 1.0)));
+        precise float dzc = sd - pj.z;
+        precise float dd = dzc - dz_prev;
+        float f = clamp(div_rn(dzc, max(dd, 1e-6)), 0.0, 1.0);
+        precise float th = thick * stepv;
+        bool hit = (dzc >= 0.0) && (dzc < th);
+        prev_u = hit_u; prev_v = hit_v;
+        hit_u = pj.x; hit_v = pj.y;
+        if (hit) frac = f;
+        used_n = float(i) + 1.0;
+        done = hit;
+        if (!done) dz_prev = dzc;
+    }
+    float ssr_u = clamp(lerp_t(hit_u, prev_u, frac), 0.0, 1.0);
+    float ssr_v = clamp(lerp_t(hit_v, prev_v, frac), 0.0, 1.0);
+    precise float ratio = (used_n - frac) * pc.inv_ssr_n;
+    precise float o = ratio * 0.00390625;
+    const float e = 0.001953125;
+    precise float um = ssr_u - o, vm = ssr_v - o, up_ = ssr_u + e, vp = ssr_v + e;
+    vec3 t0 = tap_scene(b, clamp(um, 0.0, 1.0), clamp(vm, 0.0, 1.0));
+    vec3 t1 = tap_scene(b, clamp(up_, 0.0, 1.0), clamp(vm, 0.0, 1.0));
+    vec3 t2 = tap_scene(b, clamp(um, 0.0, 1.0), clamp(vp, 0.0, 1.0));
+    vec3 t3 = tap_scene(b, clamp(up_, 0.0, 1.0), clamp(vp, 0.0, 1.0));
+    precise vec3 ssr0 = ((t0 * 0.4444443881511688232421875
+                          + t1 * 0.22222219407558441162109375)
+                         + t2 * 0.22222219407558441162109375)
+                        + t3 * 0.111111097037792205810546875;
+    float boost = max(dot3_t(ssr0, lw) - E(mid, K_SSR_BTH), 0.0);
+    precise vec3 ssr = (ssr0 + nrm_t(ssr0 + 0.001000000047497451305389404296875)
+                        * boost * E(mid, K_SSR_BOOST)) * E(mid, K_SSR_BRIGHT);
+    float r4 = powf_t(clamp(ratio, 0.0, 1.0), 4.0);   // `** 4.0` -> powf
+    precise float k_ssr = (clamp(1.0 - r4, 0.0, 1.0) * clamp(ssr_v * 8.0, 0.0, 1.0))
+                          * (done ? 1.0 : 0.0);
+    refl = lerp_t(refl, lerp_t(refl, ssr, k_ssr), refl_ssr);
+
+    // ---- :699-721 sun specular ------------------------------------------------
+    float gloss = E(mid, K_GLOSS);
+    precise float gw = gloss * (1.0 + dist * 0.0005);
+    vec3 n_spec = nrm_t(lerp_t(n_geo, n_fres, gw));
+    vec3 rv_ = water_reflect(-nrm_t(d_eye), n_spec);
+    float sd_ = clamp(dot3_t(-sun_dir, rv_), 0.0, 1.0);
+    float deb_refl = E(mid, K_DEB_REFL);
+    precise float p_spec = lerp_t(E(mid, K_SPEC_POW), deb_refl * 8.0, deb_a)
+                           * lerp_t(2.0, 0.2000000029802322387695312, clamp(amp, 0.0, 1.0));
+    float sdc = max(sd_, 1e-6);
+    precise float p10 = p_spec * 10.0;
+    precise float spec0 = powf_t(sdc, p_spec) * 0.1 + powf_t(sdc, p10);
+    float b_th = E(mid, K_BLOOM_TH);
+    precise float spec1 = spec0 + max(spec0 - (1.0 - b_th), 0.0) * E(mid, K_BLOOM_STR);
+    precise float spec = spec1 * lerp_t(1.0, deb_refl * 0.05, deb_a);
+    float f0 = lerp_t(E(mid, K_REFLECTANCE), deb_refl, deb_edge);
+    precise float k_refl = ((fres * (1.0 - f0) + f0)
+                            * ((1.0 - clamp(deb_a + foam_cov, 0.0, 1.0) * 0.75)
+                               - foam_cov * 2.0)) * 1.5;
+    precise vec3 rgb3 = rgb2 + (direct * spec) * k_refl * sun_col;
+
+    // ---- :728-748 oil-slick ramp then the reflection -----------------------
+    precise float hue_in = (fres * 20.0 + dh * 8.0) + t * 0.1;
+    precise float hue = (hue_in - trunc(hue_in)) * 6.0;      // torch.frac
+    float seg = floor(hue);
+    precise float fr = hue - seg;
+    precise float up = 0.75 * fr;
+    precise float dn2 = 0.75 * (1.0 - fr);
+    const float cc = 0.75, z0 = 0.0;
+    float rr = seg == 0.0 ? cc : (seg == 1.0 ? dn2 : (seg == 2.0 ? z0 : (seg == 3.0 ? z0
+               : (seg == 4.0 ? up : cc))));
+    float rg = seg == 0.0 ? up : (seg == 1.0 ? cc : (seg == 2.0 ? cc : (seg == 3.0 ? dn2
+               : (seg == 4.0 ? z0 : z0))));
+    float rb = seg == 0.0 ? z0 : (seg == 1.0 ? z0 : (seg == 2.0 ? up : (seg == 3.0 ? cc
+               : (seg == 4.0 ? cc : dn2))));
+    vec3 ramp = vec3(rr, rg, rb);
+    precise float oily = (div_rn(clamp(open_w * 20.0, 0.0, 1.0) * E(mid, K_DEB_OILY),
+                                 1.0 + dist * 0.005))
+                         * clamp(1.0 - edge_v * 5.0, 0.0, 1.0);
+    precise vec3 rr_ = refl * ramp;
+    vec3 rgb4 = lerp_t(rgb3, lerp_t(refl, rr_, oily), clamp(k_refl, 0.0, 1.0));
+
+    // ---- :756-759 map-edge fade (a discard -> alpha 0) ---------------------
+    float fade_r = max(E(mid, K_SKYBOX_FADE), 1e-3);
+    precise float d2u = abs(0.5 - map_u) * 2.0;
+    precise float d2v = abs(0.5 - map_v) * 2.0;
+    float d2 = max(d2u, d2v);
+    precise float kn = d2 - (1.0 - fade_r);
+    float keep = clamp(1.0 - clamp(div_rn(kn, fade_r), 0.0, 1.0), 0.0, 1.0);
+    precise float kk = keep - n_x;
+    keep = (kk >= 0.0) ? 1.0 : 0.0;
+
+    // ---- :770-778 refraction vs water, alpha -------------------------------
+    precise float dk = div_rn(clamp(edge_v * 60.0, 0.0, 1.0), 1.0 + dist * 0.002);
+    float dark = lerp_t(1.0, 0.60000002384185791015625, dk);
+    precise float kw0 = clamp((E(mid, K_FOG_SHADOW) * d_eff + clamp(foam_cov, 0.0, 1.0))
+                              + (dh2 - 0.5), 0.0, 1.0);
+    float k_water = lerp_t(1.0, kw0, a_refr);
+    precise vec3 lfd = lit_floor * dark;
+    vec3 rgb5 = lerp_t(lfd, rgb4, k_water);
+    precise float alpha = k_water * keep;
+    vec3 w_rgb = max(rgb5, vec3(0.0));
+    float w_a = clamp(alpha, 0.0, 1.0);
+
+    // ---- call-site composite, 80_render_window.py:1765-1768 (on == 1) -------
+    vec4 cur = alb_b[p];
+    alb_b[p] = vec4(blend01_t(cur.rgb, w_rgb, 1.0), blend01_t(cur.a, w_a, 1.0));
+}

@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// apply_normal_map.comp -- OPAQUE class shading normal + view vector.
+//
+// Ports, per pixel, stages/80_render_window.py (production flags):
+//  :597-600  n_geo = dr.interpolate(VS_VNRM[used]) ; nrm = _nrm(n_geo)
+//            n_geo_o = nrm
+//  :645-648  tan4 = dr.interpolate(VS_VTAN[used]) ;
+//            nrm  = apply_normal_map(n_geo, tan4, nmap)
+//            (--bevel and --detail-normal off: :649-671 skipped)
+//  :673-674  --vertex-normals is ON (implied by --fam-side), so nrm is kept
+//  :675-678  wpos_o = dr.interpolate(VS_VPOS[used])   (interpolate.comp)
+//  :882-883  view_o = _nrm(eye[c0:c1].view(-1,1,1,3) - wpos_o)
+// apply_normal_map, stages/30_samplers.py:293-310:
+//   n = _nrm(n_geo); t_raw = tan4[..., :3]
+//   have = t_raw.norm(-1, keepdim) > 0.5
+//   t = _nrm(t_raw - n * (n * t_raw).sum(-1, keepdim))
+//   b = torch.cross(n, t) * tan4[..., 3:4].sign()
+//   ts = nmap[..., :3] * 2 - 1 ; ts.xy *= args.normal_strength
+//   out = _nrm(t*ts.x + b*ts.y + n*ts.z) ; where(have, out, n)
+// `nmap` is gt_ref_normal_rough.comp's output (the decoded reference
+// normal RE-ENCODED as *0.5+0.5, so the *2-1 here is not an identity in
+// float -- ported literally).
+// _nrm (30_samplers.py:97): v / v.norm().clamp(min=1e-9) -> nrm_t.
+// The mask/blend classes later overwrite `nrm` on the pixels they win
+// (mask_class.comp / shade_blend.comp), so this kernel must run BEFORE
+// them, exactly as the torch opaque block does.
+//
+// Buffers (set 0):
+//   b0 n_geo    float32 (B,H,W,3)  raw interpolated vertex normal (flat float[])
+//   b1 tan4     float32 (B,H,W,4)  interpolated VS_VTAN
+//   b2 nmap     float32 (B,H,W,4)  gt_ref_normal_rough.comp output
+//   b3 wpos_o   float32 (B,H,W,3)  interpolated VS_VPOS
+//   b4 eye      float32 (B,3)      eye[c0:c1]
+//   b5 n_geo_o  float32 (B,H,W,3)  OUT  _nrm(n_geo)
+//   b6 nrm      float32 (B,H,W,3)  OUT  shading normal
+//   b7 view_o   float32 (B,H,W,3)  OUT
+// Push: npix, hw = H*W, normal_strength = float32(args.normal_strength) (1.0).
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/ggx.glsl"
+#include "common/tmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer NGeo { float n_geo[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Tan4 { vec4 tan4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer NMap { vec4 nmap[]; };
+layout(std430, set = 0, binding = 3) readonly buffer WPos { float wpos[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer NGeoO { float n_geo_o[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer ViewO { float view_o[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint hw;
+    float normal_strength;
+} pc;
+
+vec3 ld3(uint p) { return vec3(n_geo[3u*p], n_geo[3u*p+1u], n_geo[3u*p+2u]); }
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    uint b = p / pc.hw;
+
+    vec3 n = nrm_t(ld3(p));
+    vec4 t4 = tan4[p];
+    vec3 t_raw = t4.xyz;
+    bool have = sqrt(dot3_t(t_raw, t_raw)) > 0.5;
+    precise vec3 tt = t_raw - n * dot3_t(n, t_raw);
+    vec3 t = nrm_t(tt);
+    precise vec3 bt = cross_t(n, t) * sign_t(t4.w);
+    vec4 nm = nmap[p];
+    precise vec3 ts = nm.xyz * 2.0 - 1.0;
+    precise float tsx = ts.x * pc.normal_strength;
+    precise float tsy = ts.y * pc.normal_strength;
+    precise vec3 s = t * tsx + bt * tsy + n * ts.z;
+    vec3 outn = have ? nrm_t(s) : n;
+
+    vec3 e = vec3(eye[3u*b], eye[3u*b+1u], eye[3u*b+2u]);
+    vec3 wp = vec3(wpos[3u*p], wpos[3u*p+1u], wpos[3u*p+2u]);
+    precise vec3 dv = e - wp;
+    vec3 v = nrm_t(dv);
+
+    n_geo_o[3u*p] = n.x; n_geo_o[3u*p+1u] = n.y; n_geo_o[3u*p+2u] = n.z;
+    nrm[3u*p] = outn.x; nrm[3u*p+1u] = outn.y; nrm[3u*p+2u] = outn.z;
+    view_o[3u*p] = v.x; view_o[3u*p+1u] = v.y; view_o[3u*p+2u] = v.z;
+}

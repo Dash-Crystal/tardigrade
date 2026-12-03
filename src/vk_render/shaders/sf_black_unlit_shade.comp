@@ -1,0 +1,92 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// sf_black_unlit_shade.comp -- csgo_black_unlit (census-enabled class,
+// --sf-black-unlit ON because de_inferno carries 198 faces of it).
+//
+// Ports, per pixel:
+//  * sf_black_unlit_shade      stages/55_water.py:1092-1126
+//      wp   = wpos + 0                                   (:47 L.add)
+//      wsrc = (wp - eye) / SF_SRC_U  -> * invS           (:52)
+//      hz   = wp.y / SF_SRC_U        -> * invS
+//      rgb  = _sf_grad_fog_gated(..., base = 0)          (:1023)
+//      rgb  = _sf_cube_fog_gated(..., rgb)               (:1045, CUBE None)
+//      rgb  = rgb * fog_on   (fog_on = _e2(x, "sf_bu_fog_enabled"))
+//      a    = 1
+//    (fog helpers in common/sf_fog.glsl)
+//  * the call-site composite   stages/80_render_window.py:2963-2988
+//      gated by FAMILY and SFAM and PBR and mid_op is not None and
+//      args.sf_black_unlit and FAM_BLACK_UNLIT >= 0 (host decides);
+//      _sfwp = wpos (the opaque-class wpos_o in production);
+//      on    = MAT_FAM[mid_op] == FAM_BLACK_UNLIT  -- ALL pixels, no fg mask
+//      _sfrgb = alb.rgb*(1-on) + b_rgb*on ;  _sfa = alb.a*(1-on) + 1*on
+//      unlit_o = max(unlit_o or zeros, on)
+//    --sf-tools-vis is 0 in production: the sf_tools_vis overwrite
+//    (:2976-2978, 55_water.py:1151) is NOT ported; host must refuse if !=0.
+//
+// ORDER with sf_vertexlit_shade.comp: torch runs this block FIRST and then
+// the vertexlit block, which composites over THIS block's output but reads
+// the PRE-block `alb` as its albedo input -- see sf_vertexlit_shade.comp.
+//
+// Buffers (set 0):
+//   b0 wpos     float32 (B,H,W,3)  wpos_o (interpolated VS_VPOS, opaque)
+//   b1 eye      float32 (B,3)      eye[c0:c1]
+//   b2 mid      int32   (B,H,W)    mid_op = sub_mid[m_op][i_o]
+//   b3 mat_fam  int32   (M,)       MAT_FAM
+//   b4 ext2     float32 (M,NC)     MAT_EXT2
+//   b5 cols     int32   (1,)       [EXT2["sf_bu_fog_enabled"]]
+//   b6 fogcb    float32 (26,)      see common/sf_fog.glsl
+//   b7 alb      float32 (B,H,W,4)  IN/OUT
+//   b8 unlit    float32 (B,H,W)    IN/OUT (host zero-fills when torch's
+//                                  unlit_o is None -- production)
+// Push: npix = B*H*W, hw = H*W, ncol, fam_black_unlit,
+//       invS = float32(1)/float32(S), S = 0.0254 (00_imports.py:213).
+// Dispatch: ceil(npix/256) x 1 x 1.
+#include "common/sf_fog.glsl"
+#include "common/sample_u8.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WPos { float wpos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Mid { int mid[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MatFam { int mat_fam[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Ext2 { float ext2[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Cols { int cols[]; };
+layout(std430, set = 0, binding = 6) readonly buffer FogCB { float fogcb[]; };
+layout(std430, set = 0, binding = 7) buffer Alb { vec4 alb[]; };
+layout(std430, set = 0, binding = 8) buffer Unlit { float unlit[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint hw;
+    uint ncol;
+    int fam_black_unlit;
+    float invS;
+} pc;
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    uint b = p / pc.hw;
+    int m = mid[p];
+    float on = (mat_fam[m] == pc.fam_black_unlit) ? 1.0 : 0.0;
+
+    SfFogCB cb;
+    VKR_SF_FOG_LOAD(fogcb, cb)
+    vec3 wp = vec3(wpos[3u * p], wpos[3u * p + 1u], wpos[3u * p + 2u]);
+    vec3 e = vec3(eye[3u * b], eye[3u * b + 1u], eye[3u * b + 2u]);
+    precise vec3 wp0 = wp + vec3(0.0);                          // :47
+    precise vec3 wsrc = (wp0 - e) * pc.invS;                    // :52
+    precise float hz = wp0.y * pc.invS;
+    float f;
+    vec3 rgb = sf_grad_fog_gated(wsrc, hz, cb, vec3(0.0), f);
+    rgb = sf_cube_fog_gated(wsrc, hz, cb, rgb, f);
+    float fog_on = VKR_E2(ext2, cols, pc.ncol, m, 0);
+    precise vec3 b_rgb = rgb * fog_on;                          // :109-112
+
+    vec4 a = alb[p];
+    vec3 o_rgb = blend01_t(a.rgb, b_rgb, on);                   // :2980
+    float o_a = blend01_t(a.a, 1.0, on);                        // :2981
+    alb[p] = vec4(o_rgb, o_a);
+    unlit[p] = max(unlit[p], on);                               // :2982
+}

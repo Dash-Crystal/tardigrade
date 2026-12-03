@@ -1,0 +1,319 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// sf_vertexlit_shade.comp -- csgo_vertexlitgeneric (census-enabled class,
+// --sf-vertexlit ON because de_inferno carries 22656 faces of it).
+//
+// Ports, per pixel:
+//  * the call-site prologue  stages/80_render_window.py:2989-3035
+//      _nm  = nmap (the opaque surface's re-encoded reference normal page,
+//             cat[_nts*0.5+0.5, 1] -- production always has it)
+//      _t4  = tan4 (interpolated VS_VTAN)
+//      _amb = AMBIENT_GROUND + (AMBIENT_SKY - AMBIENT_GROUND)
+//             * (nrm.y.clamp(-1,1)*0.5 + 0.5)           (:3012-3015)
+//      _birr = indirect (baked 'lightmap' -> lm_atlas.comp's IRRMAP atlas)
+//              if present, else _amb                     (:3016-3026)
+//      _bvis = None (irr is None: no --lightmap)          (:3027)
+//      sun_shadow = vis = None (no --shadow), dyn_diffuse = alights = None
+//      _view = view_o
+//  * sf_vertexlit_shade      stages/58_vertexlit.py:32-281, with
+//      _sf_normal_aa :284-297 (one-texel BACKWARD differences of the
+//      normalised n_geo_o over the frame grid, 0 at w=0 / h=0) and
+//      _sf_lazarov_dfg :300-321.
+//    Static combo (SF_COMBO["vertexlit"], 05_part.py:949-973; production
+//    "static 531 dyn 4"): spec_direct, spec_indirect, detail, tint_mask
+//    ON, the rest OFF; fog is always True; additive OFF.  Arms ported:
+//    detail, tint_mask (both values), spec_indirect, spec_direct,
+//    translucent, alpha_test, fog (non-additive).  NOT ported:
+//    S_DECAL_TEXTURE (:158-164), S_SELF_ILLUM (:222-234), S_ADDITIVE_BLEND
+//    fog (:258-276), the `tan4 is None` frame (:79-80), --sf-tools-vis,
+//    D_OPAQUE_FADE (:3039-3044) -- HOST MUST REFUSE TO DISPATCH if
+//    SF_COMBO["vertexlit"] enables decal / self_illum / additive /
+//    opaque_fade, or sf_tools_vis != 0.
+//    CUBE is None (no --ibl-cube) -> env = ambient (:192); the dominant
+//    direction `d` (:186-187) then feeds nothing and is not evaluated.
+//  * the composite           stages/80_render_window.py:3045-3053
+//      on = MAT_FAM[mid_op] == FAM_VERTEXLIT (ALL pixels, no fg mask)
+//      _sfrgb = _sfrgb*(1-on) + v_rgb*on ; _sfa likewise ; unlit = max(.,on)
+//
+// ORDER: run AFTER sf_black_unlit_shade.comp.  torch feeds this function
+// the PRE-black_unlit `alb` (alb[..., :3] / alb[..., 3] at :3031-3032)
+// while compositing over the black_unlit result, so bind a snapshot of
+// `alb` taken before sf_black_unlit_shade as b8 `alb_src`.  Binding the
+// same buffer as b8 and b21 differs from torch only where a black_unlit
+// pixel's vertexlit result is non-finite (x*1 + NaN*0).
+//
+// Buffers (set 0):
+//   b0  uv       float32 (B,H,W,2)  uv_o
+//   b1  uv2      float32 (B,H,W,2)  uv2_o
+//   b2  mid      int32   (B,H,W)    mid_op
+//   b3  mat_fam  int32   (M,)       MAT_FAM
+//   b4  ext2     float32 (M,NC)     MAT_EXT2
+//   b5  cols     int32   (17,)      EXT2[k] for k in:
+//        0 sf_vl_ao_scale 1 sf_vl_has_ao 2 sf_vl_has_metal
+//        3 sf_vl_detail_to_full 4 sf_vl_detail_blend 5 sf_vl_detail
+//        6 sf_vl_has_detmask 7 sf_vl_has_tintmask 8 sf_vl_tintmask_bias
+//        9 sf_vl_tint_mask 10 sf_vl_reflectance 11 sf_vl_spec_indirect
+//        12 sf_vl_spec_direct 13 sf_vl_translucent 14 sf_vl_opacity_scale
+//        15 sf_vl_alpha_test 16 sf_vl_fog_enabled
+//   b6  ttab     int32   (5,M)      rows: T_SF_VLTINT, T_SF_VLAO,
+//                                   T_SF_VLMETAL, T_DETAIL, T_SF_VLDETMASK
+//   b7  famtex   uint32  (L,TF,TF)  FAMTEX uint8 (L,TF,TF,4) as RGBA words
+//   b8  alb_src  float32 (B,H,W,4)  `alb` before the SFAM block
+//   b9  nmap     float32 (B,H,W,4)
+//   b10 wpos     float32 (B,H,W,3)  _sfwp (= wpos_o)
+//   b11 eye      float32 (B,3)
+//   b12 n_geo    float32 (B,H,W,3)  n_geo_o (= _nrm(n_geo)), or nrm if None
+//   b13 tan4     float32 (B,H,W,4)
+//   b14 vcol     float32 (B,H,W,4)  vc_o
+//   b15 indirect float32 (B,H,W,3)  (flag bit 0; else _amb is used)
+//   b16 dirocc   float32 (B,H,W)    dirocc_o (flag bit 1; else ones)
+//   b17 ss88     float32 (B,H,W)    ss88_o   (flag bit 2; else none)
+//   b18 nrm      float32 (B,H,W,3)  the current `nrm` (only .y, for _amb)
+//   b19 view     float32 (B,H,W,3)  view_o
+//   b20 fogcb    float32 (26,)      common/sf_fog.glsl
+//   b21 alb      float32 (B,H,W,4)  IN/OUT (_sfrgb/_sfa)
+//   b22 unlit    float32 (B,H,W)    IN/OUT
+// Push (84 B): npix, hw, W, ncol, nmat, TF, fam_vertexlit,
+//   flags (bit0 has_indirect, bit1 has_dirocc, bit2 has_ss88,
+//          bit3 SC.detail, bit4 SC.tint_mask, bit5 SC.spec_indirect,
+//          bit6 SC.spec_direct, bit7 SC.translucent, bit8 SC.alpha_test),
+//   invS = float32(1)/float32(0.0254), sun_dir xyz, SUN_COLOR rgb,
+//   AMBIENT_GROUND rgb, AMBIENT_SKY rgb (both zero on de_inferno).
+// Dispatch: ceil(npix/256) x 1 x 1.  Bottom-up (pre-flip) layout.
+#include "common/sf_fog.glsl"
+#include "common/sample_u8.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer UV { vec2 uv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UV2 { vec2 uv2[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Mid { int mid[]; };
+layout(std430, set = 0, binding = 3) readonly buffer MatFam { int mat_fam[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Ext2 { float ext2[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Cols { int cols[]; };
+layout(std430, set = 0, binding = 6) readonly buffer TTab { int ttab[]; };
+layout(std430, set = 0, binding = 7) readonly buffer FamTex { uint famtex[]; };
+layout(std430, set = 0, binding = 8) readonly buffer AlbSrc { vec4 alb_src[]; };
+layout(std430, set = 0, binding = 9) readonly buffer NMap { vec4 nmap[]; };
+layout(std430, set = 0, binding = 10) readonly buffer WPos { float wpos[]; };
+layout(std430, set = 0, binding = 11) readonly buffer Eye { float eye[]; };
+layout(std430, set = 0, binding = 12) readonly buffer NGeo { float n_geo[]; };
+layout(std430, set = 0, binding = 13) readonly buffer Tan4 { vec4 tan4[]; };
+layout(std430, set = 0, binding = 14) readonly buffer VCol { vec4 vcol[]; };
+layout(std430, set = 0, binding = 15) readonly buffer Indirect { float indirect[]; };
+layout(std430, set = 0, binding = 16) readonly buffer Dirocc { float dirocc[]; };
+layout(std430, set = 0, binding = 17) readonly buffer SS88 { float ss88[]; };
+layout(std430, set = 0, binding = 18) readonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 19) readonly buffer View { float view[]; };
+layout(std430, set = 0, binding = 20) readonly buffer FogCB { float fogcb[]; };
+layout(std430, set = 0, binding = 21) buffer Alb { vec4 alb[]; };
+layout(std430, set = 0, binding = 22) buffer Unlit { float unlit[]; };
+
+layout(push_constant) uniform PC {
+    uint npix;
+    uint hw;
+    uint W;
+    uint ncol;
+    uint nmat;
+    int TF;
+    int fam_vertexlit;
+    uint flags;
+    float invS;
+    float sdx, sdy, sdz;
+    float scr, scg, scb;
+    float agr, agg, agb;
+    float asr, asg, asb;
+} pc;
+
+VKR_DEFINE_SAMPLE_U8(sample_fam, famtex, pc.TF)
+
+#define E2(j) VKR_E2(ext2, cols, pc.ncol, m, j)
+#define TT(row) ttab[uint(row) * pc.nmat + uint(m)]
+
+vec3 ld3(uint i, uint which) {
+    if (which == 0u) return vec3(n_geo[3u * i], n_geo[3u * i + 1u], n_geo[3u * i + 2u]);
+    if (which == 1u) return vec3(wpos[3u * i], wpos[3u * i + 1u], wpos[3u * i + 2u]);
+    if (which == 2u) return vec3(indirect[3u * i], indirect[3u * i + 1u], indirect[3u * i + 2u]);
+    if (which == 3u) return vec3(view[3u * i], view[3u * i + 1u], view[3u * i + 2u]);
+    return vec3(nrm[3u * i], nrm[3u * i + 1u], nrm[3u * i + 2u]);
+}
+
+// _sf_normal_aa (58_vertexlit.py:284-297) on n = _nrm(n_geo_o):
+//   dx[..., w, :] = n[w] - n[w-1] (w >= 1, else 0); dy likewise over h
+//   v = max((dx*dx).sum, (dy*dy).sum); v.clamp(0,1) ** 0.333000004291534423828125
+float sf_normal_aa(uint p, vec3 ng) {
+    uint q = p % pc.hw;
+    uint w = q % pc.W;
+    uint h = q / pc.W;
+    vec3 dx = vec3(0.0), dy = vec3(0.0);
+    if (w >= 1u) { precise vec3 t = ng - nrm_t(ld3(p - 1u, 0u)); dx = t; }
+    if (h >= 1u) { precise vec3 t = ng - nrm_t(ld3(p - pc.W, 0u)); dy = t; }
+    float v = max(dot3_t(dx, dx), dot3_t(dy, dy));
+    return pow_scalar_t(clamp(v, 0.0, 1.0), 0.333000004291534423828125);
+}
+
+// _sf_lazarov_dfg (58_vertexlit.py:300-321); python-float * tensor terms
+// are float32-constant multiplies, every op a separate eager kernel.
+vec3 sf_lazarov_dfg(float r, float ndv, vec3 f0) {
+    precise float rx = -1.0 * r + 1.0;
+    precise float ry = -0.0274999998509883880615234375 * r + 0.0425000004470348358154296875;
+    precise float rz = -0.572000026702880859375 * r + 1.03999996185302734375;
+    precise float rw = 0.02199999988079071044921875 * r - 0.039999999105930328369140625;
+    precise float ex = -9.27999973297119140625 * ndv;
+    float a = min(rx * rx, exp2(ex));                     // torch.exp2 -> exp2f
+    precise float a2 = a * rx + ry;
+    precise float A = -1.03999996185302734375 * a2 + rz;
+    precise float B = 1.03999996185302734375 * a2 + rw;
+    precise vec3 r3 = f0 * A + B;
+    return r3;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npix) return;
+    uint b = p / pc.hw;
+    int m = mid[p];
+    float on = (mat_fam[m] == pc.fam_vertexlit) ? 1.0 : 0.0;
+    bool f_ind = (pc.flags & 1u) != 0u, f_do = (pc.flags & 2u) != 0u;
+    bool f_ss = (pc.flags & 4u) != 0u;
+    bool sc_detail = (pc.flags & 8u) != 0u, sc_tint = (pc.flags & 16u) != 0u;
+    bool sc_si = (pc.flags & 32u) != 0u, sc_sd = (pc.flags & 64u) != 0u;
+    bool sc_tl = (pc.flags & 128u) != 0u, sc_at = (pc.flags & 256u) != 0u;
+
+    vec3 sun_dir = vec3(pc.sdx, pc.sdy, pc.sdz);
+    vec3 sun_col = vec3(pc.scr, pc.scg, pc.scb);
+    vec3 a_g = vec3(pc.agr, pc.agg, pc.agb);
+    vec3 a_s = vec3(pc.asr, pc.asg, pc.asb);
+    vec2 uvp = uv[p];
+    vec4 src = alb_src[p];
+    vec4 nm = nmap[p];
+    vec4 vc = vcol[p];
+    vec4 t4 = tan4[p];
+
+    // ---- call-site prologue (80_render_window.py:3012-3027) ----------
+    precise float upw = clamp(ld3(p, 4u).y, -1.0, 1.0) * 0.5 + 0.5;
+    precise vec3 amb = a_g + (a_s - a_g) * upw;
+    vec3 irr = f_ind ? ld3(p, 2u) : amb;
+
+    // ---- :47-56 material fetches ------------------------------------
+    float tm = sample_fam(uvp, TT(0)).x;                          // :47
+    float ao = sample_fam(uv2[p], TT(1)).x;                       // :48
+    float aos = E2(0);
+    precise float ao_s = min(1.0 + (2.0 * ao - 1.0) * aos, 1.0);   // :52
+    ao = (aos > 0.0) ? ao_s : ao;                                  // :53
+    float hao = E2(1);
+    precise float ao2 = ao * hao + (1.0 - hao);                    // :54
+    precise float metal = sample_fam(uvp, TT(2)).y * E2(2);        // :55-56
+
+    // ---- :64-66 two-channel normal decode ----------------------------
+    precise float nx = (nm.x + nm.y) - 1.00392162799835205078125;
+    precise float ny = nm.x - nm.y;
+    precise float nz = (1.0 - abs(nx)) - abs(ny);
+    vec3 n_ts = nrm_t(vec3(nx, ny, nz));
+
+    // ---- :71-78 tangent frame ------------------------------------------
+    vec3 ng = nrm_t(ld3(p, 0u));
+    float tsgn = (t4.w > 0.0) ? 1.0 : -1.0;
+    precise vec3 bit = cross_t(ng, t4.xyz) * tsgn;
+    precise vec3 nsum = (t4.xyz * n_ts.x + bit * (-n_ts.y)) + ng * n_ts.z;
+    vec3 n_sh = nrm_t(nsum);
+
+    // ---- :96-112 occlusion, sun ---------------------------------------
+    float dov = f_do ? dirocc[p] : 1.0;
+    float sh = 1.0;
+    if (f_ss) sh = min(sh, ss88[p]);                               // :101
+    precise float sunvis = sh * (1.0 - 0.0);                       // :104
+    float ndl = max(dot3_t(n_sh, sun_dir), 0.0);                   // :107
+    precise float litv = dot3_t(sun_dir, n_sh) * sunvis;
+    precise vec3 dterm = (ndl * sun_col) * sunvis;
+    precise vec3 diff = amb + ((litv > 0.0) ? dterm : vec3(0.0));  // :109
+
+    // ---- :129-155 albedo ----------------------------------------------
+    vec3 al = src.rgb;
+    if (sc_detail) {                                               // :132
+        vec3 det = sample_fam(uvp, TT(3)).rgb;
+        float dm = sample_fam(uvp, TT(4)).x;
+        precise float k = ((max(dm, E2(3)) * E2(4)) * E2(5)) * E2(6);
+        precise vec3 al2 = al * (1.0 + (det * 1.99215686321258544921875 - 1.0) * k);
+        al = al2;
+    }
+    if (sc_tint) {                                                 // :148
+        precise float k0 = clamp(tm * E2(7) + E2(8), 0.0, 1.0);
+        float f = E2(9);
+        precise float k = k0 * f + (1.0 - f);
+        precise vec3 al2 = al + (al * vc.rgb - al) * k;
+        al = al2;
+    } else {
+        precise vec3 al2 = al * vc.rgb;
+        al = al2;
+    }
+    precise vec3 dalb = al * (1.0 - metal);                        // :165
+    precise float doao = dov * ao2;
+    precise vec3 rgb = (diff + irr * doao) * dalb;                 // :166
+
+    vec3 vv = ld3(p, 3u);
+    float aa = (sc_si || sc_sd) ? sf_normal_aa(p, ng) : 0.0;
+    // ---- :176-199 S_SPECULAR_INDIRECT ---------------------------------
+    if (sc_si) {
+        precise float rough = 0.5 * max(nm.z, aa) + 0.5 * max(nm.z, aa);
+        precise vec3 f0 = E2(10) * (1.0 - metal) + al * metal;
+        float gate = E2(11);
+        float ndv = clamp(dot3_t(n_sh, vv), 0.0, 1.0);
+        vec3 env = amb;                                            // :192
+        precise vec3 tot = diff + irr;
+        precise vec3 s1 = nrm_t(tot + 0.001) * clamp(len3_t(tot), 0.0, 1.75);
+        precise vec3 env1 = env * s1;
+        precise vec3 env2 = env1 * (1.0 + nrm_t(irr + 0.001) * 0.5);
+        vec3 dfg = sf_lazarov_dfg(rough, ndv, f0);
+        precise vec3 r2 = rgb + ((env2 * dfg) * doao) * gate;
+        rgb = r2;
+    }
+    // ---- :208-219 S_SPECULAR_DIRECT -----------------------------------
+    if (sc_sd) {
+        float rough = max(nm.z, aa);
+        precise vec3 f0 = E2(10) * (1.0 - metal) + al * metal;
+        vec3 h = nrm_t(sun_dir + vv);
+        float ndh = max(dot3_t(n_sh, h), 0.0);
+        precise float a = max(rough * rough, 1e-3);
+        precise float q = (ndh * ndh) * (a * a - 1.0) + 1.0;
+        precise float den = q * q + 1e-6;
+        float dgg = div_rn(a, den);
+        precise float den2 = 4.0 * ndl + 2.0;
+        float qq = div_rn(dgg, den2);
+        precise vec3 spec = (((f0 * qq) * ndl) * sun_col) * sunvis;
+        precise vec3 r2 = rgb + spec * E2(12);
+        rgb = r2;
+    }
+
+    // ---- :237-249 alpha -----------------------------------------------
+    float a_out = vc.a;
+    if (sc_tl) {
+        float f = E2(13);
+        precise float t = a_out * (1.0 - f) + f * (vc.a * (src.a * E2(14)));
+        a_out = t;
+    }
+    if (sc_at) {
+        float f = E2(15);
+        precise float t = a_out * (1.0 - f) + f;
+        a_out = t;
+    }
+
+    // ---- :252-280 fog (SC fog True, additive off) ---------------------
+    SfFogCB cb;
+    VKR_SF_FOG_LOAD(fogcb, cb)
+    vec3 wp = ld3(p, 1u);
+    vec3 e = vec3(eye[3u * b], eye[3u * b + 1u], eye[3u * b + 2u]);
+    precise vec3 wsrc = (wp - e) * pc.invS;                        // :254
+    precise float hz = wp.y * pc.invS;
+    float fog_on = E2(16);
+    float fdum;
+    vec3 rgbf = sf_grad_fog_gated(wsrc, hz, cb, rgb, fdum);        // :278
+    rgbf = sf_cube_fog_gated(wsrc, hz, cb, rgbf, fdum);            // :279
+    precise vec3 v_rgb = rgb + (rgbf - rgb) * fog_on;              // :280
+    float v_a = clamp(a_out, 0.0, 1.0);                            // :281
+
+    // ---- composite (80_render_window.py:3045-3053) --------------------
+    vec4 cur = alb[p];
+    alb[p] = vec4(blend01_t(cur.rgb, v_rgb, on), blend01_t(cur.a, v_a, on));
+    unlit[p] = max(unlit[p], on);
+}
