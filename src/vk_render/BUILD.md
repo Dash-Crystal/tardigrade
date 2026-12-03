@@ -132,7 +132,9 @@ pipelines.
 - Allocations are padded to a multiple of 4 bytes. bool input is stored as uint8.
   float64 and int64 inputs raise TypeError, so cast them explicitly.
 - `rasterize(pos, tri, H, W)` accepts numpy arrays, torch tensors or `vkr.Buffer`s.
-  `pos` may be (V,4), which is treated as B=1. `snap=False` exists only for experiments.
+  `pos` may be (V,4), which is treated as B=1. `snap=False` (old hardware-depth path)
+  exists only for experiments. `ctx.raster_overflow()` returns the number of clipped
+  sub-triangles dropped for lack of buffer space (0 expected).
 
 ## nvdiffrast conventions (measured on nvdiffrast 0.4.0 + reading its source)
 All measured with `RasterizeCudaContext` (cudaraster). The source checkout used is
@@ -159,75 +161,99 @@ All measured with `RasterizeCudaContext` (cudaraster). The source checkout used 
   right (vertical edge) or above it in NDC (horizontal edge). In Vulkan framebuffer
   coordinates, where row 0 is NDC -1, this is exactly the top-left rule.
 
-## How `Context.rasterize` reproduces it
-1. **Graphics pass.** Dynamic rendering into a layered R32_UINT id image plus a
-   D32_SFLOAT depth image, one layer per frame (`gl_Layer = gl_InstanceIndex`, and one
-   `vkCmdDrawIndexed` with instanceCount = B). The vertex shader pulls from the pos
-   SSBO and snaps every in-frustum vertex to cudaraster's 1/16-px lattice. It maps GL
-   z to reversed depth `z' = (w-z)/2`, which gives the same clip volume as `|z| <= w`,
-   with near = 1 and better float precision for distant geometry. The depth test is
-   `GREATER_OR_EQUAL`, so on equal depth the later primitive wins, as in cudaraster.
-   No culling, no depth clamp, and a positive-height viewport (Vulkan row 0 is already
-   NDC y = -1, so no flip). The fragment shader (early tests) writes `gl_PrimitiveID+1`.
-2. **Copy** of the id image to an SSBO.
-3. **`raster_resolve.comp`** (`core/shaders/`) ports `RasterizeCudaFwdShaderKernel`
-   (`rasterize.cu:15-94`) line by line, so (u, v, z/w) use nvdiffrast's own formula
-   for the surviving triangle.
+## How `Context.rasterize` reproduces it (cudaraster-exact, default `snap=True`)
+Visibility is decided the way cudaraster decides it, not with hardware depth. Read from
+`csrc/common/cudaraster/impl/{TriangleSetup,FineRaster,Util}.inl` and from PTX of
+`RasterImpl_kernel.cu` compiled with the CUDA 13.3 nvcc that built ws-2's nvdiffrast
+(that is where nvcc's FMA contractions are read; see `shaders/common/cr_setup.glsl`).
+
+1. **Clear** a 64-bit key per pixel to all ones (`vkCmdFillBuffer`).
+2. **`core/shaders/raster_clip.comp`**, one thread per (frame, triangle):
+   - cudaraster's frustum cull (all three vertices outside one plane);
+   - triangles fully inside (`w >= max(|x|,|y|,|z|)` for all three, the strict fast-path
+     test) are left to step 3;
+   - the rest go through `clipTriangleWithFrustum` / `clipPolygonWithPlane` with the
+     same operation order and contractions (`div.rn` for `bc`, fma-chained plane values
+     and clip-vertex lerps), are fanned into sub-triangles, and each is snapped and
+     given its own depth plane. Records (snapped vertices, plane, parent key, frame) are
+     appended for an indirect draw. Capacity is `clamp(B*T, 64k, 4M)` records;
+     `ctx.raster_overflow()` reports drops (0 in every test).
+3. **Main draw** (`shaders/raster_cr.vert`), non-indexed, T*3 vertices x B instances.
+   Each invocation pulls its whole triangle and runs cudaraster's setup:
+   - snap: `rcp.rn(w)`, `(x * rcpW) * (W*8)`, round-to-nearest-even with saturation;
+   - the area-sign swap of vertices 1 and 2;
+   - `zvert = fma(z * zcoef, rcpW, 2^31)`;
+   - `setupPleq` in int64, giving the u32 plane `(zx, zy, zb)`.
+   The vertex is emitted at its snapped lattice position with w = 1, so the hardware
+   decides coverage on exactly cudaraster's 1/16-px lattice (top-left rule = cudaraster's
+   rule, see above). Zero-area and out-of-frustum triangles are emitted degenerate.
+4. **Sub-triangle draw** (`shaders/raster_cr_sub.vert`, `vkCmdDrawIndirect`).
+5. **Fragment** (`shaders/raster_cr.frag`, both draws, no attachments):
+   - evaluates `depth = zx*px + zy*py + zb` in wrapping u32 at the integer pixel
+     (`FineRaster.inl:348`);
+   - drops `depth > CR_DEPTH_MAX` (the cleared depth);
+   - does `atomicMin` on `key = depth << 32 | (0xFFFFFFFE - triIdx)`. Nearest wins, and on
+     equal depth the later triangle wins, as `executeROP` does.
+6. **`raster_resolve.comp`** (mode 1) decodes the winner from the key and ports
+   `RasterizeCudaFwdShaderKernel` (`rasterize.cu:15-94`) for (u, v, z/w).
+
+`snap=False` keeps the older hardware-depth path (D32 depth test, no snap) for
+experiments only.
 
 ## Measured parity (ws-2, GPU 0)
-**Real world**: de_inferno world pack (8,412,460 vertices, 8,415,971 triangles,
-vertices already in metres and in the renderer's y-up frame). The camera is
-`p0_ego.camera.json` rows 0..7, with view/proj built exactly as in
-`stages/06_part.py:1355-1394` (hfov 106.2602°, near 0.05, far 800, 960x540, B=8).
+**Real world**: de_inferno world pack (8,412,460 vertices, 8,415,971 triangles); camera
+`p0_ego.camera.json` rows 0..7, view/proj exactly as `stages/06_part.py:1355-1394`
+(hfov 106.2602°, near 0.05, far 800, 960x540, B=8).
 
-| metric | value |
-|---|---|
-| identical triangle id, covered px | **99.9544 %** (1892 of 4,147,200 px differ) |
-| coverage agreement | 4,147,199 / 4,147,200 (1 px: nvdiffrast leaves a hole, vkr covers it) |
-| max \|du\|,\|dv\| on equal-id px | **1.19e-07** |
-| \|dz\| on equal-id px | 99.999 % <= 1e-5 (typically 0-2e-7), max 9.0e-4 on 14 px |
-| nvdiffrast, 8 frames | 29.9 ms = **3.74 ms/frame** (wall clock, synchronised) |
-| vkr, 8 frames | raster 6.03 + resolve 0.034 ms = **0.76 ms/frame** (GPU timestamps) |
+| metric | cudaraster-exact (now) | before (hardware depth) |
+|---|---|---|
+| identical triangle id, covered px | **100 %** (0 of 4,147,199 differ) | 99.9544 % (1892 differ) |
+| coverage agreement | **exact** (0 mismatches) | 1 px |
+| whole output (u, v, z/w, id) | **bit-identical** (`np.array_equal`) | max \|duv\| 1.2e-7, max \|dz\| 9e-4 |
+| vkr, 8 frames | raster 4.31 + resolve 0.035 ms = **0.54 ms/frame** | 0.76 ms/frame |
+| nvdiffrast, 8 frames | 3.73 ms/frame (wall clock, synchronised) | |
 
-The snap matters. Without it (`snap=False`) the id match falls to 99.47 %
-(22,154 px differ).
+**Synthetic** (270x480, `test_raster_parity_*`, plus `val/adversarial.py`). All rows are
+now bit-identical to nvdiffrast, with 0 coverage mismatches and max |duv| = max |dz| = 0.
 
-**Where the 0.046 % residual comes from.** 1640 of the 1892 differing pixels are depth
-ties: the two candidate surfaces are within 1e-4 relative depth (median 5e-6), and
-nvdiffrast picks the larger id only 46 % of the time, which is coin-flip z-fighting.
-1565 of those 1640 involve triangles that cross the frustum. cudaraster clips such
-triangles into sub-triangles with their own fixed-point u32 depth planes; vkr
-interpolates the unclipped plane in float. On coplanar or near-coplanar duplicate
-surfaces the rounding noise of the two depth pipelines picks different winners. The
-remaining 252 pixels are edge pixels of frustum-crossing triangles. There, cudaraster
-snaps the clipped polygon's new vertices, while the hardware keeps the unsnapped
-out-of-frustum vertex and the line differs by <= 1/32 px. Fully in-frustum
-geometry matches bit for bit on coverage: 20,000 isolated sub-pixel triangles give
-identical ids with 0 coverage mismatches. Matching the residual exactly would mean
-emulating cudaraster's clipper and u32 depth planes per fragment (64-bit atomic
-visibility buffer). That is not done.
+| case | now | before |
+|---|---|---|
+| isolated sub-pixel tris in frustum (B=50) | 100 % | 100 % |
+| jittered grid mesh, B=2 | 100 % | 99.994 % |
+| 300 large interpenetrating tris in frustum | 100 % | 99.94 % |
+| 300 large tris, xy+z clipped | 100 % | 99.92 % |
+| 20k small interpenetrating tris, z clipped | 100 % | 99.21 % |
+| 200k sub-pixel tris, z clipped | 100 % | 96.4 % |
+| vertices behind camera (w < 0) | 100 % | 98.9 % |
+| coplanar reversed-winding pairs | 100 % | 48 % |
+| coplanar duplicates, all 6 vertex orders | 100 % | 18 % |
+| near-plane-heavy big tris (w in [-1, 3]) | 100 % | 99.64 % |
+| huge interpenetrating tris (20x screen) | 100 % | 99.95 % |
 
-The max |dz| of 9e-4 occurs on 14 sliver pixels where the barycentrics are clamped
-(the pixel lies outside the triangle in float arithmetic). There, z/w comes from
-catastrophically cancelling edge functions, and nvcc's FMA contraction differs from
-the Vulkan compiler's.
+**End to end** (`--backend vulkan --vk-check`, production argv, ticks 530-546;
+`tools/e2e_run.sh`):
 
-**Synthetic** (270x480, `test_raster_parity_*`; id match on covered px, max
-|du,dv|, max |dz| on equal ids):
+| window | gate | PSNR now | PSNR before | rast_o/k/b vs torch |
+|---|---|---|---|---|
+| ego | 8/8 | 98.3-103.1 | 62.8-69.4 | identical |
+| gow | 8/8 | 95.6-98.0 | 62.5-71.0 | identical |
+| sm64 | 8/8 | 95.1-100.5 | 61.2-70.0 | identical |
+| ac | 8/8 | 95.7-97.5 | 63.0-66.9 | identical |
+| surf_fam | **4/4** (f0 failed before) | 98.3-110.0 | 45.5-61.0 | identical |
 
-| case | id match | max\|duv\| | max\|dz\| |
-|---|---|---|---|
-| isolated sub-pixel tris in frustum (B=50) | **100 %**, 0 coverage diff | 1.2e-7 | 2e-7 |
-| jittered grid mesh, B=2 (shared edges) | 99.994 % | 1.2e-7 | 9e-8 |
-| 300 large interpenetrating tris in frustum | 99.94 % | 1.2e-7 | 2.4e-7 |
-| 300 large tris, xy+z clipped | 99.92 % | 1.2e-7 | 2.4e-7 |
-| 20k small interpenetrating tris, z clipped | 99.21 % | 1.2e-7 | 3e-7 |
-| 200k sub-pixel tris, z clipped | 96.4 % | 1.2e-7 | 2.4e-7 |
-| vertices behind camera (w < 0) | 98.9 % | 1.2e-7 | 1e-6 |
+The frames now differ by at most 1 code value (0 % of pixels over 4/255). What remains is
+torch's float64 promotion through `RIPPLE` (weather), documented in KERNELS.md.
 
-The random cases are adversarial: thousands of interpenetrating triangles at random
-depths, most of them crossing the near/far planes. Their mismatches are the same two
-mechanisms as the world residual (clipped-triangle depth planes, and unsnapped clip
-vertices). Coplanar duplicates with reversed winding match only about 68 %, because
-cudaraster swaps them back to an identical plane and lets the later one win, while
-the hardware sees different vertex order.
+**Speed**: p0_ego ticks 0..886, batch 24, video only:
+- 71 fps pure-render, 67 end to end (was 72 / 68). The run is host-bound.
+- GPU raster is 0.316 ms/frame for about 3.1 calls/frame (opaque, mask and blend
+  classes), down from 0.42 ms/frame. Resolve is 0.042 ms/frame.
+- The main draw re-runs triangle setup in each of a triangle's 3 vertex invocations
+  (non-indexed pulling). It is still cheaper than the old depth-attachment path.
+
+**`div_rn` special operands** (`shaders/common/fmath.glsl`): the FMA correction step
+turned `x/0` into NaN where CUDA's `div.rn` gives ±inf. On one zero-area blend pixel
+(ac view) torch saturated the infinite barycentric to 1 and vkr produced 0. `div_rn`
+now returns the plain quotient when the corrected one is NaN but the quotient is not.
+Every validation suite is unchanged: test_core 23, val_geom 9, val_light 4, val_surf 6,
+val_players 21, parity_tools 12, e2e 4, all passing.

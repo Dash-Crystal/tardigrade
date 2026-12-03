@@ -139,6 +139,9 @@ public:
                        uint32_t V, uint32_t T, uint32_t H, uint32_t W, Buffer& out,
                        uint32_t snap, const std::string& label);
     static void barrier_all(VkCommandBuffer c);
+    // one-time raster setup (pipelines, cudaraster counters); synchronous, so call it
+    // before recording (CmdList::rasterize does)
+    void prepare_raster(uint32_t snap);
     double ts_period_ns() const { return ts_period_ns_; }
     uint64_t ts_mask() const { return ts_mask_; }
     VkDescriptorSetLayout set_layout(uint32_t nbuf, VkShaderStageFlags stages);
@@ -152,6 +155,13 @@ private:
     void ensure_staging(size_t n);
     std::vector<uint32_t> read_spv(const std::string& file);
     void init_raster();
+    void init_cr();
+    void record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri, uint32_t B,
+                          uint32_t V, uint32_t T, uint32_t H, uint32_t W, Buffer& out,
+                          const std::string& label);
+    void record_resolve(VkCommandBuffer& c, TsSink& ts, Buffer& src, Buffer& pos, Buffer& tri,
+                        Buffer& out, uint32_t B, uint32_t V, uint32_t T, uint32_t H, uint32_t W,
+                        uint32_t mode);
     struct RasterTargets;
     RasterTargets& raster_targets(uint32_t B, uint32_t H, uint32_t W);
 
@@ -201,7 +211,19 @@ private:
     // driver alternates world (B,H,W), playermodel and CSM sizes inside one
     // command buffer, so targets must not be recycled mid-recording.
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::unique_ptr<RasterTargets>> rts_;
+
+    // cudaraster-exact path (snap = 1): u32 depth planes + 64-bit atomic keys
+    bool cr_ready_ = false;
+    VkPipelineLayout cr_layout_ = VK_NULL_HANDLE;
+    VkPipeline cr_pipe_ = VK_NULL_HANDLE, cr_sub_pipe_ = VK_NULL_HANDLE;
+    std::shared_ptr<Kernel> clip_;
+    std::shared_ptr<Buffer> cr_keys_, cr_args_, cr_sub_;
+    size_t cr_keys_px_ = 0;      // pixels the key buffer holds
+    uint32_t cr_sub_cap_ = 0;    // sub-triangle records the sub buffer holds
     void destroy_targets();
+public:
+    // Sub-triangles dropped because the clip buffer was full (reads back, flushes).
+    uint64_t raster_overflow();
 };
 
 // ---------------------------------------------------------------- CmdList

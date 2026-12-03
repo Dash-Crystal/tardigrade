@@ -300,6 +300,11 @@ Context::~Context() {
     kernels_.clear();
     if (raster_pipe_) vkDestroyPipeline(d, raster_pipe_, nullptr);
     if (raster_layout_) vkDestroyPipelineLayout(d, raster_layout_, nullptr);
+    clip_.reset();
+    cr_keys_.reset(); cr_args_.reset(); cr_sub_.reset();
+    if (cr_pipe_) vkDestroyPipeline(d, cr_pipe_, nullptr);
+    if (cr_sub_pipe_) vkDestroyPipeline(d, cr_sub_pipe_, nullptr);
+    if (cr_layout_) vkDestroyPipelineLayout(d, cr_layout_, nullptr);
     for (auto& [k, l] : set_layouts_) vkDestroyDescriptorSetLayout(d, l, nullptr);
     if (staging_) vmaDestroyBuffer(dev_->allocator, staging_, staging_alloc_);
     if (arena_) vmaDestroyBuffer(dev_->allocator, arena_, arena_alloc_);
@@ -691,6 +696,209 @@ void Context::init_raster() {
     raster_ready_ = true;
 }
 
+// resolve: per-pixel barycentrics / depth with nvdiffrast's exact formula.
+// mode 0: `src` = triangle-id image (hardware raster); mode 1: `src` = 64-bit keys.
+void Context::record_resolve(VkCommandBuffer& c, TsSink& ts, Buffer& src, Buffer& pos, Buffer& tri,
+                             Buffer& out, uint32_t B, uint32_t V, uint32_t T, uint32_t H,
+                             uint32_t W, uint32_t mode) {
+    Buffer* bs[4] = {&src, &pos, &tri, &out};
+    // identical float expressions to torch_rasterize.cpp: xs = 2/W, xo = 1/W - 1
+    struct { uint32_t B, H, W, V, T; float xs, xo, ys, yo; uint32_t mode; } pc{
+        B, H, W, V, T, 2.f / float(W), 1.f / float(W) - 1.f, 2.f / float(H), 1.f / float(H) - 1.f,
+        mode};
+    uint64_t npix = uint64_t(B) * H * W;
+    record_dispatch(c, ts, *resolve_, uint32_t((npix + 255) / 256), 1, 1, bs, 4, &pc, sizeof pc,
+                    "raster_resolve");
+}
+
+// ------------------------------------------------------------- cudaraster-exact raster
+// snap = 1. Visibility exactly as nvdiffrast's cudaraster decides it: per-triangle u32
+// depth planes from the snapped vertices (shaders/common/cr_setup.glsl), a 64-bit
+// atomicMin key per pixel (nearest wins, the later triangle wins exact ties), and
+// frustum-crossing triangles clipped and re-snapped into sub-triangles with their own
+// planes (core/shaders/raster_clip.comp). Hardware rasterization only supplies coverage,
+// on vertices that already lie on cudaraster's 1/16-px lattice.
+void Context::init_cr() {
+    if (cr_ready_) return;
+    init_raster();                    // resolve kernel
+    VkDevice d = dev_->device;
+    auto vs = read_spv(spv_dir_ + "/raster_cr.vert.spv");
+    auto vss = read_spv(spv_dir_ + "/raster_cr_sub.vert.spv");
+    auto fs = read_spv(spv_dir_ + "/raster_cr.frag.spv");
+    VkShaderModule mv, mvs, mf;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = vs.size() * 4; ci.pCode = vs.data();
+    VK_CHECK(vkCreateShaderModule(d, &ci, nullptr, &mv));
+    ci.codeSize = vss.size() * 4; ci.pCode = vss.data();
+    VK_CHECK(vkCreateShaderModule(d, &ci, nullptr, &mvs));
+    ci.codeSize = fs.size() * 4; ci.pCode = fs.data();
+    VK_CHECK(vkCreateShaderModule(d, &ci, nullptr, &mf));
+
+    VkShaderStageFlags st_vf = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayout sl = set_layout(4, st_vf);
+    VkPushConstantRange pr{st_vf, 0, 20};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.setLayoutCount = 1; li.pSetLayouts = &sl;
+    li.pushConstantRangeCount = 1; li.pPushConstantRanges = &pr;
+    VK_CHECK(vkCreatePipelineLayout(d, &li, nullptr, &cr_layout_));
+
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1; vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;            // nvdiffrast never culls
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.depthClampEnable = VK_FALSE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
+    VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};   // no attachments
+    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = mf; st[1].pName = "main";
+    VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gp.pNext = &rci;
+    gp.stageCount = 2; gp.pStages = st;
+    gp.pVertexInputState = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vp;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pDepthStencilState = &ds;
+    gp.pColorBlendState = &cb;
+    gp.pDynamicState = &dy;
+    gp.layout = cr_layout_;
+    st[0].module = mv;
+    VkResult r1 = vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &cr_pipe_);
+    st[0].module = mvs;
+    VkResult r2 = vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &cr_sub_pipe_);
+    vkDestroyShaderModule(d, mv, nullptr);
+    vkDestroyShaderModule(d, mvs, nullptr);
+    vkDestroyShaderModule(d, mf, nullptr);
+    VK_CHECK(r1);
+    VK_CHECK(r2);
+    clip_ = std::make_shared<Kernel>(dev_, "raster_clip", read_spv(spv_dir_ + "/raster_clip.comp.spv"));
+    cr_args_ = create_buffer(32);
+    uint32_t zero[8] = {};
+    upload(*cr_args_, zero, 32);      // word 4 = dropped sub-triangles, never reset
+    cr_ready_ = true;
+}
+
+void Context::prepare_raster(uint32_t snap) {
+    if (snap) init_cr(); else init_raster();
+}
+
+uint64_t Context::raster_overflow() {
+    if (!cr_args_) return 0;
+    uint32_t a[8] = {};
+    download(*cr_args_, a, 32);
+    return a[4];
+}
+
+// Records the cudaraster-exact raster into `c` (no submit, no allocation of the
+// output). The key / sub-triangle scratch is shared by every recording of this
+// Context; command buffers on the one queue execute in order with a full barrier
+// at each step, so sharing is safe; a buffer that must grow is replaced and the old
+// one kept alive by `ts` (it may still be referenced by commands recorded earlier).
+void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri,
+                               uint32_t B, uint32_t V, uint32_t T, uint32_t H, uint32_t W,
+                               Buffer& out, const std::string& label) {
+    // nvdiffrast splits viewports above CR_MAXVIEWPORT_SIZE into tiles with their own
+    // viewport adjust; only the single-tile case (xs = 1, xo = 0) is reproduced.
+    if (W > 8192 || H > 8192)
+        throw std::runtime_error("vkr: rasterize (snap) supports up to 8192x8192");
+    if (uint64_t(T) * 3 > 0xFFFFFFFFull) throw std::runtime_error("vkr: too many triangles");
+    if (uint64_t(B) * H * W >= (1ull << 31))
+        throw std::runtime_error("vkr: rasterize (snap) needs B*H*W < 2^31; split the batch");
+    init_cr();
+    size_t npix = size_t(B) * H * W;
+    if (!cr_keys_ || cr_keys_px_ < npix) {
+        if (cr_keys_) ts.keep(cr_keys_);
+        cr_keys_ = create_buffer(npix * 8);
+        cr_keys_px_ = npix;
+    }
+    // Sub-triangle capacity (<= 7 per clipped triangle); sized for the call, bounded.
+    uint64_t want = std::min<uint64_t>(std::max<uint64_t>(uint64_t(B) * T, 65536), 4u << 20);
+    if (!cr_sub_ || cr_sub_cap_ < want) {
+        if (cr_sub_) ts.keep(cr_sub_);
+        cr_sub_ = create_buffer(size_t(want) * 48);
+        cr_sub_cap_ = uint32_t(want);
+    }
+    auto keys = cr_keys_, args = cr_args_, sub = cr_sub_;
+    ts.keep(keys); ts.keep(args); ts.keep(sub);
+
+    barrier_all(c);
+    uint32_t q = ts.ts_begin(c);
+    vkCmdFillBuffer(c, keys->buf, 0, npix * 8, 0xFFFFFFFFu);
+    uint32_t init_args[4] = {0, 1, 0, 0};          // vertexCount, instanceCount, first, first
+    vkCmdUpdateBuffer(c, args->buf, 0, sizeof init_args, init_args);
+    barrier_all(c);
+
+    auto push_set = [&](VkPipelineBindPoint bp, VkPipelineLayout pl,
+                        std::initializer_list<Buffer*> bl) {
+        std::vector<VkDescriptorBufferInfo> infos;
+        infos.reserve(bl.size());
+        for (auto* b : bl) infos.push_back({b->buf, 0, VK_WHOLE_SIZE});
+        std::vector<VkWriteDescriptorSet> w(infos.size());
+        for (size_t k = 0; k < w.size(); k++) {
+            w[k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[k].dstBinding = uint32_t(k);
+            w[k].descriptorCount = 1;
+            w[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[k].pBufferInfo = &infos[k];
+        }
+        vkCmdPushDescriptorSetKHR(c, bp, pl, 0, (uint32_t)w.size(), w.data());
+    };
+
+    // clip pass: frustum-crossing triangles -> snapped sub-triangles with their own planes
+    auto [cpl, cpipe] = compute_pipeline(*clip_, 4);
+    uint64_t BT = uint64_t(B) * T;
+    if (BT > 0) {
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
+        push_set(VK_PIPELINE_BIND_POINT_COMPUTE, cpl, {&pos, &tri, args.get(), sub.get()});
+        struct { uint32_t B, V, T, W, H, cap; } pcc{B, V, T, W, H, cr_sub_cap_};
+        uint8_t pcb[kPushBytes] = {};
+        std::memcpy(pcb, &pcc, sizeof pcc);
+        vkCmdPushConstants(c, cpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcc, pcb);
+        vkCmdDispatch(c, uint32_t((BT + 63) / 64), 1, 1);
+    }
+    barrier_all(c);
+
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {W, H}};
+    ri.layerCount = 1;
+    vkCmdBeginRendering(c, &ri);
+    if (T > 0) {
+        VkViewport vpt{0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {W, H}};
+        vkCmdSetViewport(c, 0, 1, &vpt);
+        vkCmdSetScissor(c, 0, 1, &sc);
+        struct { uint32_t V, T, W, H, cap; } pc{V, T, W, H, cr_sub_cap_};
+        VkShaderStageFlags st_vf = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, cr_pipe_);
+        push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {&pos, &tri, keys.get(), sub.get()});
+        vkCmdPushConstants(c, cr_layout_, st_vf, 0, sizeof pc, &pc);
+        vkCmdDraw(c, T * 3, B, 0, 0);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, cr_sub_pipe_);
+        push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {&pos, &tri, keys.get(), sub.get()});
+        vkCmdPushConstants(c, cr_layout_, st_vf, 0, sizeof pc, &pc);
+        vkCmdDrawIndirect(c, args->buf, 0, 1, 16);
+    }
+    vkCmdEndRendering(c);
+    ts.ts_end(c, q, label.empty() ? std::string("raster") : label);
+
+    record_resolve(c, ts, *keys, pos, tri, out, B, V, T, H, W, 1u);
+}
+
 void Context::destroy_targets() {
     if (rts_.empty()) return;
     flush();
@@ -747,6 +955,8 @@ Context::RasterTargets& Context::raster_targets(uint32_t B, uint32_t H, uint32_t
     return ref;
 }
 
+// snap = 1: cudaraster-exact (record_raster_cr); snap = 0: the hardware raster
+// (unsnapped, depth-tested id image, experiments only).
 void Context::record_raster(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri, uint32_t B,
                             uint32_t V, uint32_t T, uint32_t H, uint32_t W, Buffer& out,
                             uint32_t snap, const std::string& label) {
@@ -755,8 +965,13 @@ void Context::record_raster(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer&
     if (out.nbytes < size_t(B) * H * W * 16) throw std::runtime_error("vkr: raster out buffer too small");
     if (pos.dev != dev_ || tri.dev != dev_ || out.dev != dev_)
         throw std::runtime_error("vkr: buffer belongs to another Context");
+    if (snap) {
+        record_raster_cr(c, ts, pos, tri, B, V, T, H, W, out, label);
+        return;
+    }
     init_raster();
     RasterTargets& rt = raster_targets(B, H, W);
+    ts.keep(rt.ids);
 
     barrier_all(c);
     uint32_t q = ts.ts_begin(c);
@@ -840,20 +1055,15 @@ void Context::record_raster(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer&
     vkCmdCopyImageToBuffer(c, rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rt.ids->buf, 1, &reg);
     ts.ts_end(c, q, label.empty() ? std::string("raster") : label);
 
-    // resolve: per-pixel barycentrics / depth with nvdiffrast's exact formula
-    Buffer* bs[4] = {rt.ids.get(), &pos, &tri, &out};
-    // identical float expressions to torch_rasterize.cpp: xs = 2/W, xo = 1/W - 1
-    struct { uint32_t B, H, W, V, T; float xs, xo, ys, yo; } pc{
-        B, H, W, V, T, 2.f / float(W), 1.f / float(W) - 1.f, 2.f / float(H), 1.f / float(H) - 1.f};
-    uint64_t npix = uint64_t(B) * H * W;
-    record_dispatch(c, ts, *resolve_, uint32_t((npix + 255) / 256), 1, 1, bs, 4, &pc, sizeof pc,
-                    "raster_resolve");
+    record_resolve(c, ts, *rt.ids, pos, tri, out, B, V, T, H, W, 0u);
 }
 
 std::shared_ptr<Buffer> Context::rasterize(const std::shared_ptr<Buffer>& pos,
                                            const std::shared_ptr<Buffer>& tri, uint32_t B,
                                            uint32_t V, uint32_t T, uint32_t H, uint32_t W,
                                            uint32_t snap) {
+    if (snap) init_cr();              // synchronous setup BEFORE recording starts
+    else init_raster();
     auto out = create_buffer(size_t(B) * H * W * 16);
     VkCommandBuffer c = cmd();
     record_raster(c, *this, *pos, *tri, B, V, T, H, W, *out, snap, "raster");
@@ -930,6 +1140,7 @@ void CmdList::dispatch(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz,
 void CmdList::rasterize(Buffer& pos, Buffer& tri, uint32_t B, uint32_t V, uint32_t T,
                         uint32_t H, uint32_t W, Buffer& out, uint32_t snap) {
     if (!recording_) throw std::runtime_error("vkr: CmdList::rasterize outside begin/submit");
+    ctx_.prepare_raster(snap);
     ctx_.record_raster(cb_, *this, pos, tri, B, V, T, H, W, out, snap, "raster");
 }
 
