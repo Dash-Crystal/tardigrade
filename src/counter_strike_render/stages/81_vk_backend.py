@@ -236,15 +236,19 @@ if args.backend == "vulkan":
     _vk_src = os.path.join(_SRC, "vk_render") if "_SRC" in globals() \
         else os.path.join(os.path.dirname(os.path.dirname(
             os.path.dirname(os.path.abspath(__file__)))), "vk_render")
+    # APPENDED, not inserted: the source tree holds a `vkr/` package without
+    # the compiled `_vkr`, and inserting it first shadowed the built package
+    # on PYTHONPATH (build/python), so `import vkr` found the source copy.
     if _vk_src not in sys.path:
-        sys.path.insert(0, _vk_src)
+        sys.path.append(_vk_src)
     try:
         import vkr                                            # noqa: E402
     except ImportError as _e:
         raise SystemExit(
             f"REFUSED: --backend vulkan needs the `vkr` module, and "
             f"`import vkr` failed ({_e}). Build it as described in "
-            f"src/vk_render/BUILD.md (searched {_vk_src}).")
+            f"src/vk_render/BUILD.md and put its build/python first on "
+            f"PYTHONPATH (searched {_vk_src} last).")
     __import__("passes_light").register(VK_PASSES, globals())  # lighting passes
     __import__("passes_players").register(VK_PASSES, globals())  # playermodels
     __import__("passes_geom").register(VK_PASSES, globals())  # raster..blend, sky..b3
