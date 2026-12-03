@@ -160,7 +160,9 @@ static void pass_playermodels(Renderer& R, St& st) {
     Push shade;
     shade.f(sd[0]).f(sd[1]).f(sd[2]).f(0.0).f(sc[0]).f(sc[1]).f(sc[2]).f(0.0)
         .f(sa[0]).f(sa[1]).f(sa[2]).f(0.0).f(lo[0]).f(lo[1]).f(lo[2]).f(vinv)
-        .u(N).i(a.ai("shader_quality", 0)).u(has_vol ? 1 : 0).i(vd).i(vh).i(vw);
+        .u(N).i(a.ai("shader_quality", 0)).u(has_vol ? 1 : 0).i(vd).i(vh).i(vw)
+        .u(1);   // has_atten: the world's sun shadow at each player pixel (FIXES.md #6)
+    Tensor atten = R.scratch("pm.atten", {Bn, H, W});
     std::vector<Tensor> counts;
     Tensor zcur = zin;
     const CallInfo& call = a.calls.at(st.call);
@@ -187,8 +189,12 @@ static void pass_playermodels(Renderer& R, St& st) {
                viewp, cnt},
               Push().u(N).u(uint64_t(H) * W).u(V).u(m.nv).u(m.ntri1).u(ns).u(m.uvc));
         zcur = zbuf;
+        // same lookup as the world (csm_shadow_into); no cascades -> atten = 1
+        csm_shadow_into(R, wposp, eye, H, W, N, atten);
         R.run("vm_gt_shade", groups(N),
-              {matpix, uvp, nrmp, tanp, viewp, wposp, m.pages, m.ptab, vol, acc_rgb, acc_a}, shade);
+              {matpix, uvp, nrmp, tanp, viewp, wposp, m.pages, m.ptab, vol, acc_rgb, acc_a, atten},
+              shade);
+        R.rec("pm_csm_" + std::string(a.m["players"]["bundles"][dr.bundle]["name"]), atten, true);
         counts.push_back(cnt);
         std::string name = a.m["players"]["bundles"][dr.bundle]["name"];
         R.rec("pm_cnt_" + name, cnt, true);

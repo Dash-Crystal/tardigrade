@@ -115,7 +115,7 @@ visibly "breathe": CS2's idle motion is in ADDITIVE layers, which this renderer
 refuses (no read of the base pose they apply to). Genuinely animated stationary
 loops (e.g. the 5 s hostage idles) now play instead of freezing.
 
-### 4c. Sun shadow on players — NOT applied: the world CSM is built from the wrong side
+### 4c. Sun shadow on players — applied in #6 (was NOT applied: the world CSM was built from the wrong side)
 Implemented (`vm_gt_shade(..., atten=...)` + `gt_csm_shadow` at player
 positions), measured, and backed out. Every player pixel read **0.000**. Probe
 at the player positions, offset along the sun direction:
@@ -242,3 +242,52 @@ sentinel).
   (14 GB) and `aov/dust2_crates/` (12 GB), 8 frames each; bundles
   `bundles/dust2_tower`, `bundles/dust2_crates` (re-export the latter after the
   phase-6 exporter fix).
+
+## 6. Cascade shadow camera sat on the side opposite the sun (and 4c, player sun shadow)
+**What was wrong.** `gt_build_csm` (`stages/50_lighting_csm.py`) used `+sun_dir`
+(the vector TO the sun) as the light view's depth axis and put the camera at
+`center - z*radius`, i.e. on the far side. nvdiffrast keeps the SMALLEST z, so
+the atlas held the surface FARTHEST from the sun, and `ref <= stored` lit only
+what lay beneath it. The reference agrees with the fix: the read cascade
+matrices' depth axis lands on the sun direction at dot = -1
+(`passes/lighting.py` `cascade_project`).
+**Evidence** (torch setup + `gt_csm_shadow` probes, de_inferno, `--content-root`):
+
+| probe | before | after |
+|---|---|---|
+| 40 m above the world (must be lit) | 60% lit, 39% dark | **100% lit** |
+| 2 m below the world (must be dark under geometry) | **100% lit** | 54% lit / 44% dark (rest is outside the map's footprint) |
+| upward sun-facing surfaces +5 cm | 1.3% lit, 89% dark | 24% lit, 56% dark |
+
+**Changed.** Depth axis `z = -sun_dir` (one line); every Vulkan / C++ path takes
+`GT_CSM` + the depth atlas from torch (or the bundle), so the world follows by
+construction (parity below). Players and held weapons now take the world's
+`gt_csm_shadow` as `vm_gt_shade`'s sun attenuation (torch `75_playermodel.py`;
+`vm_gt_shade.comp` binding 11 + `has_atten`, push 92 -> 96 B; `passes_players`
+via `passes_light.k_gt_csm_shadow`; native via the shared `csm_shadow_into`).
+The screen-space shadow is not applied to players (its target is world depth).
+**Visual effect.** Small in these frames: 0.9–1.3% of pixels change by > 2/255.
+Players in the sunlit courtyard read 91–98% lit (ego t 0.911 mean, gow 0.980,
+sm64 0.978); held weapons 1.000. Images: `scratchpad/csm/img/cmp3_gow_f00004.png`,
+`cmp3_sm64_f00004.png` (before/after), `viz_before_gow.png` / `viz_after_gow.png`
+(frame | csm | baked_occ.x | ss_shadow).
+**Why the world barely changes — reported, NOT fixed (needs a decision).**
+`sun_atten = sun_shadow * (1 - baked_occ.x)` and `baked_occ.x`
+(direct_light_shadows) reads ~1 almost everywhere (only 4.2% of gow pixels < 0.01,
+sunlit and shaded areas alike), so the world's sun direct term is ~0 on 99.5% of
+pixels with either CSM (`sun_atten` mean 0.003 before, 0.004 after); the frames are
+lit by the baked lightmap. Either the occlusion channel's meaning is inverted or the
+page decode is wrong; settling it changes world lighting everywhere.
+**Also open.** (a) Front- vs back-face casting (`--cullmode-12`, "UNDETERMINED by
+the shipped data") — the default `2-front` shows shadow acne stripes on the ground
+in the CSM term; `1-front` removes them but shadows the whole courtyard. A
+brute-force sun raycast against all 8.4 M world triangles disagrees with both on
+~30–40% of pixels (it finds geometry 1–2 m above street level along this sun
+direction), so the cull choice is not settled here. (b) The CSM term is
+invisible in world frames until (above) is resolved.
+**Parity after #6 + decoded Inferno table (`_prodw3`).** `--vk-check` with the
+full `--content-root`: ego/gow/sm64/ac 8/8 PASS each, minimum PSNR 92.65 / 97.26
+/ 100.51 / 98.29 dB, max |d| <= 3, lod/culling equal; surf_fam 4/4 bit-identical.
+Suites: core 23, parity 12, geom 9, light 4, surf 6, players 21, weapons 16,
+export 6 (+2 skip), native 2 (+1 skip), e2e 4, repo 146 + 1 known failure
+(`test_aov_sites_are_gated`, fixed on the phase-6 branch).

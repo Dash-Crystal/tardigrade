@@ -197,7 +197,7 @@ def vol_buffer(ctx, vol):
 # --------------------------------------------------------------------------
 def gpu_players(ctx, *, mvp, eye, world, zfc, draws, H, W, sun, quality,
                 vol=None, vol_lo=None, vol_inv=None, flash=None,
-                capture=None):
+                capture=None, csm=None):
     """Run the GPU side of the pass.
 
     mvp (B,4,4), eye (B,3); world (B,Ho,Wo,3) uint8 frame; zfc (B,H,W) world
@@ -206,6 +206,9 @@ def gpu_players(ctx, *, mvp, eye, world, zfc, draws, H, W, sun, quality,
     SUN_AMBIENT); flash = (B,) whiteout alphas or None.
     Returns (out_buf uint8 (B,Ho,Wo,3), [counts (B,nslots) per draw]).
     `capture`, if a dict, receives per-draw intermediates (numpy) by AOV name.
+    `csm`, if given, is `csm(wposp_buf, eye_buf, B, H, W) -> (B,H,W) Buffer`:
+    the world's gt_csm_shadow at each player pixel, used as vm_gt_shade's sun
+    attenuation exactly as 75_playermodel.py does (FIXES.md #6); None = 1.
     """
     mvp = _np(mvp, np.float32).reshape(-1, 4, 4)
     B = mvp.shape[0]
@@ -251,8 +254,9 @@ def gpu_players(ctx, *, mvp, eye, world, zfc, draws, H, W, sun, quality,
     shade_push = (struct.pack("<4f", *sd, 0.0) + struct.pack("<4f", *sc, 0.0)
                   + struct.pack("<4f", *sa, 0.0)
                   + struct.pack("<4f", *lo, vinv)
-                  + struct.pack("<IiIiii", N, int(quality), int(has_vol),
-                                vd, vh, vw))
+                  + struct.pack("<IiIiiiI", N, int(quality), int(has_vol),
+                                vd, vh, vw, int(csm is not None)))
+    no_atten = _scratch(ctx, "pm_no_atten", (1,), "float32")
     if capture is not None:
         # isolated-check mode: draw by draw, downloading in between
         return _gpu_players_capture(ctx, locals())
@@ -270,9 +274,11 @@ def gpu_players(ctx, *, mvp, eye, world, zfc, draws, H, W, sun, quality,
                   push=struct.pack("<7I", N, H * W, V, mesh.nv, mesh.ntri1,
                                    nslots, mesh.uvc))
             zcur = zbuf
+            atten = (csm(wposp, b_eye, B, H, W) if csm is not None
+                     else no_atten)
             k_shade(groups=(g,), buffers=[matpix, uvp, nrmp, tanp, viewp,
                                           wposp, mesh.b_pages, mesh.b_ptab,
-                                          b_vol, acc_rgb, acc_a],
+                                          b_vol, acc_rgb, acc_a, atten],
                     push=shade_push)
     counts = [u[-1].numpy().astype(np.int64) for u in up]
     any_pm = int(sum(int(c.sum()) for c in counts) > 0)
@@ -285,6 +291,32 @@ def gpu_players(ctx, *, mvp, eye, world, zfc, draws, H, W, sun, quality,
                             resize, np.float32(H) / np.float32(Ho),
                             np.float32(W) / np.float32(Wo)))
     return out, counts
+
+
+_CSM_ENV = {}
+
+
+def _csm_fn(ns, ctx):
+    """The world's gt_csm_shadow (passes_light.k_gt_csm_shadow, the kernel
+    the world pass validates) bound to this ctx; None when the lighting path
+    has no cascades, which reads as atten = 1 like torch's gt_csm_shadow."""
+    import passes_light as _pl
+    env = _CSM_ENV.get(id(ctx))
+    if env is None or env.ctx is not ctx:
+        env = _pl.LightEnv(ctx, ns)
+        _CSM_ENV.clear()
+        _CSM_ENV[id(ctx)] = env
+    mats, _ext = _pl.csm_mats(env)
+    if mats is None:
+        return None
+    # resident before any batch: an upload inside ctx.batch() is a recorded
+    # copy, but keep the one-time pages out of the per-call path
+    env.buf("csm_mats", lambda: mats)
+    env.buf("GT_CSM_DEPTH", lambda: env.gnp("GT_CSM_DEPTH").astype(np.float32))
+
+    def csm(wpos, eye, B, H, W):
+        return _pl.k_gt_csm_shadow(env, wpos, eye, B, H, W)
+    return csm
 
 
 def _gpu_players_capture(ctx, L):
@@ -318,11 +350,16 @@ def _gpu_players_capture(ctx, L):
         for nm in ("uvp", "wposp", "nrmp", "tanp"):
             cap[f"pm_{nm}_{tag}"] = L[nm].numpy()
         cap[f"pm_view_{tag}"] = L["viewp"].numpy()
+        if L["csm"] is not None:
+            atten = L["csm"](L["wposp"], L["b_eye"], B, H, W)
+            cap[f"pm_csm_{tag}"] = atten.numpy()
+        else:
+            atten = L["no_atten"]
         L["k_shade"](groups=(L["g"],),
                      buffers=[L["matpix"], L["uvp"], L["nrmp"], L["tanp"],
                               L["viewp"], L["wposp"], mesh.b_pages,
                               mesh.b_ptab, L["b_vol"], L["acc_rgb"],
-                              L["acc_a"]],
+                              L["acc_a"], atten],
                      push=L["shade_push"])
         cap[f"pm_acc_rgb_{tag}"] = L["acc_rgb"].numpy()
         cap[f"pm_acc_a_{tag}"] = L["acc_a"].numpy()
@@ -395,7 +432,8 @@ def playermodels(st):
         draws=[d[1:] for d in draws_g], H=H, W=W, sun=sun,
         quality=args.shader_quality, vol=VOL,
         vol_lo=ns.get("VOL_LO"), vol_inv=ns.get("VOL_INV"),
-        flash=fa if any(a > 0.0 for a in fa) else None)
+        flash=fa if any(a > 0.0 for a in fa) else None,
+        csm=_csm_fn(ns, ctx))
     if draws is not None:
         _report(ns, draws_g, counts, per_frame, ticks, sels, wsels, B, b0, H,
                 W, out)

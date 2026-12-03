@@ -301,10 +301,8 @@ static void gt_baked(Renderer& R, St& st) {
 static void gt_baked_probe(Renderer&, St&) {}   // no-op marker (gt_baked runs it)
 
 // ------------------------------------------------------------------ gt_csm_shadow
-static void gt_csm_shadow(Renderer& R, St& st) {
-    if (!R.B.truthy("gt_lighting")) return;
-    dims(st);
-    uint64_t N = npx(st);
+bool csm_shadow_into(Renderer& R, const Tensor& wpos, const Tensor& eye, int H, int W,
+                     uint64_t N, const Tensor& out) {
     std::vector<float> mats;
     std::vector<double> ext;
     json gc = R.B.g("GT_CSM");          // [(mat (4,4), ext), ...]
@@ -315,11 +313,9 @@ static void gt_csm_shadow(Renderer& R, St& st) {
             fl(e.at(0));
             ext.push_back(e.at(1).get<double>());
         }
-    Tensor out = R.scratch("light.csm", d3(st));
     if (ext.empty()) {
         R.cl->fill(*out.buf, 0x3F800000u, 0, out.nbytes());
-        put(R, st, "csm", out);
-        return;
+        return false;
     }
     int C = (int)ext.size();
     Tensor depth = R.stat("GT_CSM_DEPTH");
@@ -338,10 +334,20 @@ static void gt_csm_shadow(Renderer& R, St& st) {
     for (int i = 0; i < 4; i++) p.f(e4[i]);
     p.f(pw[0]).f(pw[1]).f(pw[2]).f(0.0).f(fade[0]).f(fade[1]).f(a.af("gt_csm_bias", 0)).f(sx)
         .f(df[0]).f(df[1]).f(0.0).f(0.0)
-        .u(N).u(uint64_t(st.H) * st.W).i(C).i(res).i(a.ai("shader_quality", 0))
+        .u(N).u(uint64_t(H) * W).i(C).i(res).i(a.ai("shader_quality", 0))
         .i(a.truthy("gt_pcf_early_out") ? 1 : 0).i(1);
     Tensor mb = R.stat_host("csm_mats", {C, 4, 4}, DType::F32, mats.data(), mats.size() * 4);
-    R.run("gt_csm_shadow", groups(N), {st.need("wpos", "gt_csm_shadow"), st.need("eye", "gt_csm_shadow"), mb, depth, out}, p);
+    R.run("gt_csm_shadow", groups(N), {wpos, eye, mb, depth, out}, p);
+    return true;
+}
+
+static void gt_csm_shadow(Renderer& R, St& st) {
+    if (!R.B.truthy("gt_lighting")) return;
+    dims(st);
+    uint64_t N = npx(st);
+    Tensor out = R.scratch("light.csm", d3(st));
+    csm_shadow_into(R, st.need("wpos", "gt_csm_shadow"), st.need("eye", "gt_csm_shadow"),
+                    st.H, st.W, N, out);
     put(R, st, "csm", out);
 }
 

@@ -10,7 +10,8 @@
 //   _octa_normal         stages/68_legs.py:77 -> passes/weapon.py:149
 //   tangent_frame_normal passes/weapon.py:188
 //   gt_direct            stages/50_lighting_csm.py:593 (common/ggx.glsl),
-//                        atten = 1 (NO shadowing), l = sun_dir,
+//                        atten = the world's gt_csm_shadow at the pixel
+//                        (b11, when has_atten; FIXES.md #6) else 1, l = sun_dir,
 //                        light_rgb = SUN_COLOR
 //   sample_volume        stages/04_part.py:30 (grid_sample trilinear,
 //                        align_corners=True, padding border)
@@ -37,9 +38,10 @@
 //   b8  vol     float32 (3,D,Hv,Wv)  VOL[0] (ignored unless has_vol)
 //   b9  acc_rgb float32 (N,3)    out where matpix >= 0
 //   b10 acc_a   float32 (N)      out where matpix >= 0 (alpha = 1)
-// Push (92 B): sun_dir, sun_color, sun_ambient (vec4 each, xyz used),
+//   b11 atten   float32 (N)      sun attenuation (gt_csm_shadow), read when has_atten
+// Push (96 B): sun_dir, sun_color, sun_ambient (vec4 each, xyz used),
 //   vol_lo (xyz = VOL_LO, w = VOL_INV), n, quality (args.shader_quality),
-//   has_vol, vol_d, vol_h, vol_w (VOL.shape[2:5]).
+//   has_vol, vol_d, vol_h, vol_w (VOL.shape[2:5]), has_atten.
 // Dispatch: ceil(N / 256) x 1 x 1.
 #include "common/pm_vec.glsl"
 #include "common/color.glsl"
@@ -57,6 +59,7 @@ layout(std430, set = 0, binding = 7) readonly buffer Ptab { int ptab[]; };
 layout(std430, set = 0, binding = 8) readonly buffer Vol { float vol[]; };
 layout(std430, set = 0, binding = 9) writeonly buffer AccRgb { float acc_rgb[]; };
 layout(std430, set = 0, binding = 10) writeonly buffer AccA { float acc_a[]; };
+layout(std430, set = 0, binding = 11) readonly buffer Atten { float attenb[]; };
 
 layout(push_constant) uniform PC {
     vec4 sun_dir;
@@ -69,6 +72,7 @@ layout(push_constant) uniform PC {
     int vol_d;
     int vol_h;
     int vol_w;
+    uint has_atten;
 } pc;
 
 const float OCTA_BIAS = 1.00392162799835205078125;   // passes/weapon.py:140
@@ -195,7 +199,8 @@ void main() {
     precise vec3 f0 = 0.04 * im + clamp(C, 0.0, 1.0) * metal;
     vec3 diff, spec;
     gt_direct_t(pc.quality, Wn, pc.sun_dir.xyz, ld3(i, 2), f0, rough,
-                pc.sun_color.xyz, 1.0, pc.sun_ambient.xyz, diff, spec);
+                pc.sun_color.xyz, pc.has_atten != 0u ? attenb[i] : 1.0,
+                pc.sun_ambient.xyz, diff, spec);
     precise vec3 ind = vec3(0.0);
     if (pc.has_vol != 0u) ind = sample_volume(ld3(i, 3)) * ao;
     precise vec3 dalb = C * im;

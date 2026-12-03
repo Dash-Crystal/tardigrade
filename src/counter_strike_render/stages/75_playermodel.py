@@ -183,13 +183,21 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
         ntri1 = tri1.shape[0]
         tri_i = (rast[..., 3].long() - 1).clamp(min=0)
         matpix = mat_of_tri[tri_i % ntri1]
+        # THE WORLD'S SUN SHADOW at each player pixel: the same cascades,
+        # PCF and distance fade the world reads (gt_csm_shadow), now that
+        # the cascade camera sits on the sun's side (FIXES.md #6). The
+        # screen-space shadow is not applied -- its target is the world's
+        # depth, which does not contain the player.
+        pm_sun = gt_csm_shadow(wposp, eye, args.shader_quality)
+        if AOV_ON:
+            _aov(f"pm_csm_{team}", pm_sun, geo=True, scope=None)
         for mi in range(len(b["materials"])):
             mk = keep & (matpix == mi)
             if not bool(mk.any()):
                 continue
             rgb, a, _k = vm_gt_shade(uvp, nrmp, tanp, view, mk,
                                      tex=pm_pages(team, mi), wpos=wposp,
-                                     albedo_srgb=True)
+                                     albedo_srgb=True, atten=pm_sun)
             if AOV_ON:
                 for _sl, _pg in pm_pages(team, mi).items():
                     _aov(f"pm_page_{team}_{mi}_{_sl}", _pg, geo=True,
@@ -292,13 +300,18 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
         wmat = wb["mat_of_tri"].to(device)
         wntri1 = wtri1.shape[0]
         wmatpix = wmat[(wrast[..., 3].long() - 1).clamp(min=0) % wntri1]
+        # the held weapon takes the same world sun shadow as its carrier
+        wsun = gt_csm_shadow(wwpos, eye, args.shader_quality)
+        if AOV_ON:
+            _aov(f"pm_csm_w_{wname}", wsun, geo=True, scope=None)
         for mi in range(len(wb["materials"])):
             mk = wkeep & (wmatpix == mi)
             if not bool(mk.any()):
                 continue
             rgb, a, _k = vm_gt_shade(wuvp, wnrmp, wtanp, wview, mk,
                                      tex=pm_weapon_pages(wname, mi),
-                                     wpos=wwpos, albedo_srgb=True)
+                                     wpos=wwpos, albedo_srgb=True,
+                                     atten=wsun)
             if AOV_ON:
                 for _sl, _pg in pm_weapon_pages(wname, mi).items():
                     _aov(f"pm_page_w_{wname}_{mi}_{_sl}", _pg, geo=True,

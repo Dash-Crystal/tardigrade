@@ -199,6 +199,7 @@ Line numbers are 75_playermodel.py of this commit.
 | pm_uvp/wposp/nrmp/tanp/view_<team> | (B,H,W,4/3) | f32 | interpolated attributes and unit view vector | 75:203 |
 | pm_acc_rgb/acc_a_<team> | (B,H,W,3)/(B,H,W) | f32 | shaded layer after this team's materials | 75:203 |
 | pm_cnt_<team> | (B,nslots) | i32 | kept px per (frame, slot) (the per-entity px of the PLAYERMODELS line) | 75:222 |
+| pm_csm_<team>, pm_csm_w_<weapon> | (B,H,W) | f32 | `gt_csm_shadow(wposp, eye, q)`: the sun attenuation passed to vm_gt_shade (FIXES.md #6) | 75:190, 75:304 |
 | pm_acc_rgb, pm_acc_a, pm_zbuf | | f32 | final layer and depth (after weapons) | 75:319 |
 | pm_vol, pm_vol_lo, pm_vol_inv | (1,3,D,H,W), (3,), () | f32 | `VOL` irradiance volume sample_volume reads | 75:323 |
 | pm_out_u8 | (B,Ho,Wo,3) | u8 | composite output (== pre_blur_u8 without flash) | 75:360 |
