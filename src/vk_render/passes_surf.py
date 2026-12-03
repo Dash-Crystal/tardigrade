@@ -80,7 +80,12 @@ VERTEXLIT_COLS = ("sf_vl_ao_scale", "sf_vl_has_ao", "sf_vl_has_metal",
                   "sf_vl_reflectance", "sf_vl_spec_indirect",
                   "sf_vl_spec_direct", "sf_vl_translucent",
                   "sf_vl_opacity_scale", "sf_vl_alpha_test",
-                  "sf_vl_fog_enabled")
+                  "sf_vl_fog_enabled",
+                  # S_DECAL_TEXTURE / S_SELF_ILLUM (ported for de_dust2)
+                  "sf_vl_decal_mode", "sf_vl_has_decal", "sf_vl_decal",
+                  "sf_vl_si_scroll_u", "sf_vl_si_scroll_v", "sf_vl_si_tint_r",
+                  "sf_vl_si_tint_g", "sf_vl_si_tint_b", "sf_vl_has_selfillum",
+                  "sf_vl_self_illum", "sf_vl_si_albedo")
 BLACK_UNLIT_COLS = ("sf_bu_fog_enabled",)
 
 
@@ -368,7 +373,7 @@ def _refuse_sf(env, fam):
         raise SystemExit("REFUSED: vk families do not port --sf-tools-vis")
     if fam == "vertexlit":
         c = sf_combo(env).get("vertexlit", {})
-        bad = [k for k in ("decal", "self_illum", "additive", "opaque_fade") if c.get(k)]
+        bad = [k for k in ("additive", "opaque_fade") if c.get(k)]
         if bad:
             raise SystemExit(f"REFUSED: sf_vertexlit_shade does not port {bad}")
 
@@ -484,7 +489,8 @@ def k_sf_black_unlit(env, wpos, eye, mid, alb, unlit, B, H, W):
 
 
 def k_sf_vertexlit(env, uv, uv2, mid, alb_src, nmap, wpos, eye, n_geo, tan4,
-                   vc, indirect, dirocc, ss88, nrm, view, alb, unlit, B, H, W):
+                   vc, indirect, dirocc, ss88, nrm, view, alb, unlit, B, H, W,
+                   tsec=None):
     ctx = env.ctx
     _refuse_sf(env, "vertexlit")
     N = B * H * W
@@ -495,25 +501,30 @@ def k_sf_vertexlit(env, uv, uv2, mid, alb_src, nmap, wpos, eye, n_geo, tan4,
              | (ss88 is not None) * 4 | bool(c.get("detail")) * 8
              | bool(c.get("tint_mask")) * 16 | bool(c.get("spec_indirect")) * 32
              | bool(c.get("spec_direct")) * 64 | bool(c.get("translucent")) * 128
-             | bool(c.get("alpha_test")) * 256)
+             | bool(c.get("alpha_test")) * 256
+             | bool(c.get("decal") and env.g("T_DECAL") is not None) * 512
+             | bool(c.get("self_illum")) * 1024)
+    # torch's `_sft` = float(tsec[c0]) (80_render_window.py:3167): ONE
+    # python float per chunk, the chunk's first frame; 0.0 without tsec.
+    sft = 0.0 if tsec is None else float(np.asarray(_np(tsec), np.float32).reshape(-1)[0])
     d = env.dummy()
     env.K("sf_vertexlit_shade")(_groups(N), [
         _f(ctx, uv), _f(ctx, uv2), _i32(ctx, mid), matfam_buf(env), ext2_buf(env),
         cols_buf(env, VERTEXLIT_COLS),
         ttab_buf(env, ("T_SF_VLTINT", "T_SF_VLAO", "T_SF_VLMETAL", "T_DETAIL",
-                       "T_SF_VLDETMASK")),
+                       "T_SF_VLDETMASK", "T_DECAL", "T_SF_VLSELFILLUM")),
         famtex_buf(env), _f(ctx, alb_src), _f(ctx, nmap), _f(ctx, wpos),
         _f(ctx, eye), _f(ctx, n_geo), _f(ctx, tan4), _f(ctx, vc),
         _f(ctx, indirect) if indirect is not None else d,
         _f(ctx, dirocc) if dirocc is not None else d,
         _f(ctx, ss88) if ss88 is not None else d,
         _f(ctx, nrm), _f(ctx, view), fog_cb(env), alb, unlit],
-        struct.pack("<6IiIf12f", N, H * W, W, ncol(env), nmat(env),
+        struct.pack("<6IiIf13f", N, H * W, W, ncol(env), nmat(env),
                     tf_edge(env), fam_id(env, "FAM_VERTEXLIT", "csgo_vertexlitgeneric.vfx"),
                     flags, inv_s(env), *_v3(env.g("sun_dir")),
                     *_v3(env.g("SUN_COLOR")),
                     *_v3(env.g("AMBIENT_GROUND", np.zeros(3))),
-                    *_v3(env.g("AMBIENT_SKY", np.zeros(3)))))
+                    *_v3(env.g("AMBIENT_SKY", np.zeros(3))), _f32(sft)))
 
 
 def k_interpolate(env, rast, attr, tri, C):
@@ -672,7 +683,7 @@ class _Passes:
                            _get(st, "vc_o", who), st.get("indirect"),
                            st.get("dirocc"), st.get("ss_shadow"),
                            _get(st, "nrm", who), _get(st, "view", who),
-                           alb, unlit, B, H, W)
+                           alb, unlit, B, H, W, tsec=st.get("tsec"))
             ran = True
         if ran:
             _put(st, "alb", alb)
