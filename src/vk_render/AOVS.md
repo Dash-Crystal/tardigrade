@@ -213,6 +213,17 @@ written by `wt-players/pmdump.sh`). Their `pre_blur_u8` equals
 differs in 1 channel of 1 px by 1 code (torch run-to-run nondeterminism),
 `post_blur_u8` equal in all four.
 
+### Weapon draws (gated, 75_playermodel.py weapon loop)
+Same names as the team draw with the team key replaced by `w_<weapon>` (bundle
+basename): before the depth test `pm_posw_w_<w>`, `pm_nrmw_w_<w>`,
+`pm_tanw_w_<w>` (B,V,3) f32, `pm_tri_w_<w>` (T,3) i32, `pm_clip_w_<w>` (B,V,4),
+`pm_rast_w_<w>` (B,H,W,4), `pm_zin_w_<w>` (B,H,W) = zbuf after every team,
+`pm_nslots_w_<w>`; after shading `pm_keep_w_<w>` (wkeep), `pm_matpix_w_<w>`
+(over all pixels), `pm_uvp_w_<w>`, `pm_wposp_w_<w>`, `pm_nrmp_w_<w>`,
+`pm_tanp_w_<w>`, `pm_view_w_<w>`, `pm_acc_rgb_w_<w>` / `pm_acc_a_w_<w>` (the
+accumulators after this weapon), and `pm_page_w_<w>_<mi>_<slot>` per drawn
+material (from `pm_weapon_pages`). Consumed by tests/test_val_weapons.py.
+
 ## globals.npz
 Scalars/arrays read by the passes; arrays over 512 MiB would be stored as
 `shape:NAME` only (none are today).

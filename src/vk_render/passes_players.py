@@ -32,7 +32,8 @@ State-dict contract (`fn(st)`, stages/81_vk_backend.py):
        st["aov"]["pre_blur_u8"] (numpy) when AOV capture is on.
 
 Weapons: drawn through the same mesh path (a rigid mesh on the `wpn` socket,
-75_playermodel.py:202-291). UNVALIDATED -- ws-2 has no weapon bundles.
+75_playermodel.py:202-291). Validated against torch on the *_prodw dumps
+(tests/test_val_weapons.py; REFERENCE_DUMPS.md): weapon pixels within 1 code.
 Viewmodel: not ported; `--viewmodel` is refused (production does not pass it).
 """
 from __future__ import annotations
@@ -506,7 +507,7 @@ def _cpu_side(ns, ctx, B, b0):
             [ns["pm_pages"](team, mi) for mi in range(len(b["materials"]))]))
         draws.append(("team", mesh, nslots, posw, nrmw, tanw))
         sels[team] = sel
-    # ---- weapons: UNVALIDATED (no weapon bundles on ws-2) ----------------
+    # ---- weapons (validated: tests/test_val_weapons.py) --------------------
     for wname in sorted({e.get("_weapon") for f in per_frame for e in f
                          if e.get("_weapon")}):
         wsel = [[(j, e) for j, e in enumerate(f) if e.get("_weapon") == wname]
@@ -564,7 +565,7 @@ def _report(ns, draws, counts, per_frame, ticks, sels, wsels, B, b0, H, W,
                 ns["PM_WEAPON_NOTE"].append(1)
                 print(f"PLAYERMODEL WEAPON TIER: {mesh.key[1]!r} is attached "
                       f"RIGIDLY to the rig's posed `wpn` socket (vulkan "
-                      f"backend: UNVALIDATED path).", flush=True)
+                      f"backend).", flush=True)
     PEC, AD = ns["PM_EVENT_COUNT"], ns["ANIM_DRIVEN"]
     if PEC:
         AD["playermodel"] = ",".join(

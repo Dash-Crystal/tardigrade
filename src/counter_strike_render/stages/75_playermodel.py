@@ -267,6 +267,13 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
         whom = torch.cat([wposw, torch.ones_like(wposw[..., :1])], dim=-1)
         wclip = torch.einsum("bij,bnj->bni", mvp.float(), whom).contiguous()
         wrast, _wdb = dr.rasterize(ctx, wclip, wtri, (H, W))
+        if AOV_ON:
+            # weapon meshes, same names as the team draws with `w_<name>`
+            for _an, _av in (("posw", wposw), ("nrmw", wnrmw),
+                             ("tanw", wtanw), ("tri", wtri), ("clip", wclip),
+                             ("rast", wrast), ("zin", zbuf)):
+                _aov(f"pm_{_an}_w_{wname}", _av, geo=True, scope=None)
+            _aov(f"pm_nslots_w_{wname}", wslots, geo=True, scope=None)
         wcov = wrast[..., 3] > 0
         if not bool(wcov.any()):
             continue
@@ -291,8 +298,19 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
             rgb, a, _k = vm_gt_shade(wuvp, wnrmp, wtanp, wview, mk,
                                      tex=pm_weapon_pages(wname, mi),
                                      wpos=wwpos)
+            if AOV_ON:
+                for _sl, _pg in pm_weapon_pages(wname, mi).items():
+                    _aov(f"pm_page_w_{wname}_{mi}_{_sl}", _pg, geo=True,
+                         scope=None)
             acc_rgb = torch.where(mk.unsqueeze(-1), rgb, acc_rgb)
             acc_a = torch.where(mk, a, acc_a)
+        if AOV_ON:
+            for _an, _av in (("keep", wkeep), ("matpix", wmatpix),
+                             ("uvp", wuvp), ("wposp", wwpos),
+                             ("nrmp", wnrmp), ("tanp", wtanp),
+                             ("view", wview), ("acc_rgb", acc_rgb),
+                             ("acc_a", acc_a)):
+                _aov(f"pm_{_an}_w_{wname}", _av, geo=True, scope=None)
         zbuf = torch.where(wkeep, wzfc, zbuf)
         PM_WEAPON_PX[0] += int(wkeep.sum())
         wslot = (wrast[..., 3].long() - 1).clamp(min=0) // wntri1

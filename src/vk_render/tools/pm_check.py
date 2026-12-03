@@ -18,6 +18,7 @@ Vulkan frames against that production dump's `pre_blur_u8`.
 """
 import argparse
 import os
+import re
 import sys
 import time
 
@@ -34,6 +35,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pm-check-out", required=True)
     ap.add_argument("--pm-check-ref", default=None)
+    ap.add_argument("--pm-check-weapons", action="store_true",
+                    help="also report per-entity weapon pixel counts (torch vs vulkan) and parity on the weapon-pixel mask (a second vulkan pass with the weapon draws removed)")
     a, rest = ap.parse_known_args()
     if rest and rest[0] == "--":
         rest = rest[1:]
@@ -55,7 +58,8 @@ def main():
     ctx = vkr.Context(int(os.environ.get("VKR_DEVICE", "0")))
     print(f"PMCHECK vkr device {ctx.device_name} uuid {ctx.device_uuid}",
           flush=True)
-    rec = {"vk": [], "torch": [], "world": [], "f0": [], "ms": [], "wall": []}
+    rec = {"vk": [], "torch": [], "world": [], "f0": [], "ms": [], "wall": [],
+           "nowpn": [], "wpn_equal": [], "wpn_tokens": []}
 
     def install():
         torch = ns["torch"]
@@ -65,12 +69,32 @@ def main():
         pp.register({}, ns, share_script=True)
         orig = ns["playermodel_pass"]
 
+        def _wpn_tokens(lines):
+            """[(frame_line_idx, weapon, px)] from PLAYERMODELS lines."""
+            out = []
+            for k, ln in enumerate(l for l in lines if "PLAYERMODELS f" in l):
+                for m in re.finditer(r"wpn=([A-Za-z0-9_-]+) (\d+)px", ln):
+                    out.append((k, m.group(1), int(m.group(2))))
+            return out
+
         def playermodel_pass(mvp, eye, world_rgb, world_zfc):
-            ref = orig(mvp, eye, world_rgb, world_zfc)
+            fp0 = ns["frame_print"]
+            tlines = []
+
+            def _tee(*x, **k):
+                tlines.append(" ".join(str(s) for s in x))
+                return fp0(*x, **k)
+            ns["frame_print"] = _tee
+            try:
+                ref = orig(mvp, eye, world_rgb, world_zfc)
+            finally:
+                ns["frame_print"] = fp0
             st = {"ctx": ctx, "mvp": mvp, "eye": eye, "tsec": None,
                   "post_encode_u8": world_rgb, "zfc": world_zfc, "aov": {}}
             fp, vr = ns["frame_print"], ns["_vm_frame_report"]
-            ns["frame_print"] = lambda *x, **k: None
+            vlines = []
+            ns["frame_print"] = lambda *x, **k: vlines.append(
+                " ".join(str(s) for s in x))
             ns["_vm_frame_report"] = lambda *x, **k: None
             try:
                 torch.cuda.synchronize()
@@ -80,6 +104,27 @@ def main():
                 got = st["pre_blur_u8"].numpy()
                 wall = time.perf_counter() - t0
                 ms = sum(sum(v) for v in ctx.timings(reset=True).values())
+                nowpn = None
+                n_first = len(vlines)     # the real pass's report lines only
+                if a.pm_check_weapons and not ns["WARMING_UP"][0]:
+                    # Weapon mask: the same pass with the weapon draws
+                    # removed. Pixels that change are where a weapon won the
+                    # depth test (the shared scripter memo keeps the CPU
+                    # choices identical on the second call).
+                    cpu0 = pp._cpu_side
+
+                    def _no_weapons(*x, **k):
+                        draws, *rest = cpu0(*x, **k)
+                        return ([d for d in draws if d[0] != "weapon"],
+                                *rest)
+                    pp._cpu_side = _no_weapons
+                    try:
+                        st2 = dict(st, aov={})
+                        pp.playermodels(st2)
+                        nowpn = st2["pre_blur_u8"].numpy()
+                    finally:
+                        pp._cpu_side = cpu0
+                    ctx.timings(reset=True)
             finally:
                 ns["frame_print"], ns["_vm_frame_report"] = fp, vr
             if not ns["WARMING_UP"][0]:
@@ -90,6 +135,26 @@ def main():
                 for i in range(B):
                     m = player_metrics(r[i], got[i], w[i])
                     print(f"PMCHECK f{b0 + i:06d} vk-vs-torch {m}", flush=True)
+                if a.pm_check_weapons:
+                    tw, vw = _wpn_tokens(tlines), _wpn_tokens(vlines[:n_first])
+                    print(f"PMCHECK batch f{b0:06d} weapon px per entity "
+                          f"torch={[(n, p) for _k, n, p in tw]} "
+                          f"vk={[(n, p) for _k, n, p in vw]} "
+                          f"equal={tw == vw}", flush=True)
+                    rec["wpn_equal"].append(tw == vw)
+                    rec["wpn_tokens"].append((tw, vw))
+                if nowpn is not None:
+                    rec["nowpn"].append(nowpn)
+                    for i in range(B):
+                        wm = (got[i] != nowpn[i]).any(-1)
+                        d = np.abs(r[i].astype(np.int16)
+                                   - got[i].astype(np.int16)).max(-1)
+                        n = int(wm.sum())
+                        print(f"PMCHECK f{b0 + i:06d} weapon-mask px {n} "
+                              f"max|d| {int(d[wm].max()) if n else 0} "
+                              f"exact {float((d[wm] == 0).mean()) if n else 1.0:.5f} "
+                              f">4 {float((d[wm] > 4).mean()) if n else 0.0:.5f}",
+                              flush=True)
                 rec["vk"].append(got)
                 rec["torch"].append(r)
                 rec["world"].append(w)
@@ -118,7 +183,20 @@ def main():
     vk = np.concatenate(rec["vk"])
     tr = np.concatenate(rec["torch"])
     wd = np.concatenate(rec["world"])
-    np.savez(a.pm_check_out, vk=vk, torch=tr, world=wd,
+    extra = ({"nowpn": np.concatenate(rec["nowpn"])} if rec["nowpn"] else {})
+    if rec["wpn_equal"]:
+        print(f"PMCHECK weapon px per entity equal in "
+              f"{sum(rec['wpn_equal'])}/{len(rec['wpn_equal'])} batches")
+    if rec["nowpn"]:
+        nw = extra["nowpn"]
+        wm = (vk != nw).any(-1)
+        d = np.abs(tr.astype(np.int16) - vk.astype(np.int16)).max(-1)
+        n = int(wm.sum())
+        print(f"PMCHECK all frames weapon-mask px {n} max|d| "
+              f"{int(d[wm].max()) if n else 0} exact "
+              f"{float((d[wm] == 0).mean()) if n else 1.0:.5f} >4 "
+              f"{float((d[wm] > 4).mean()) if n else 0.0:.5f}")
+    np.savez(a.pm_check_out, vk=vk, torch=tr, world=wd, **extra,
              f0=np.array(rec["f0"]), ms=np.array(rec["ms"]),
              wall=np.array(rec["wall"]))
     print(f"PMCHECK all frames vk-vs-torch: {player_metrics(tr, vk, wd)}")

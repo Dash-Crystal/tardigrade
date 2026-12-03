@@ -173,3 +173,50 @@ newly-wired module reach: msaa=518400 gbuffer=0 ...
 - Without `--lod-per-frame` (older `out/*.log`) it reports `gbuffer=13478400`.
 - This would also hit production, which uses `--lod-per-frame` with batch 24.
 - No refusals and no crashes: every run ended with `RC=0`.
+
+## Production dumps WITH weapons (`*_prodw`)
+
+Made after `content/weapons/` and `content/vm/` were built from the local CS2
+install (packtools/WEAPON_CONTENT.md). These supersede the `*_prod` dumps for
+anything involving players: production's real `--content-root` resolves all ten
+families, so weapons are drawn.
+
+| dump (`ws-2:~/tardigrade-render/aov/`) | size | frames / ticks |
+|---|---|---|
+| `inferno_p0_ego_prodw/`  | 13 GiB | 8 frames, ticks 530–544 |
+| `inferno_p0_gow_prodw/`  | 14 GiB | 8 frames, ticks 530–544 |
+| `inferno_p0_sm64_prodw/` | 14 GiB | 8 frames, ticks 530–544 |
+| `inferno_p0_ac_prodw/`   | 14 GiB | 8 frames, ticks 530–544 |
+
+Each holds `chunk0000..0003.npz` (2 frames each), `globals.npz`,
+`csm_build.npz`, `png/`, `out.mp4`, `run.log`, `argv.txt`. Made with
+`src/vk_render/tools/prodw_dump.sh <view>` (torch backend, GPU 1):
+
+```
+gpu_render.py --content-root ~/tardigrade-render/content --map de_inferno \
+  --lod-weld derived --lod-per-frame --playermodels inputs/playermodels.json \
+  --playermodel-weapon-map inputs/weapon_map.json --batch 2 --preset 3 \
+  --preset-accept-gaps --camera-json inputs/p0_<v>.camera.json \
+  --tick-begin 530 --tick-end 546 --fps 32 --width 960 --height 540 \
+  --png-dir <dump>/png --out <dump>/out.mp4 --aov-dump <dump> --aov-frames 0:8
+```
+
+Remaining deviations from production: single camera instead of the 10-agent
+session (so no HUD in the AOVs), `--batch 2` instead of 24. No explicit-path
+substitution any more.
+
+Verified: `post_blur_u8` equals the PNGs on every frame. Weapon arrays use the
+team names with `w_<weapon>` (AOVS.md, "Playermodel pass"): `pm_{posw,nrmw,tanw,
+tri,clip,rast,zin,nslots,keep,matpix,uvp,wposp,nrmp,tanp,view,acc_rgb,acc_a}_w_<w>`
+and `pm_page_w_<w>_<mi>_<slot>`. Weapons drawn in the window: `c4`, `glock18`,
+`usp_silencer`. Weapon pixels over the 8 frames: ego 3,047, gow 27,097, sm64
+43,569, ac 19,660.
+
+Vulkan parity on these windows (vkr raster cudaraster-exact, da076aa):
+- `--backend vulkan --vk-check`, full production argv: 8/8 frames pass per view,
+  PSNR 95–103 dB, 0% px > 4/255, max |d| 1 code, lod/culling EQUAL.
+- `tests/test_val_weapons.py` (isolated per weapon draw): clip bit-exact, raster
+  ids and barycentrics identical, resolve keep/material identical (attributes
+  ≤ 1 ulp, as for team draws), vm_gt_shade max |d| ≤ 3.6e-6, alpha exact; whole
+  GPU side: weapon pixels 99.97–100% exact, max |d| 1 code, per-slot weapon
+  pixel counts equal to torch's per-entity counts.
