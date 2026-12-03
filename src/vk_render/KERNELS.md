@@ -1136,3 +1136,90 @@ per run.
 The whole lighting chain through VK_PASSES takes 0.77 ms per 2 frames,
 about 0.39 ms per frame. One-time costs: irr_mip_downsample 0.8 ms, CSM
 raster 1.9 ms.
+
+## Wave 2 parity: geometry half (raster → albedo → classes, sky → b3)
+
+Branch `vk-val-geom`. Harness: `tests/test_val_geom.py` (GPU tests that
+skip without a dump or vkr); pass wiring: `passes_geom.py`. Fixtures:
+`aov/inferno_p0_ego_geom/` (2 frames, ticks 530-532, made with the capture
+sites of AOVS.md "Geometry, wave 2") and the four `aov/inferno_p0_*_prod/`
+dumps (lod-per-frame + players). The prod dumps lack the per-face tables,
+so on them only raster, interpolate and the output tail are checked.
+Each kernel is fed the torch tensors it receives in torch.
+
+| kernel | before (wave 1) | after | fix |
+|---|---|---|---|
+| raster_resolve (u,v,z/w on equal id) | 25% elems ≠, max 2.6e-4 | **0** (prod: 4 of 50M, blend slivers) | IEEE `div_rn` for `1/x` and `z/w`; the 3-term fma order of interpolate |
+| raster triangle id | 0.024-0.05% opaque, 0.1-0.24% mask/blend px | unchanged | core residual (BUILD.md: clipped-triangle depth ties); excluded from the per-kernel checks below |
+| interpolate | 16% elems 1 ulp | **0** | nvcc contracts `b0*a0+b1*a1+b2*a2` as `fma(b2,a2,fma(b0,a0,b1*a1))` (read in nvdiffrast interpolate.cu, then measured) |
+| sample_textures / shade_albedo (opaque, blend) | 0 | 0 | — |
+| opaque_init (new glue) | — | 0 (fg, depth, i_o, mid_o, fam_pix, own_o) | — |
+| mask_class (alb, nrm, depth, fg, fam_pix, own_o) | 0 | 0 | — |
+| sf_effects_shade rgb / alpha | 0 / 44% px, up to 20 ulp | **0 / 0** | `powf_t` = transcribed CUDA powf; correctly rounded sqrt and normalize; size-3 reduce order (x0+x2)+x1 |
+| shade_blend | 0 | 0 | — |
+| frag_depth → zfc | — | 0 | — |
+| sky_pass | 4.6% elems ≠ (rel 7.7e-5); prod frame 1: every px | **0** (geom dump + all 16 prod chunks) | einsum order, norm order, CR sqrt; the batch-of-one GEMM path; the lod-per-frame camera (below) |
+| flip_rows (new) | — | exact copy | — |
+| hdr_store | 180 of 3.1M elems | 188 of 3.1M (prod: 2947 of 49.8M = 0.006%), all at exact float32 ties, ±1 fp16 ulp | not fixable in float32: torch quantises a FLOAT64 value (below) |
+| tone_encode `encoded` / u8 | 41% elems 1-9 ulp / 0 | **0 / 0** | an exact table over the 15361 halves in [0,1], built in float64 |
+| b3_blur | 0 | 0 | — |
+
+With the Vulkan raster instead of the torch one, every per-pixel output of
+raster → albedo → mask → blend is still bit-exact on the pixels whose
+triangle ids agree in all three classes (800 px = 0.077% excluded).
+
+**Findings that matter outside this half.**
+1. **torch's tail is float64.** From weather (`wet_f0`) on, `alb`,
+   `rough`, `linear`, every lighting term, `composed`, `scene_rgb`, `hdr`
+   and `encoded` are torch.float64 in the reference run (found with an
+   instrumented run; the AOV dump silently casts them to float32). So
+   `encoded = f32(pow64(hdr, 1/2.2))` and the u8 frame is
+   `trunc(pow64 * 255)` in double. tone_encode reproduces this with the
+   LUT (`passes_geom.tone_lut()`, checked by
+   `test_tone_lut_matches_torch_float64`). hdr_store cannot: at an exact
+   float32 tie between two halves, the float64 value picks the side.
+2. **Size-3 reductions depend on layout.** A contiguous (…,3) `.sum(-1)`
+   or `.norm(-1)` accumulates (x0 + x2) + x1. A channels-planar input (the
+   B ≥ 2 einsum output in sky_pass) accumulates (x0 + x1) + x2.
+3. **einsum("bij,hwj->bhwi") in sky_pass.** Batch 1 goes to cuBLAS: a
+   sequential fma chain with a contiguous output. Batch ≥ 2 gives plain
+   products summed left to right, with a planar output. `push.gemm`
+   selects between them.
+4. **lod-per-frame sky camera (a torch bug, reproduced).** render_window
+   sets `SKY_MVP = mvp` for the whole batch (80:17), and `_post_chain`
+   takes `SKY_MVP[:B]` with B = 1 per inner chunk. Every frame of a batch
+   therefore draws frame 0's sky. This only stays invisible while the
+   camera barely moves. pass_sky_pass reproduces it when
+   `args.lod_per_frame` is set.
+5. **CUDA powf is not correctly rounded** (6% of results are 1 ulp off),
+   so a correctly rounded pow does not match torch. The libdevice sequence
+   transcribed from the nvcc PTX does: 0 of 16M differ (`test_powf.comp`).
+   It was merged with the lighting wave's identical `powf_cuda`.
+6. csgo_simple (`simple_dispatch`) edits `alb` on 0.015% of opaque px,
+   ulp-level, between `alb_shade` and `alb_opaque`. That is the surface
+   pass, not shade_albedo.
+
+**Unvalidated:**
+- water_fancy_shade: draws in no dump.
+- sf_black_unlit and sf_vertexlit (the SFAM block): draw in no dump, and
+  passes_geom does not wire them.
+- The hdr_store tie residual will only go away if the composite is float64.
+
+### GPU time, RTX 5090, 960x540, ms per frame (B = 2, divided by 2)
+| kernel | ms |
+|---|---|
+| raster (3 classes: 590k + 212k + 2k tris) | 0.42 |
+| raster_resolve (3 calls) | 0.021 |
+| interpolate (9 calls: uv×3, uv2, vc, vpaint×2, vc_b, vpos_b) | 0.09 |
+| shade_albedo (opaque + blend) | 0.031 |
+| sf_effects_shade | 0.021 |
+| opaque_init | 0.016 |
+| mask_class | 0.014 |
+| shade_blend | 0.011 |
+| frag_depth (zl_o, zfc) | 0.010 |
+| sky_pass (includes one bare-sky call that runs only for parity) | 0.016 |
+| flip_rows (rgb + fg) | 0.009 |
+| hdr_store / tone_encode / b3_blur | 0.004 / 0.005 / 0.010 |
+
+The geometry half takes about 0.64 ms per frame, most of it raster. The
+output tail takes about 0.04 ms.

@@ -247,6 +247,7 @@ if args.backend == "vulkan":
             f"src/vk_render/BUILD.md (searched {_vk_src}).")
     __import__("passes_light").register(VK_PASSES, globals())  # lighting passes
     __import__("passes_players").register(VK_PASSES, globals())  # playermodels
+    __import__("passes_geom").register(VK_PASSES, globals())  # raster..blend, sky..b3
 
     def _vk_missing():
         return [k for k, v in VK_PASSES.items() if v is None]

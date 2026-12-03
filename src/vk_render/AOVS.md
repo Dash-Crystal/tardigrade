@@ -287,3 +287,31 @@ existing AOVs are byte-identical to `inferno_p0_ego/chunk0000.npz`.
 `content/worlds/de_inferno.direct_light_shadows.npy`, a uint8
 (8192,8192,4) page. `RIPPLE` is the deterministic procedural map
 (`tests/test_val_light.ripple_np`).
+
+## Geometry, wave 2 (vk-val-geom): gated captures for passes_geom
+All of these sit inside existing `if AOV_ON:` blocks of 80_render_window.py.
+
+| name | shape | dtype | meaning | site |
+|---|---|---|---|---|
+| tri_mat2_o, tri_has2_o, tri_params_o, tri_norm_o | (T_o,), (T_o,), (T_o,15), (T_o,3) | i32/f32 | per-face tables, opaque class | geo block |
+| tri_mat_k, tri_norm_k, tri_mid_k | (T_k,…) | | mask class | geo |
+| tri_mat_b, tri_mat2_b, tri_has2_b, tri_params_b, tri_norm_b, tri_mid_b | (T_b,…) | | blend class | geo |
+| uv2_attr, vc_attr, vpaint_attr, vpos_attr | (V,2), (V,4), (V,), (V,3) | f32 | `uvs2`, `vcolor`, `VPAINT`, `VS_VPOS` indexed by `[used]` | geo |
+| textures | (M,64,64,4) | u8 | colour array (6.5 MB per chunk) | geo |
+| sf_fogcb, FAMTEX, T_SF_FX, sf_fx_flags | (26,), (L,512,512,4), (4,M), (5,) | f32/u8/i32/i32 | sf_effects tables (only with --sf-effects) | geo |
+| vp_o | (B,H,W) | f32 | interpolated VPAINT, opaque class | opaque AOV block |
+| fam_pix_opaque, own_o_opaque | (B,H,W) | i32/u8 | state after the opaque block | with alb_opaque |
+| nrm_mask, fam_pix_mask, own_o_mask | (B,H,W[,3]) | | state after the mask class | with alb_mask |
+| alb_b, vp_b | (B,H,W,4), (B,H,W) | f32 | blend shade_albedo scratch (before effects), and vpaint | `_shade_blend` |
+| wp_e, zl_e, vcb, e_rgb, e_a | | f32 | sf_effects inputs and outputs | effects call site |
+| fam_pix_blend, own_o_blend | (B,H,W) | | state after the blend class | with alb_blend |
+
+Dump: `ws-2:~/tardigrade-render/aov/inferno_p0_ego_geom/`, made by
+`wt-vgeom/val/dump_geom.sh` on GPU 0. It holds 2 frames of the ego view
+(ticks 530-532), with `--batch 2`, no lod-per-frame and no players. Size:
+one 1.1 GB chunk plus globals.
+
+**float64 caveat.** These values are float64 in torch: `alb` (final),
+`rough`, `linear`, the lighting terms, `composed`, `scene_rgb`, `hdr` and
+`encoded`. `_aov_np` casts them to float32 when it dumps them. See
+KERNELS.md "Wave 2 parity: geometry half".

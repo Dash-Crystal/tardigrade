@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// test_powf.comp -- unit probe for common/tmath.glsl powf_t (parity tests
+// only): out[i] = powf_t(x[i], y[i]) (transcribed CUDA powf, mode 1) or
+// GLSL pow (mode 0).
+#include "common/tmath.glsl"
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Y { float y[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint mode; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    o[i] = (pc.mode == 1u) ? powf_t(x[i], y[i]) : pow(x[i], y[i]);
+}
