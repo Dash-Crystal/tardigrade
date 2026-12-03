@@ -172,7 +172,8 @@ def render_window(mvp, eye, fwd, tsec=None):
         FAR = 1e9
         if AOV_ON:
             _aov_world(c0, c1)
-            for _an, _av in (("clip", clip), ("uv_attr", uv_attr),
+            for _an, _av in (("lod_idx", idx), ("lod_lvl", lvl),
+                             ("clip", clip), ("uv_attr", uv_attr),
                              ("tri_o", local[m_op]), ("tri_k", local[m_mk]),
                              ("tri_b", local[m_bl]),
                              ("tri_mat_o", sub_mat[m_op]),

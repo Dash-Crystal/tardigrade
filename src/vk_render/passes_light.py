@@ -95,6 +95,20 @@ def _groups(n):
     return (max(1, (int(n) + WG - 1) // WG), 1, 1)
 
 
+def _copy_into(ctx, src, dst):
+    """dst[:] = src; on the device when src is a vkr.Buffer (copy_words.comp),
+    no host round trip."""
+    if not _is_buf(src):
+        dst.write(_np(src))
+        return dst
+    n = dst.nbytes // 4
+    ctx.kernel("copy_words")(_groups(n),
+                             [src.view(shape=(n,), dtype="uint32"),
+                              dst.view(shape=(n,), dtype="uint32")],
+                             struct.pack("<3I", n, 0, 0))
+    return dst
+
+
 def _v4(x, w=0.0):
     x = [float(t) for t in np.asarray(_np(x), dtype=np.float32).reshape(-1)]
     x = (x + [w] * 4)[:4] if len(x) < 4 else x[:4]
@@ -980,7 +994,7 @@ class _Passes:
         if not (env.g("LMG_LIVE") and env.g("PBR")):
             ctx = env.ctx
             out = ctx.empty((B, H, W, 3), "float32")
-            out.write(rgb.numpy() if _is_buf(rgb) else _np(rgb))
+            _copy_into(ctx, rgb, out)
             _put(st, "lmg_rgb", out)
             return
         # --lmg-baked auto on the gt path: baked = b_irr (40_post_chain:669-694)
@@ -989,7 +1003,7 @@ class _Passes:
                              f"not {env.args.lmg_baked}")
         ctx = env.ctx
         out = ctx.empty((B, H, W, 3), "float32")
-        out.write(rgb.numpy() if _is_buf(rgb) else _np(rgb))
+        _copy_into(ctx, rgb, out)
         rgb2, a2 = k_lmg_family_shade(env, out, alb, _get(st, "mid_o", "lmg"),
                                       _get(st, "uv_o", "lmg"), st["ndl"],
                                       st["baked"], st["fg"], N,
@@ -1006,7 +1020,7 @@ class _Passes:
         ctx = env.ctx
         src = _get(st, "lmg_rgb", "sun_specular")
         rgb = ctx.empty((B, H, W, 3), "float32")
-        rgb.write(src.numpy() if _is_buf(src) else _np(src))
+        _copy_into(ctx, src, rgb)
         rough = st.get("rough")
         if rough is None:
             rough = np.full((B, H, W), float(env.args.roughness), np.float32)

@@ -302,6 +302,7 @@ Context::~Context() {
     if (raster_layout_) vkDestroyPipelineLayout(d, raster_layout_, nullptr);
     for (auto& [k, l] : set_layouts_) vkDestroyDescriptorSetLayout(d, l, nullptr);
     if (staging_) vmaDestroyBuffer(dev_->allocator, staging_, staging_alloc_);
+    if (arena_) vmaDestroyBuffer(dev_->allocator, arena_, arena_alloc_);
     if (qpool_) vkDestroyQueryPool(d, qpool_, nullptr);
     if (fence_) vkDestroyFence(d, fence_, nullptr);
     if (pool_) vkDestroyCommandPool(d, pool_, nullptr);
@@ -362,6 +363,7 @@ void Context::flush() {
     vkResetFences(dev_->device, 1, &fence_);
     vkResetCommandBuffer(cmdbuf_, 0);
     keepalive_.clear();
+    arena_used_ = 0;
     if (wr != VK_SUCCESS)
         throw std::runtime_error("vkr: vkWaitForFences failed: " + std::to_string((int)wr));
     if (qused_) {
@@ -453,11 +455,48 @@ void Context::download(Buffer& b, void* dst, size_t n, size_t offset) {
     }
 }
 
-void Context::fill_zero(Buffer& b) {
+void Context::fill_zero(const std::shared_ptr<Buffer>& b) {
     VkCommandBuffer c = cmd();
     barrier_all(c);
-    vkCmdFillBuffer(c, b.buf, 0, VK_WHOLE_SIZE, 0);
+    vkCmdFillBuffer(c, b->buf, 0, VK_WHOLE_SIZE, 0);
+    keepalive_.push_back(b);
     maybe_flush();
+}
+
+static constexpr size_t kArenaBytes = size_t(64) << 20;
+
+bool Context::upload_batched(const std::shared_ptr<Buffer>& b, const void* src, size_t n,
+                             size_t offset) {
+    if (!batch_ || n == 0 || n > kArenaBytes / 2) return false;
+    if (offset + n > b->nbytes) throw std::runtime_error("vkr: upload out of range");
+    if (!arena_) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = kArenaBytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VmaAllocationCreateInfo ai{};
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                   VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo info{};
+        VK_CHECK(vmaCreateBuffer(dev_->allocator, &bi, &ai, &arena_, &arena_alloc_, &info));
+        arena_ptr_ = info.pMappedData;
+        arena_size_ = kArenaBytes;
+        arena_used_ = 0;
+    }
+    size_t at = (arena_used_ + 255) & ~size_t(255);
+    if (at + n > arena_size_) {
+        flush();            // resets the arena
+        at = 0;
+    }
+    std::memcpy((char*)arena_ptr_ + at, src, n);
+    vmaFlushAllocation(dev_->allocator, arena_alloc_, at, n);
+    VkCommandBuffer c = cmd();
+    barrier_all(c);         // WAR/WAW against recorded work on b
+    VkBufferCopy r{at, offset, n};
+    vkCmdCopyBuffer(c, arena_, b->buf, 1, &r);
+    keepalive_.push_back(b);
+    arena_used_ = at + n;
+    return true;
 }
 
 // ------------------------------------------------------------------ kernels

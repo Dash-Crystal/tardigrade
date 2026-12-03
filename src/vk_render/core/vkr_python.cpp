@@ -31,9 +31,11 @@ NB_MODULE(_vkr, m) {
              [](vkr::Context& c, size_t n) { return c.create_buffer(n, vkr::Mem::Device); },
              "nbytes"_a)
         .def("upload",
-             [](vkr::Context& c, vkr::Buffer& b, Bytes a, size_t offset) {
+             [](vkr::Context& c, const std::shared_ptr<vkr::Buffer>& b, Bytes a, size_t offset) {
                  nb::gil_scoped_release rel;
-                 c.upload(b, a.data(), a.shape(0), offset);
+                 // in a batch: recorded copy from the batch arena, no flush
+                 if (!c.upload_batched(b, a.data(), a.shape(0), offset))
+                     c.upload(*b, a.data(), a.shape(0), offset);
              },
              "buffer"_a, "data"_a, "offset"_a = 0)
         .def("download",

@@ -64,6 +64,11 @@ All 26 kernels from the merged `vulkan-backend` branch (965821c) compile and cre
 pipelines.
 
 ## API notes beyond CONTRACT.md (additive only)
+- Inside `ctx.batch()` an upload (`ctx.buffer`, `Buffer.write`) up to 32 MiB
+  does not flush: the bytes go to a 64 MiB per-batch host arena and the
+  copy is RECORDED (barrier before it, buffer kept alive until the
+  submit). Larger uploads and every download still flush. `fill_zero`
+  keeps its buffer alive until the submit.
 - `ctx.timings(reset=True)` returns `{name: [ms per call, ...]}`. The values come from
   GPU timestamps around each dispatch. `rasterize` logs two entries: `raster`
   (draw + id copy) and `raster_resolve`.

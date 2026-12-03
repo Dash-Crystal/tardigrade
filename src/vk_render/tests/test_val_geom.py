@@ -166,6 +166,16 @@ def test_mask_class(ctx, dump):
                   "fam_pix_mask", "own_o_mask"))
 
 
+def _torch_blend_families(ctx, z, called):
+    """Stand-in for passes_surf.blend_families (effects + water; validated
+    in test_val_surf.py): alb_b after them is torch's rgb_b / a_raw_b."""
+    def blend_families(s):
+        called.append(1)
+        s["alb_b"] = ctx.buffer(np.ascontiguousarray(np.concatenate(
+            [A(z, "rgb_b"), A(z, "a_raw_b")[..., None]], -1)))
+    return blend_families
+
+
 def test_blend_class(ctx, dump):
     z, g = dump
     st = make_st(ctx, z, g)
@@ -173,24 +183,21 @@ def test_blend_class(ctx, dump):
     st["rast_b"], st["uv_b"] = ctx.buffer(A(z, "rast_b")), ctx.buffer(A(z, "uv_b"))
     st["rast_o"] = ctx.buffer(A(z, "rast_o"))
     st["uv_o"] = ctx.buffer(A(z, "uv_o"))
-    pg.pass_albedo(st)                                     # zl_o for effects
+    pg.pass_albedo(st)
     _torch_state(ctx, st, z, "mask", ("alb", "nrm", "depth", "fg",
                                       "fam_pix", "own_o"))
+    # effects + water (passes_surf.blend_families, validated in
+    # test_val_surf.py) are fed torch's result here: rgb_b / a_raw_b are
+    # alb_b after them; this test checks the class around them.
+    called = []
+    st["blend_families"] = _torch_blend_families(ctx, z, called)
     pg.pass_blend_class(st)
+    assert called == [1]                     # effects/water run exactly once
     fg_b = A(z, "rast_b")[..., 3] > 0
     exact(st, z, ("vp_b",))
     exact(st, z, ("alb_b",), mask=fg_b)
-    if "alb_b_fx" in st["aov"]:
-        fx = st["aov"]["alb_b_fx"]
-        print("effects rgb !=", n_ne(A(z, "rgb_b"), fx[..., :3], fg_b),
-              "alpha !=", n_ne(A(z, "a_raw_b"), fx[..., 3], fg_b))
-        assert n_ne(A(z, "rgb_b"), fx[..., :3], fg_b) <= FX_TOL
-        assert n_ne(A(z, "a_raw_b"), fx[..., 3], fg_b) <= FX_TOL
     exact(st, z, ("alb_blend", "nrm_blend", "fg_blend", "fam_pix_blend",
                   "own_o_blend", "zfc"))
-
-
-FX_TOL = int(os.environ.get("VKR_FX_TOL", "0"))
 
 
 def test_output_tail(ctx, dump):
@@ -270,6 +277,7 @@ def test_chain_on_vulkan_raster(ctx, dump):
     _torch_state(ctx, st, z, "opaque", ("alb", "nrm", "depth", "fg",
                                         "fam_pix", "own_o"))
     pg.pass_mask_class(st)
+    st["blend_families"] = _torch_blend_families(ctx, z, [])  # id-equal px only
     pg.pass_blend_class(st)
     t2 = ctx.timings(reset=True)
     for k in ("alb_mask", "depth_mask", "fg_mask", "alb_blend", "fg_blend",
