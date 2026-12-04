@@ -875,12 +875,20 @@ def _ecc_apply(m, c):
     return torch.stack([r, g, b], -1)
 
 
-def _ecc_mask(pidx, uv):
+def _ecc_mask(pidx, uv, taps=None):
     """Bilinear-wrap fetch of the G-channel tint-mask page, same addressing
-    as sample_textures; pidx < 0 -> the texture default (white -> 1)."""
+    as sample_textures; pidx < 0 -> the texture default (white -> 1).
+    Under --mip on with a regraded pack, ECC_MIP (shipped mips) is fetched
+    with the COLOUR taps: the mask is sampled at the colour UV and the
+    regrade gives it the colour pages' edge (checked when ECC_MIP is built)."""
     P = ECC["pages"]
     if P.shape[0] == 0:
         return torch.ones_like(uv[..., 0])
+    if ECC_MIP is not None:
+        if taps is None:
+            taps = (torch.zeros_like(uv[..., 0]), None)
+        m = _mip_fetch(ECC_MIP, uv, pidx.clamp(min=0), taps, ANISO_C)[..., 0]
+        return torch.where(pidx >= 0, m, torch.ones_like(m))
     T_ = P.shape[1]
     u = (uv[..., 0] % 1.0) * (T_ - 1)
     v = (uv[..., 1] % 1.0) * (T_ - 1)
@@ -897,7 +905,7 @@ def _ecc_mask(pidx, uv):
     return torch.where(pidx >= 0, m, torch.ones_like(m))
 
 
-def ecc_layer(srgb, mid, L, uv, vc):
+def ecc_layer(srgb, mid, L, uv, vc, taps=None):
     """One layer of csgo_environment(_blend)'s colour chain, from the shader:
 
         c1 = gate ? (Madj . c) : c                       blend_ps.glsl:594 (inner mix)
@@ -918,7 +926,7 @@ def ecc_layer(srgb, mid, L, uv, vc):
     gate = ECC["ecc_gate"][mid, L].unsqueeze(-1)
     tmC = ECC["ecc_tm"][mid, L, 0]
     tmB = ECC["ecc_tm"][mid, L, 1]
-    raw = _ecc_mask(ECC["ecc_tmask"][mid, L], uv)
+    raw = _ecc_mask(ECC["ecc_tmask"][mid, L], uv, taps)
     m = ((tmC * (raw - 0.5) + 0.5) * tmB).clamp(0, 1).unsqueeze(-1)
     c1 = torch.where(gate > 0, _ecc_apply(ma, lin), lin)
     c2 = c1 + (_ecc_apply(mf, lin) - c1) * m
@@ -983,9 +991,9 @@ def shade_albedo(uv1, l1, l2, has2, params, blend_w,
         mid, vc = ecc
         fam = ECC["ecc_fam"][mid]
         g = (fam > 0).unsqueeze(-1)
-        col1 = torch.where(g, ecc_layer(a1[..., :3], mid, 0, uv1, vc), col1)
+        col1 = torch.where(g, ecc_layer(a1[..., :3], mid, 0, uv1, vc, taps), col1)
         col2 = torch.where(g & (fam == 2).unsqueeze(-1),
-                           ecc_layer(a2[..., :3], mid, 1, uvB, vc), col2)
+                           ecc_layer(a2[..., :3], mid, 1, uvB, vc, taps), col2)
     w = (blend_w * has2).clamp(0, 1).unsqueeze(-1)
     rgb = col1 * (1 - w) + col2 * w
     return torch.cat([rgb, a1[..., 3:]], dim=-1)

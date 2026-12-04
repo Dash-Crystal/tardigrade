@@ -1074,3 +1074,59 @@ from the world meshes (the pack's `vcolor` is the per-instance model tint, not C
 sky 0.98. Every static input is now verified absolutely, so the remaining factor is runtime state
 (something bound/computed differently in the GT frame), which only a frame capture can show; or the
 COLOR_0 tint (shared by sun and baked; cannot explain sun-vs-baked difference by itself).
+
+## 18. Texture resolution: 512² pages with the textures' own shipped mips (torch; staged, not deployed)
+
+**What was wrong.** Every page array (`textures`, `aux`, `mat_normal_pages`, `mat_ao_pages`,
+`ecc_tmask_pages`) was 64×64, while de_inferno's textures ship at 512–2048 (794 vtex: 198 at 512,
+245 at 1024, 250 at 2048; 644 BC7, 78 ATI1N, 67 DXT1; 8–10 mips each). Two builder bugs also made
+`ash_to_world.py --tex-edge N` silently produce 8× nearest-UPSCALED 64 pages instead of real detail:
+`decode_albedo(path, want=TEX)` / `read_vtex(path, want=TEX)` bound `TEX` at import (64), and
+`read_vtex` refused LZ4-compressed levels (needed above 64) unless `allow_lz4`.
+
+**Builder.** `ash_to_world.py`: `want` now defaults to the CURRENT edge; new `--allow-lz4` (off by
+default → 64-edge builds unchanged). New `packtools/build_texture_mips.py` runs the builder once per
+level edge (E, E/2, …, 1) on the same ASH extraction, so each level is the texture's OWN shipped mip
+of that size (Valve-processed, normal maps included) — no re-filtering. It refuses unless every
+non-page key is identical across levels and to the base pack, and unless the 64-edge level's pages
+AND tint masks are byte-identical to the base pack's (both verified on de_inferno: the deployed pack
+was built from ws-1 `~/ashtest/de_inferno.ash` + the deployed `fam_side.pt`; a 64 rebuild equals the
+deployed pre-colour pack in every key except `vcolor`, a later builder fix not touched here).
+Output: base pack copy + pages at E + `tex_mips` {key: [levels]} + `tex_edge` + `tex_mip_src`.
+
+**Filtering, derived.** `librendersystemvulkan.so` (build 2000880) registers
+`r_texturefilteringquality` (code 0x49bee8) with the help string at 0x468460:
+`0: Bilinear, 1: Trilinear, 2: Aniso 2x, 3: Aniso 4x, 4: Aniso 8x, 5: Aniso 16x` — preset 3's tier 5
+is 16× anisotropic with a linear mip filter, matching `post/texture_filtering.py`'s UI-resource read;
+no LOD bias is stated (bias stays 0). The anisotropic footprint model is `mip_taps` (GL-spec
+N = clamp(Pmax/Pmin, 1, 16) taps along the major axis, lod = log2(Pmax/N)); NVIDIA's hardware
+aniso kernel is not public, so this is the spec model, not a bit-exact hardware emulation.
+
+**Renderer (torch).** `_build_mip_flat` uses the pack's shipped levels verbatim when present (box
+filter only for packs without them), any channel count. Under `--mip on`, the reference normal /
+AO pages and the tint masks get chains too (`NRM_MIP`, `AO_MIP`, `ECC_MIP`) and per-edge taps
+(`tapsN_o`, `tapsAO_o`; tint masks reuse the colour taps, edge equality enforced). Use with
+`--mip on --mip-uvconv half` (hardware texel centres; legacy `(S−1)` is only harmless at 64). A
+regraded pack loaded with `--mip off` prints a warning. **The pack must sit beside its sidecars**
+(direct_light_shadows, sky cube, light_environment, … resolve `auto` beside the pack): an early
+512 run without them read the baked sun occlusion as unbound and leaked sun through walls.
+
+**Measured** (48 GT poses, derived chain `--engine-exposure on --engine-exposure-settle on
+--sky-params`, odd / held-out even; `tools/gt_units/sharp_eval.py` + `ae_eval.py`):
+
+| run | grad ratio (GT=1) | HF-PSNR | HF-NCC | NCC | PSNR | dE76 | dEab |
+|---|---|---|---|---|---|---|---|
+| A 64, production (mip off) | 0.69 / 0.73 | 30.07 / 29.21 | 0.389 / 0.380 | 0.874 / 0.841 | 16.07 / 16.09 | 15.15 / 14.96 | 3.19 / 3.38 |
+| C 64 + mip/aniso 16 | 0.68 / 0.72 | 30.22 / 29.37 | 0.403 / 0.395 | 0.875 / 0.843 | 16.07 / 16.10 | 15.14 / 14.95 | 3.17 / 3.36 |
+| **B3 512 shipped mips** | **0.84 / 0.85** | **30.67 / 29.67** | **0.496 / 0.463** | **0.880 / 0.847** | **16.14 / 16.19** | **15.02 / 14.80** | **3.03 / 3.23** |
+
+Torch, 48 frames, ws-2 GPU 0: A 9 fps render-only, C 5, B3 5 (the cost is the 16-tap aniso, not the
+resolution); peak VRAM 15.9 → 19.5 GiB. Pack 1.1 → 2.9 GB (+1.85 GB pages + mips; 512 chosen over
+1024 = +7 GB VRAM). Flag off is unchanged: new vs old code differs by 81 px at max 1 code over 48
+frames, below same-code run-to-run noise (420 px, max 1; torch setup float atomics, FIXES #10).
+
+**Not done:** Vulkan/C++ still REFUSE `--mip on` (passes_geom `_REQUIRE`), so the regraded pack is
+torch-only. The port needs nvdiffrast's `rast_db` (barycentric screen derivatives, exact), interpolate
+with derivatives (`uvda`), `mip_taps` + the 16-tap trilinear fetch over flat chains, the page/tint
+chains, and the exporter shipping `tex_mips`. Staged on ws-2, NOT deployed:
+`~/tardigrade-render/wt-texres/out/stage/de_inferno.pt` (→ `../de_inferno.t512b.pt`, sidecars linked).

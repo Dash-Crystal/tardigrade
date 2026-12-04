@@ -72,6 +72,11 @@ import torch
 S = 0.0254                      # source inches -> metres
 TEX = 64                        # synthesised texture edge (power of two: --mip
                                 # builds a mip pyramid off textures.shape[1])
+# --allow-lz4: decode mip levels the vtex stores LZ4-compressed. OFF by default
+# so a 64-edge build is byte-identical to every pack built before the flag
+# existed; ON is required above 64, where many picked levels are compressed
+# (read_vtex docstring) and would otherwise fall back to checkers.
+ALLOW_LZ4 = False
 
 # Tool materials are non-visual volumes (blocklight, clip, nodraw). They are
 # in the extraction because they are in the map; drawing them fills the frame
@@ -147,7 +152,7 @@ def _level_bytes(w, h, fmt):
     return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * bpb
 
 
-def read_vtex(path, want=TEX, allow_lz4=False):
+def read_vtex(path, want=None, allow_lz4=False):
     """(fmt, w, h, block_bytes) for the smallest mip at least `want` wide.
 
     Reading a small mip rather than level 0 is the point: the pack needs a
@@ -168,6 +173,8 @@ def read_vtex(path, want=TEX, allow_lz4=False):
     compressed level, so refusing them would have silently dropped 42% of
     that map's layer-3 albedo.
     """
+    if want is None:        # the CURRENT edge, not the one at import time
+        want = TEX
     with open(path, "rb") as fh:
         b = fh.read()
     _fs, _hv, _ver, bo, bc = struct.unpack_from("<IHHII", b, 0)
@@ -283,7 +290,7 @@ def mat_color(path, tint):
 _BC = "unchecked"
 
 
-def decode_albedo(path, want=TEX):
+def decode_albedo(path, want=None):
     """(HxWx4 uint8, None) or (None, reason). Never raises, never guesses.
 
     The codec lives in bc_decode.py and is material-pipeline's -- the
@@ -293,7 +300,13 @@ def decode_albedo(path, want=TEX):
     honest reason string when a texel cannot be produced. Every failure
     falls back to the checker so a partly-decoded map still renders and
     the gap is visible by eye rather than silent.
+
+    `want` defaults to the CURRENT edge. It used to be `want=TEX` in the
+    signature, which Python binds once at definition (64), so --tex-edge 512
+    picked the 64 mip and nearest-upscaled it 8x: same colours, blocky.
     """
+    if want is None:
+        want = TEX
     global _BC
     if _BC == "unchecked":
         try:
@@ -325,7 +338,7 @@ def decode_albedo(path, want=TEX):
     if not os.path.exists(path):
         return None, "no .vtex_c on disk"
     try:
-        got = read_vtex(path, want)
+        got = read_vtex(path, want, allow_lz4=ALLOW_LZ4)
     except Exception as e:                                # noqa: BLE001
         return None, f"container unreadable ({type(e).__name__})"
     if got is None:
@@ -536,7 +549,7 @@ def decode_normal(path, encoding):
     invalid and mean z is 0.9012 -- normals pointing out of the surface,
     as a tangent-space map must. Both produce a perfectly plausible image.
     """
-    got = read_vtex(path, TEX)
+    got = read_vtex(path, TEX, allow_lz4=ALLOW_LZ4)
     if got is None:
         return None, "container unreadable"
     fmt, w, h, blocks, fmtnum = got
@@ -1980,6 +1993,11 @@ def main():
                     "it was written against is not automatically correct "
                     "for the data that replaced it.")
     ap.add_argument("--skip-existing", action="store_true")
+    ap.add_argument("--allow-lz4", action="store_true",
+                    help="decode LZ4-compressed mip levels (read_vtex "
+                         "allow_lz4). Needed for --tex-edge above 64, where "
+                         "many picked levels are compressed; off by default "
+                         "so 64-edge builds are unchanged.")
     ap.add_argument("--tex-dir", help="the `textures/` dir of an ASH "
                     "extraction made WITHOUT --no-textures; albedo texels "
                     "are decoded from it, falling back to the checker per "
@@ -2021,6 +2039,8 @@ def main():
 
     if a.tex_edge:
         globals()["TEX"] = int(a.tex_edge)
+    if a.allow_lz4:
+        globals()["ALLOW_LZ4"] = True
     if a.ash:
         # --mat-paths-dir used to be read ONLY by the --ash-dir sweep, so a
         # single-file run accepted the flag and silently ignored it. The

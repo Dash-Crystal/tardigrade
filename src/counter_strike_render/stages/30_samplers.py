@@ -267,14 +267,19 @@ def _rough_alpha_degenerate_check(alpha):
                    "normal-alpha branch reads; 0 means the term is inert")
 
 
-def sample_pages(pages, edge, uv, layer):
+def sample_pages(pages, edge, uv, layer, taps=None, mip=None):
     """Bilinear fetch from a page array, in sample_aux's exact convention.
 
     Separate array, same filtering and the same wrap, so a reference page
-    and an aux page sampled at one UV land on the same texel centres. No
-    mip chain: these pages arrive at one resolution and this says so
-    rather than silently point-sampling a chain that is not there.
+    and an aux page sampled at one UV land on the same texel centres.
+    `mip` (NRM_MIP / AO_MIP, built from the pack's shipped mips under
+    --mip on) switches to the same anisotropic trilinear fetch sample_aux
+    uses; `taps` must then be footprint taps for THIS array's edge.
     """
+    if mip is not None:
+        if taps is None:
+            taps = (torch.zeros_like(uv[..., 0]), None)
+        return _mip_fetch(mip, uv, layer, taps, ANISO_A)
     u = (uv[..., 0] % 1.0) * (edge - 1)
     v = (uv[..., 1] % 1.0) * (edge - 1)
     u0, v0 = u.floor().long(), v.floor().long()

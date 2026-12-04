@@ -255,6 +255,11 @@ def render_window(mvp, eye, fwd, tsec=None):
                 if TEX_MIP is not None and uvda_o is not None else None
             tapsA_o = mip_taps(uvda_o, TA, ANISO_A, AUX_MIP[3]) \
                 if AUX_MIP is not None and uvda_o is not None else None
+            # the reference pages and tint masks carry their own edge
+            tapsN_o = mip_taps(uvda_o, NRM_EDGE, ANISO_A, NRM_MIP[3]) \
+                if NRM_MIP is not None and uvda_o is not None else None
+            tapsAO_o = mip_taps(uvda_o, AO_EDGE, ANISO_A, AO_MIP[3]) \
+                if AO_MIP is not None and uvda_o is not None else None
             if args.mip_diag and not MIP_DIAG_DONE:
                 MIP_DIAG_DONE.append(1)
                 _mip_report(uv_o, uvda_o, fg_o)
@@ -366,6 +371,12 @@ def render_window(mvp, eye, fwd, tsec=None):
                             if TEX_MIP is not None else None
                         tapsA_o = mip_taps(uvda_o, TA, ANISO_A, AUX_MIP[3]) \
                             if AUX_MIP is not None else None
+                        tapsN_o = mip_taps(uvda_o, NRM_EDGE, ANISO_A,
+                                           NRM_MIP[3]) \
+                            if NRM_MIP is not None else None
+                        tapsAO_o = mip_taps(uvda_o, AO_EDGE, ANISO_A,
+                                            AO_MIP[3]) \
+                            if AO_MIP is not None else None
                 if args.secondary_uv != "off":
                     # LINKS 1 AND 2. Both selectors read the SAME pre-selection
                     # uv_o: `_uv_c0`, not the rebound `uv_o`. Layer 2's
@@ -769,9 +780,9 @@ def render_window(mvp, eye, fwd, tsec=None):
                     # pack's weights do not sum to one, which is why the form
                     # is still written down rather than assumed away.
                     _t1 = sample_pages(NRM_PAGES, NRM_EDGE, uv_o,
-                                       MAT_NRM1[mid_o])
+                                       MAT_NRM1[mid_o], tapsN_o, NRM_MIP)
                     _t2 = sample_pages(NRM_PAGES, NRM_EDGE, uv_o,
-                                       MAT_NRM2[mid_o])
+                                       MAT_NRM2[mid_o], tapsN_o, NRM_MIP)
                     _n1, _r1 = gt_ref_normal_rough(_t1)
                     _n2, _r2 = gt_ref_normal_rough(_t2)
                     _nts = _nrm(_n1 * (1 - w_o) + _n2 * w_o)
@@ -1166,7 +1177,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                     # which is where 3e2f74ae moved the tint to. So this
                     # supplies the term; it does not re-site it.
                     ao_o = sample_pages(AO_PAGES, AO_EDGE, uv_o,
-                                        MAT_AO[mid_o])[..., 0]
+                                        MAT_AO[mid_o], tapsAO_o,
+                                        AO_MIP)[..., 0]
                     if AOV_ON:
                         _aov("ao_page", ao_o)
                     _gt_value("surface.ao_page", ao_o, identity=1.0,

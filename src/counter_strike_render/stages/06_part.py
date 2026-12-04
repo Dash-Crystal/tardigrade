@@ -559,17 +559,38 @@ if args.vertex_stage_selftest:
 MIP_ON = args.mip == "on"
 
 
-def _build_mip_flat(tex, srgb, name):
-    """(M,S,S,4) uint8 -> (flat (N,4) uint8, offsets, sizes, n_levels)."""
-    M, S = tex.shape[0], tex.shape[1]
+PACK_MIPS = data.get("tex_mips") or {}
+
+
+def _build_mip_flat(tex, srgb, name, shipped=None):
+    """(M,S,S,C) uint8 -> (flat (N,C) uint8, offsets, sizes, n_levels).
+
+    `shipped`: the pack's own levels 1..n (build_texture_mips.py -- each the
+    texture's SHIPPED mip of that size, Valve-processed, normal maps
+    included). Used verbatim when present; only a pack without them is
+    box-filtered here, as before."""
+    if tex.dim() == 3:
+        tex = tex.unsqueeze(-1)
+    M, S, C = tex.shape[0], tex.shape[1], tex.shape[3]
     n_lev = int(math.log2(S)) + 1
     if args.mip_max_levels:
         n_lev = min(n_lev, args.mip_max_levels)
-    levels = [tex]
-    for _ in range(1, n_lev):
+    if shipped:
+        lv = [t if t.dim() == 4 else t.unsqueeze(-1) for t in shipped]
+        want = [(M, S >> i, S >> i, C) for i in range(1, n_lev)]
+        if [tuple(t.shape) for t in lv[:n_lev - 1]] != want:
+            raise SystemExit(
+                f"REFUSED: pack tex_mips[{name}] levels "
+                f"{[tuple(t.shape) for t in lv]} do not continue the "
+                f"{tuple(tex.shape)} page array as {want}")
+        levels = [tex] + [t.to(tex.device) for t in lv[:n_lev - 1]]
+        n_lev = len(levels)
+    else:
+        levels = [tex]
+    for _ in range(len(levels), n_lev):
         cur = levels[-1]
         s = cur.shape[1]
-        out = torch.empty((M, s // 2, s // 2, 4), dtype=torch.uint8,
+        out = torch.empty((M, s // 2, s // 2, C), dtype=torch.uint8,
                           device=cur.device)
         # chunk over layers so the float temporary stays ~256 MB
         step = max(1, (1 << 24) // max(s * s, 1))
@@ -591,13 +612,15 @@ def _build_mip_flat(tex, srgb, name):
     for t in levels:
         offs.append(o)
         o += t.shape[0] * t.shape[1] * t.shape[2]
-    flat = torch.empty((o, 4), dtype=torch.uint8, device=tex.device)
+    flat = torch.empty((o, C), dtype=torch.uint8, device=tex.device)
     for t, off in zip(levels, offs):
         n = t.shape[0] * t.shape[1] * t.shape[2]
-        flat[off:off + n] = t.reshape(n, 4)
+        flat[off:off + n] = t.reshape(n, C)
     del levels
-    print(f"mip chain [{name}] {M} layers @{S}^2 -> {n_lev} levels, "
-          f"{o * 4 / 1e9:.3f} GB flat (+{(o / (M * S * S) - 1) * 100:.0f}%)",
+    print(f"mip chain [{name}] "
+          f"{'SHIPPED mips (pack tex_mips)' if shipped else 'box-filtered'}"
+          f" {M} layers @{S}^2 -> {n_lev} levels, "
+          f"{o * C / 1e9:.3f} GB flat (+{(o / (M * S * S) - 1) * 100:.0f}%)",
           flush=True)
     return (flat, torch.tensor(offs, device=tex.device, dtype=torch.long),
             torch.tensor([S >> i for i in range(n_lev)],
@@ -605,22 +628,51 @@ def _build_mip_flat(tex, srgb, name):
 
 
 TEX_MIP = AUX_MIP = FAM_MIP = None
+NRM_MIP = AO_MIP = ECC_MIP = None
+if PACK_MIPS and not MIP_ON:
+    print(f"  ⚠️  the pack ships shipped-mip chains for "
+          f"{sorted(PACK_MIPS)} at {data.get('tex_edge')}^2 but --mip is "
+          f"off: every fetch is level-0 bilinear, which aliases at this "
+          f"edge. Pass --mip on (the preset's texture filtering tier then "
+          f"sets the anisotropy).", flush=True)
 if MIP_ON:
     if args.mip_color == "on":
         TEX_MIP = _build_mip_flat(textures, args.mip_gamma == "linear",
-                                  "colour")
+                                  "colour", PACK_MIPS.get("textures"))
         # level 0 of the flat chain IS the original array, so keeping the
         # (M,S,S,4) copy resident would make the feature cost +133% VRAM
         # instead of the +33% a mip chain actually costs
         textures = None
     if args.mip_aux == "on" and AUX is not None:
-        AUX_MIP = _build_mip_flat(AUX, False, "aux")
+        AUX_MIP = _build_mip_flat(AUX, False, "aux", PACK_MIPS.get("aux"))
         AUX = None
     # The family array gets a chain on the same switch as aux. Without it
     # sample_fam is the one fetch in the frame with no mip, at 8x the
     # edge of the arrays beside it -- see sample_fam's docstring.
     if args.mip_aux == "on" and FAMTEX is not None and len(FAMTEX):
         FAM_MIP = _build_mip_flat(FAMTEX, False, "fam")
+    # The reference page arrays (normal/roughness, material AO) and the
+    # engine-colour tint masks are sampled by sample_pages / _ecc_mask. At
+    # 64^2 they had no chain; a regraded pack (build_texture_mips.py) ships
+    # their mips, and without a chain they would be the frame's only
+    # unfiltered fetches at the pack's full edge. Same switch as aux.
+    if args.mip_aux == "on":
+        if NRM_PAGES is not None:
+            NRM_MIP = _build_mip_flat(NRM_PAGES, False, "normal pages",
+                                      PACK_MIPS.get("mat_normal_pages"))
+        if AO_PAGES is not None:
+            AO_MIP = _build_mip_flat(AO_PAGES, False, "ao pages",
+                                     PACK_MIPS.get("mat_ao_pages"))
+        if ECC and len(ECC["pages"]):
+            if TEX_MIP is not None and \
+                    int(ECC["pages"].shape[1]) != int(TEX_MIP[2][0]):
+                raise SystemExit(
+                    f"REFUSED: tint-mask pages are {ECC['pages'].shape[1]}^2 "
+                    f"but colour pages {int(TEX_MIP[2][0])}^2; _ecc_mask "
+                    f"fetches with the colour taps, so the edges must match "
+                    f"(rebuild both with build_texture_mips.py)")
+            ECC_MIP = _build_mip_flat(ECC["pages"], False, "tint masks",
+                                      PACK_MIPS.get("ecc_tmask_pages"))
     torch.cuda.empty_cache()
 
 MIP_DIAG_DONE = []

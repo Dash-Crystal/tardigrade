@@ -65,8 +65,32 @@ def test_cams_per_pass_byte_identical(bundle, tmp_path):
         assert not bad, "N=%d differs from the per-chunk path on %s" % (n, bad[:5])
 
 
+def _pose_stack_bundle():
+    """A bundle the HOST placement reference can render. Since GPU skinning
+    (perf-skin) the exporter ships bone palettes by default and host
+    placement refuses those bundles; only `--export-pose-stacks` bundles
+    (manifest players.mode == "pose-stacks") carry the CPU pose stacks it
+    places. VKR_POSE_STACK_BUNDLE names one explicitly; otherwise the first
+    such bundle in VKR_BATCH_BUNDLES is used."""
+    import json
+    cands = [os.path.expanduser(os.environ["VKR_POSE_STACK_BUNDLE"])] \
+        if os.environ.get("VKR_POSE_STACK_BUNDLE") else BUNDLES
+    for b in cands:
+        try:
+            m = json.load(open(os.path.join(b, "manifest.json")))
+        except OSError:
+            continue
+        if (m.get("players") or {}).get("mode") == "pose-stacks":
+            return b
+    return None
+
+
 def test_device_player_placement_exact(tmp_path):
-    bundle = BUNDLES[0]
+    bundle = _pose_stack_bundle()
+    if bundle is None:
+        pytest.skip("host placement (VKR_PM_HOST_PLACE=1) needs a bundle "
+                    "exported with --export-pose-stacks (players.mode == "
+                    "'pose-stacks'); none given -- set VKR_POSE_STACK_BUNDLE")
     arrs = {}
     for tag, env in (("dev", {}), ("host", {"VKR_PM_HOST_PLACE": "1"})):
         d = str(tmp_path / tag)
