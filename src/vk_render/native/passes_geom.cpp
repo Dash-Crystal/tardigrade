@@ -65,6 +65,25 @@ static std::pair<Tensor, int> textures(Renderer& R) {
     return {t.as(DType::U32, {t.dim(0), t.dim(1), t.dim(2)}), (int)t.dim(1)};
 }
 
+// Engine material colour (FIXES.md #9): shade_albedo b10..b13 + push tail
+// (ecc_on, TM, npages). Layout in shaders/shade_albedo.comp; the tables are
+// packed once by stages/04_part.py (ECC_TAB / ECC_PAGES) and exported as
+// statics. Absent -> dummy bindings, ecc_on = 0.
+static void ecc_args(Renderer& R, const Tensor& mids, const Tensor& vc, const Tensor& dummy,
+                     std::vector<Tensor>& bufs, Push& pc) {
+    if (!R.has_stat("ECC_TAB") || !bool(vc)) {
+        for (int k = 0; k < 4; k++) bufs.push_back(dummy);
+        pc.u(0).i(1).i(0);
+        return;
+    }
+    Tensor pg = R.stat("ECC_PAGES");
+    bufs.push_back(mids);
+    bufs.push_back(vc);
+    bufs.push_back(R.stat("ECC_TAB"));
+    bufs.push_back(pg.as(DType::U32, {pg.dim(0) / 4}));
+    pc.u(1).i((int)R.B.gi("ECC_TM", 1)).i((int)R.B.gi("ECC_K", 0));
+}
+
 static std::vector<int64_t> dims3(const St& st) { return {st.B, st.H, st.W}; }
 static std::vector<int64_t> dims4(const St& st, int64_t c) { return {st.B, st.H, st.W, c}; }
 
@@ -131,10 +150,12 @@ static void pass_albedo(Renderer& R, St& st) {
     Tensor alb = R.scratch("geom.alb_shade", dims4(st, 4));
     Tensor weff = R.scratch("geom.w_eff", d3);
     int remap = R.B.has_a("vpaint_remap") ? (R.B.truthy("vpaint_remap") ? 1 : 0) : 1;
-    R.run("shade_albedo", groups(npix),
-          {rast, st.t["uv_o"], vp, st.need("tri_mat_o", "albedo"), st.need("tri_mat2_o", "albedo"),
-           st.need("tri_has2_o", "albedo"), st.need("tri_params_o", "albedo"), texb, alb, weff},
-          Push().u(npix).i(T).u(remap));
+    std::vector<Tensor> ab{rast, st.t["uv_o"], vp, st.need("tri_mat_o", "albedo"),
+                           st.need("tri_mat2_o", "albedo"), st.need("tri_has2_o", "albedo"),
+                           st.need("tri_params_o", "albedo"), texb, alb, weff};
+    Push ap = Push().u(npix).i(T).u(remap);
+    ecc_args(R, st.need("tri_mid_o", "albedo"), st.get("vc_o"), rast, ab, ap);
+    R.run("shade_albedo", groups(npix), ab, ap);
     st.t["alb"] = alb;
     st.t["w_eff"] = weff;
     R.rec("uv_o", st.t["uv_o"]);
@@ -208,14 +229,19 @@ static void pass_blend_class(Renderer& R, St& st) {
     Tensor rast = st.t["rast_b"], tri = st.t["tri_b"];
     bool f_fam = st.has("tri_fam_b");      // MAT_FAM[tri_mid_b], gathered on the device
     Tensor vp = interp(R, "geom.vp_b", rast, st.t["vpaint_attr"], tri);
+    // vcb before shade_albedo: the engine colour path reads the instance
+    // tint; passes_surf reuses st.t["blend_vcb"] when present.
+    if (st.has("vc_attr")) st.t["blend_vcb"] = interp(R, "geom.blend_vcb", rast, st.t["vc_attr"], tri);
     auto [texb, T] = textures(R);
     Tensor alb_b = R.scratch("geom.alb_b", dims4(st, 4));
     Tensor wb = R.scratch("geom.w_b", dims3(st));
     int remap = R.B.has_a("vpaint_remap") ? (R.B.truthy("vpaint_remap") ? 1 : 0) : 1;
-    R.run("shade_albedo", groups(npix),
-          {rast, st.t["uv_b"], vp, st.need("tri_mat_b", "blend"), st.need("tri_mat2_b", "blend"),
-           st.need("tri_has2_b", "blend"), st.need("tri_params_b", "blend"), texb, alb_b, wb},
-          Push().u(npix).i(T).u(remap));
+    std::vector<Tensor> ab{rast, st.t["uv_b"], vp, st.need("tri_mat_b", "blend"),
+                           st.need("tri_mat2_b", "blend"), st.need("tri_has2_b", "blend"),
+                           st.need("tri_params_b", "blend"), texb, alb_b, wb};
+    Push ap = Push().u(npix).i(T).u(remap);
+    ecc_args(R, st.need("tri_mid_b", "blend"), st.get("blend_vcb"), rast, ab, ap);
+    R.run("shade_albedo", groups(npix), ab, ap);
     st.t["alb_b"] = alb_b;
     R.rec("vp_b", vp.view(dims3(st)));
     R.rec("alb_b", alb_b);

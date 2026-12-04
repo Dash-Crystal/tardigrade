@@ -504,7 +504,11 @@ def render_window(mvp, eye, fwd, tsec=None):
                                                  and args.model_tint != "always"
                                                  and mid_op is not None)
                                else None,
-                               uv_l2=uv_l2)
+                               uv_l2=uv_l2,
+                               ecc=((mid_op, vc_o) if (ECC is not None
+                                                       and mid_op is not None
+                                                       and vc_o is not None)
+                                    else None))
             # --- GROUND-TRUTH MATERIAL-SURFACE COMBO AXES, albedo side ---
             if AOV_ON:
                 _aov("alb_shade", alb)
@@ -1204,6 +1208,18 @@ def render_window(mvp, eye, fwd, tsec=None):
                                                       tapsA_o)[..., 0]
                 if args.height_ch1 == "ao" and hc1 is not None:
                     ao_o = hc1 if ao_o is None else ao_o * hc1
+                if args.material_ao == "colour-alpha" and ECC is not None:
+                    # FIXES.md #9 measurement: csgo_environment's material
+                    # occlusion IS the colour texel's alpha
+                    # (csgo_environment_ps_shaderquality1.glsl:566 _14713 =
+                    # clamp(mix(0, 1, pow(_22057.w, 1)))); the compiled
+                    # g_tColor carries TextureAmbientOcclusion in A (features
+                    # .vcs texture processor: AO -> channel 3). Layer-1 alpha
+                    # only (blend's per-layer AO levels / combine not ported).
+                    _gr = (ECC["ecc_fam"][mid_o] > 0)
+                    _ca = alb[..., 3].clamp(0, 1)
+                    ao_o = torch.where(_gr, _ca, ao_o if ao_o is not None
+                                       else torch.ones_like(_ca))
                 # === NON-WORLD FAMILIES: the surface set they own ==========
                 # The three families rewrite the normal, the roughness, the
                 # metalness and the AO the rest of the chain consumes, on
@@ -1762,7 +1778,9 @@ def render_window(mvp, eye, fwd, tsec=None):
                                  MTINT[sub_mid[m_bl][i_b]]
                                  if (MTINT is not None
                                      and args.model_tint != "always" and PBR)
-                                 else None)
+                                 else None,
+                                 ecc=((sub_mid[m_bl][i_b], vcb)
+                                      if ECC is not None else None))
             if AOV_ON:
                 _aov("alb_b", alb_b)
                 _aov("vp_b", vp_b)

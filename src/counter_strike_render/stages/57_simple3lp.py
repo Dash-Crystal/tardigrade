@@ -853,8 +853,91 @@ def gt_composite(base, rgb, a, mode, opacity):
     return out
 
 
+_ECC_Y = None
+
+
+def _ecc_srgb_to_linear(c):
+    """The vertex shader's own piecewise sRGB decode of the instance tint
+    (csgo_environment_blend_vs_base.glsl:126-154): c <= 0.04045 ? c *
+    0.0773993805 : (c * 0.947867334 + 0.0521327034) ^ 2.4."""
+    lo = c * 0.077399380505084991455078125
+    hi = (c * 0.947867333889007568359375
+          + 0.052132703363895416259765625).clamp(min=0) ** 2.400000095367431640625
+    return torch.where(c <= 0.040449999272823333740234375, lo, hi)
+
+
+def _ecc_apply(m, c):
+    """Column-vector colour matrix (translation in m[3], m[7], m[11]); the
+    convention MatrixColorCorrect2 itself produces (contrast pivot)."""
+    r = m[..., 0] * c[..., 0] + m[..., 1] * c[..., 1] + m[..., 2] * c[..., 2] + m[..., 3]
+    g = m[..., 4] * c[..., 0] + m[..., 5] * c[..., 1] + m[..., 6] * c[..., 2] + m[..., 7]
+    b = m[..., 8] * c[..., 0] + m[..., 9] * c[..., 1] + m[..., 10] * c[..., 2] + m[..., 11]
+    return torch.stack([r, g, b], -1)
+
+
+def _ecc_mask(pidx, uv):
+    """Bilinear-wrap fetch of the G-channel tint-mask page, same addressing
+    as sample_textures; pidx < 0 -> the texture default (white -> 1)."""
+    P = ECC["pages"]
+    if P.shape[0] == 0:
+        return torch.ones_like(uv[..., 0])
+    T_ = P.shape[1]
+    u = (uv[..., 0] % 1.0) * (T_ - 1)
+    v = (uv[..., 1] % 1.0) * (T_ - 1)
+    u0, v0 = u.floor().long(), v.floor().long()
+    u1, v1 = (u0 + 1) % T_, (v0 + 1) % T_
+    fu, fv_ = u - u0.float(), v - v0.float()
+    pi = pidx.clamp(min=0)
+    c00 = P[pi, v0, u0].float()
+    c01 = P[pi, v0, u1].float()
+    c10 = P[pi, v1, u0].float()
+    c11 = P[pi, v1, u1].float()
+    m = ((c00 * (1 - fu) + c01 * fu) * (1 - fv_)
+         + (c10 * (1 - fu) + c11 * fu) * fv_) / 255.0
+    return torch.where(pidx >= 0, m, torch.ones_like(m))
+
+
+def ecc_layer(srgb, mid, L, uv, vc):
+    """One layer of csgo_environment(_blend)'s colour chain, from the shader:
+
+        c1 = gate ? (Madj . c) : c                       blend_ps.glsl:594 (inner mix)
+        m  = clamp((tmC*(mask-0.5)+0.5)*tmB, 0, 1)        :593
+        c2 = mix(c1, Mfull . c, m)                        :594 (outer mix)
+        c3 = clamp(mix(c2, n*min(L/Ln, 3 L max(t)), w*m*mtgate), 0, 1)   :599-604
+        t  = sRGB->linear(instance tint), w = amount*(1 - min(t))         vs_base:198
+
+    in LINEAR light (the colour texture is sampled through an sRGB view);
+    csgo_environment (fam 1) binds the CC-only matrix, gate 0, tm (1,1),
+    mtgate 1 (csgo_environment_ps_shaderquality1.glsl:567-577), which the
+    graft already encodes per material. Returns sRGB-space albedo so the
+    rest of the pipeline (which linearises with ^2.2) is unchanged; the
+    decode here uses the same ^2.2 so a neutral material round-trips."""
+    lin = srgb.clamp(0, 1) ** 2.2
+    mf = ECC["ecc_mfull"][mid, L]
+    ma = ECC["ecc_madj"][mid, L]
+    gate = ECC["ecc_gate"][mid, L].unsqueeze(-1)
+    tmC = ECC["ecc_tm"][mid, L, 0]
+    tmB = ECC["ecc_tm"][mid, L, 1]
+    raw = _ecc_mask(ECC["ecc_tmask"][mid, L], uv)
+    m = ((tmC * (raw - 0.5) + 0.5) * tmB).clamp(0, 1).unsqueeze(-1)
+    c1 = torch.where(gate > 0, _ecc_apply(ma, lin), lin)
+    c2 = c1 + (_ecc_apply(mf, lin) - c1) * m
+    t = _ecc_srgb_to_linear(vc[..., :3].clamp(0, 1))
+    w = (ECC["ecc_amount"][mid] * (1.0 - t.min(-1).values)).unsqueeze(-1)
+    Y = torch.tensor([0.2125000059604644775390625, 0.7153999805450439453125,
+                      0.07209999859333038330078125], device=srgb.device)
+    Lc = (c2 * Y).sum(-1, keepdim=True)
+    n = torch.nn.functional.normalize(t.clamp(min=0.001000000047497451305389404296875), dim=-1)
+    Ln = (n * Y).sum(-1, keepdim=True)
+    mx = t.max(-1, keepdim=True).values
+    tint = n * torch.minimum(Lc / Ln, 3.0 * Lc * mx)
+    a = w * m * ECC["ecc_mtgate"][mid, L].unsqueeze(-1)
+    c3 = (c2 + (tint - c2) * a).clamp(0, 1)
+    return c3 ** (1.0 / 2.2)
+
+
 def shade_albedo(uv1, l1, l2, has2, params, blend_w,
-                 taps=None, mgate=None, uv_l2=None):
+                 taps=None, mgate=None, uv_l2=None, ecc=None):
     """Two-layer Source blend: layer1 -> layer2 by per-vertex weight.
 
     365 of 923 de_inferno materials are csgo_environment_blend; glTF's
@@ -893,6 +976,16 @@ def shade_albedo(uv1, l1, l2, has2, params, blend_w,
     uvB = uv1 if uv_l2 is None else uv_l2
     a2 = sample_textures(uvB, l2, taps)
     col2 = color_correct(a2[..., :3] * f2, t2, b2, c2, s2)
+    if ecc is not None and ECC is not None:
+        # FIXES.md #9: graded materials take the shader's own chain from
+        # the RAW texel (the legacy factor / colour_correct never ran in
+        # the engine); everything else keeps the legacy result.
+        mid, vc = ecc
+        fam = ECC["ecc_fam"][mid]
+        g = (fam > 0).unsqueeze(-1)
+        col1 = torch.where(g, ecc_layer(a1[..., :3], mid, 0, uv1, vc), col1)
+        col2 = torch.where(g & (fam == 2).unsqueeze(-1),
+                           ecc_layer(a2[..., :3], mid, 1, uvB, vc), col2)
     w = (blend_w * has2).clamp(0, 1).unsqueeze(-1)
     rgb = col1 * (1 - w) + col2 * w
     return torch.cat([rgb, a1[..., 3:]], dim=-1)
