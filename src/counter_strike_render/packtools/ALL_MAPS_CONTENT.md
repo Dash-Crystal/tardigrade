@@ -93,8 +93,11 @@ Both need a torch implementation and a Vulkan port before those surfaces are fai
   include `CTBar`, `Foyer`, `Warehouse`, `BackEntrance`; 1 with `SeaCliff`, `PopDog`,
   `DoubleDoors`, `Upper/LowerCatwalks` (none of these names exist in any map's
   `env_cs_place` set); 13 with no callouts at all. Their positions stand on no built map's
-  floors (best floor fit 0.37–0.47, vs 0.54–1.0 for identified replays). The 2000951
-  install may contain these maps; it was unreadable (see above).
+  floors (best floor fit 0.37–0.47, vs 0.54–1.0 for identified replays). **Checked
+  against 2000951 too (after the drive was remounted): not there either.** Its maps
+  (`allmaps/map_places_2000951.json`) add only `de_cbble` and `rush_001`; neither's callouts
+  or overview square fits any of the 27 (details and the three replay groups in
+  `src/vk_render/REPLAY_MAPS.md`). Nothing was copied from or built from 2000951 for this.
 - de_eldorado has no cube probes: `cube_extract_vpk.py` fails (`bc6.VTex` expects an
   extra-data block 4 its cubemap texture lacks). Production does not read cube probes.
 - The `de_ancient_night` variant is indistinguishable from `de_ancient` (identical place

@@ -24,6 +24,23 @@ map's world geometry, 32-unit cells, floor 0–96 units below). `de_ancient` and
 
 Decision basis: {'callout+floor agree': 125, 'callout only': 3, 'unidentified': 27}
 
+### The 27 unidentified replays: not in build 2000951 either (checked 2026-12-03)
+Checked against the coordinator machine's install (CS2 ClientVersion 2000951) by reading
+only each map's entity lump and the `resource/overviews/*.txt` entries
+(`packtools/allmaps/map_places_2000951.json`); no game data was copied. 2000951 adds
+`de_cbble` and `rush_001` vs 2000880 and drops `cs_shelter`, `de_boulder`, `de_fachwerk`.
+Scored on the callouts players actually STOOD IN (`location_index` events), not the
+catalog:
+
+| group | replays | evidence | best 2000951 map |
+|---|---|---|---|
+| A | 154 160 170 174 178 182 195 197 201 202 208 215 224 | the same single map: 27 common callouts (union 28) incl. Street, CTBar, Warehouse, Foyer, Truck, Squeaky, Stairwell, Elevator, Scaffolding; same footprint x≈[520,3660] y≈[-330,4280] | de_inferno, 41% of play-weighted callouts |
+| B | 166 167 168 173 176 177 181 184 185 192 207 217 223 | no callouts; same footprint x≈[-1970,1960] y≈[-1640,2300] | none (de_cbble / rush_001 overview squares do not contain it: slack −450…−750 / −6800) |
+| C | 186 | SeaCliff, PopDog, WineCellar, LongHall, Upper/LowerCatwalks, DoubleDoors | de_anubis, 48% |
+
+Each group is one map that neither install ships; no content can be built for them from
+the available game data.
+
 | replay | map | ticks | evidence |
 |---|---|---|---|
 | 0 | de_inferno | 11972 | callouts 17/17 (100%); floor 0.80 on de_inferno |
@@ -97,77 +114,77 @@ Decision basis: {'callout+floor agree': 125, 'callout only': 3, 'unidentified': 
 | 151 | de_overpass | 141451 | callouts 25/25 (100%); floor 0.93 on de_overpass |
 | 152 | de_overpass | 152408 | callouts 25/25 (100%); floor 0.94 on de_overpass |
 | 153 | de_ancient | 112635 | callouts 18/18 (100%); floor 0.92 on de_ancient |
-| 154 | UNIDENTIFIED | 21161 | callouts best de_inferno 41% of 27; floor best de_inferno 0.46 -- map absent from build 2000880 |
+| 154 | UNIDENTIFIED | 21161 | callouts best de_inferno 41% of 27; floor best de_inferno 0.46 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 155 | de_vertigo | 135095 | callouts 23/23 (100%); floor 0.77 on de_vertigo |
 | 156 | de_vertigo | 125637 | callouts 23/23 (100%); floor 0.76 on de_vertigo |
 | 157 | de_vertigo | 70073 | callouts 23/23 (100%); floor 0.79 on de_vertigo |
 | 158 | cs_office | 112348 | callouts 17/17 (100%); floor 0.55 on cs_office |
 | 159 | de_vertigo | 122725 | callouts 23/23 (100%); floor 0.76 on de_vertigo |
-| 160 | UNIDENTIFIED | 95380 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from build 2000880 |
+| 160 | UNIDENTIFIED | 95380 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 161 | de_vertigo | 75410 | callouts 23/23 (100%); floor 0.77 on de_vertigo |
 | 162 | de_vertigo | 76307 | callouts 23/23 (100%); floor 0.79 on de_vertigo |
 | 163 | de_vertigo | 126040 | callouts 23/23 (100%); floor 0.81 on de_vertigo |
 | 164 | de_vertigo | 134922 | callouts 23/23 (100%); floor 0.75 on de_vertigo |
 | 165 | de_vertigo | 94811 | callouts 23/23 (100%); floor 0.78 on de_vertigo |
-| 166 | UNIDENTIFIED | 36968 | callouts best de_vertigo 0% of 0; floor best de_train 0.41 -- map absent from build 2000880 |
-| 167 | UNIDENTIFIED | 22948 | callouts best de_vertigo 0% of 0; floor best de_train 0.40 -- map absent from build 2000880 |
-| 168 | UNIDENTIFIED | 115623 | callouts best de_vertigo 0% of 0; floor best de_train 0.37 -- map absent from build 2000880 |
+| 166 | UNIDENTIFIED | 36968 | callouts best de_vertigo 0% of 0; floor best de_train 0.41 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 167 | UNIDENTIFIED | 22948 | callouts best de_vertigo 0% of 0; floor best de_train 0.40 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 168 | UNIDENTIFIED | 115623 | callouts best de_vertigo 0% of 0; floor best de_train 0.37 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
 | 169 | de_train | 148534 | callouts 16/16 (100%); floor 0.99 on de_train |
-| 170 | UNIDENTIFIED | 114967 | callouts best de_inferno 39% of 28; floor best de_inferno 0.37 -- map absent from build 2000880 |
+| 170 | UNIDENTIFIED | 114967 | callouts best de_inferno 39% of 28; floor best de_inferno 0.37 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 171 | de_train | 89533 | callouts 16/16 (100%); floor 0.99 on de_train |
 | 172 | de_ancient | 128865 | callouts 18/18 (100%); floor 0.92 on de_ancient |
-| 173 | UNIDENTIFIED | 111547 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.40 -- map absent from build 2000880 |
-| 174 | UNIDENTIFIED | 118013 | callouts best de_inferno 39% of 28; floor best de_inferno 0.33 -- map absent from build 2000880 |
+| 173 | UNIDENTIFIED | 111547 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.40 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 174 | UNIDENTIFIED | 118013 | callouts best de_inferno 39% of 28; floor best de_inferno 0.33 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 175 | de_inferno | 105869 | callouts 23/24 (96%); floor 0.92 on de_inferno |
-| 176 | UNIDENTIFIED | 142220 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.41 -- map absent from build 2000880 |
-| 177 | UNIDENTIFIED | 138423 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from build 2000880 |
-| 178 | UNIDENTIFIED | 103995 | callouts best de_inferno 39% of 28; floor best de_inferno 0.40 -- map absent from build 2000880 |
+| 176 | UNIDENTIFIED | 142220 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.41 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 177 | UNIDENTIFIED | 138423 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 178 | UNIDENTIFIED | 103995 | callouts best de_inferno 39% of 28; floor best de_inferno 0.40 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 179 | de_anubis | 117081 | callouts 28/28 (100%); floor 0.90 on de_anubis |
 | 180 | de_nuke | 133922 | callouts 29/29 (100%); floor 0.71 on de_nuke |
-| 181 | UNIDENTIFIED | 101803 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from build 2000880 |
-| 182 | UNIDENTIFIED | 89744 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from build 2000880 |
+| 181 | UNIDENTIFIED | 101803 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 182 | UNIDENTIFIED | 89744 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 183 | de_train | 114315 | callouts 16/16 (100%); floor 0.98 on de_train |
-| 184 | UNIDENTIFIED | 12580 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.41 -- map absent from build 2000880 |
-| 185 | UNIDENTIFIED | 127519 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from build 2000880 |
-| 186 | UNIDENTIFIED | 136478 | callouts best de_anubis 36% of 28; floor best cs_office 0.17 -- map absent from build 2000880 |
+| 184 | UNIDENTIFIED | 12580 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.41 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 185 | UNIDENTIFIED | 127519 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 186 | UNIDENTIFIED | 136478 | callouts best de_anubis 36% of 28; floor best cs_office 0.17 -- map absent from builds 2000880 AND 2000951; group C (SeaCliff/PopDog callouts) |
 | 187 | cs_italy | 162996 | callouts 16/16 (100%); floor 0.90 on cs_italy |
 | 188 | de_nuke | 102259 | callouts 29/29 (100%); floor 0.73 on de_nuke |
 | 189 | de_inferno | 111867 | callouts 23/24 (96%); floor 0.93 on de_inferno |
 | 190 | de_nuke | 199691 | callouts 29/29 (100%); floor 0.77 on de_nuke |
 | 191 | de_nuke | 109000 | callouts 29/29 (100%); floor 0.75 on de_nuke |
-| 192 | UNIDENTIFIED | 98264 | callouts best de_vertigo 0% of 0; floor best de_train 0.43 -- map absent from build 2000880 |
+| 192 | UNIDENTIFIED | 98264 | callouts best de_vertigo 0% of 0; floor best de_train 0.43 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
 | 193 | de_inferno | 90838 | callouts 22/23 (96%); floor 0.91 on de_inferno |
 | 194 | de_inferno | 147955 | callouts 23/24 (96%); floor 0.92 on de_inferno |
-| 195 | UNIDENTIFIED | 123025 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from build 2000880 |
+| 195 | UNIDENTIFIED | 123025 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 196 | de_train | 116081 | callouts 16/16 (100%); floor 1.00 on de_train |
-| 197 | UNIDENTIFIED | 111795 | callouts best de_inferno 39% of 28; floor best de_inferno 0.33 -- map absent from build 2000880 |
+| 197 | UNIDENTIFIED | 111795 | callouts best de_inferno 39% of 28; floor best de_inferno 0.33 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 198 | de_train | 110665 | callouts 16/16 (100%); floor 1.00 on de_train |
 | 199 | de_train | 78145 | callouts 16/16 (100%); floor 0.99 on de_train |
 | 200 | de_train | 25250 | callouts 16/16 (100%); floor 0.99 on de_train |
-| 201 | UNIDENTIFIED | 107131 | callouts best de_inferno 39% of 28; floor best de_inferno 0.38 -- map absent from build 2000880 |
-| 202 | UNIDENTIFIED | 112623 | callouts best de_inferno 39% of 28; floor best de_inferno 0.34 -- map absent from build 2000880 |
+| 201 | UNIDENTIFIED | 107131 | callouts best de_inferno 39% of 28; floor best de_inferno 0.38 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
+| 202 | UNIDENTIFIED | 112623 | callouts best de_inferno 39% of 28; floor best de_inferno 0.34 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 203 | de_train | 87483 | callouts 16/16 (100%); floor 0.99 on de_train |
 | 204 | de_train | 92519 | callouts 16/16 (100%); floor 1.00 on de_train |
 | 205 | de_train | 119886 | callouts 16/16 (100%); floor 0.99 on de_train |
 | 206 | de_train | 86185 | callouts 16/16 (100%); floor 0.99 on de_train |
-| 207 | UNIDENTIFIED | 96832 | callouts best de_vertigo 0% of 0; floor best de_dust2 0.39 -- map absent from build 2000880 |
-| 208 | UNIDENTIFIED | 90935 | callouts best de_inferno 39% of 28; floor best de_inferno 0.34 -- map absent from build 2000880 |
+| 207 | UNIDENTIFIED | 96832 | callouts best de_vertigo 0% of 0; floor best de_dust2 0.39 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 208 | UNIDENTIFIED | 90935 | callouts best de_inferno 39% of 28; floor best de_inferno 0.34 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 209 | cs_office | 162704 | callouts 15/15 (100%); floor 0.59 on de_train |
 | 210 | de_nuke | 97274 | callouts 29/29 (100%); floor 0.76 on de_nuke |
 | 211 | de_nuke | 139330 | callouts 28/28 (100%); floor 0.75 on de_nuke |
 | 212 | cs_italy | 26439 | callouts 14/14 (100%); floor 0.77 on cs_italy |
 | 213 | cs_italy | 146252 | callouts 16/16 (100%); floor 0.89 on cs_italy |
 | 214 | de_vertigo | 131254 | callouts 23/23 (100%); floor 0.80 on de_vertigo |
-| 215 | UNIDENTIFIED | 114724 | callouts best de_inferno 39% of 28; floor best de_inferno 0.34 -- map absent from build 2000880 |
+| 215 | UNIDENTIFIED | 114724 | callouts best de_inferno 39% of 28; floor best de_inferno 0.34 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 216 | de_train | 149734 | callouts 16/16 (100%); floor 0.99 on de_train |
-| 217 | UNIDENTIFIED | 135637 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.40 -- map absent from build 2000880 |
+| 217 | UNIDENTIFIED | 135637 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.40 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
 | 218 | cs_italy | 130481 | callouts 17/17 (100%); floor 0.88 on cs_italy |
 | 219 | de_train | 149460 | callouts 16/16 (100%); floor 0.99 on de_train |
 | 220 | de_overpass | 146896 | callouts 24/24 (100%); floor 0.94 on de_overpass |
 | 221 | de_nuke | 132355 | callouts 29/29 (100%); floor 0.76 on de_nuke |
 | 222 | de_inferno | 175232 | callouts 23/24 (96%); floor 0.94 on de_inferno |
-| 223 | UNIDENTIFIED | 136868 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from build 2000880 |
-| 224 | UNIDENTIFIED | 123751 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from build 2000880 |
+| 223 | UNIDENTIFIED | 136868 | callouts best de_vertigo 0% of 0; floor best de_inferno 0.39 -- map absent from builds 2000880 AND 2000951; group B (one unknown no-callout map) |
+| 224 | UNIDENTIFIED | 123751 | callouts best de_inferno 39% of 28; floor best de_inferno 0.36 -- map absent from builds 2000880 AND 2000951; group A (one unknown map: Street/CTBar/Warehouse/Foyer/Truck callouts) |
 | 225 | de_train | 165116 | callouts 16/16 (100%); floor 0.98 on de_train |
 | 226 | de_vertigo | 90320 | callouts 23/23 (100%); floor 0.80 on de_vertigo |
 | 227 | de_nuke | 123416 | callouts 29/29 (100%); floor 0.74 on de_nuke |
