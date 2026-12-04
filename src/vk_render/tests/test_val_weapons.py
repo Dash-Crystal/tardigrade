@@ -1,7 +1,7 @@
 """Weapon draws of the playermodel pass (passes_players.py) against torch.
 
 Fixtures (ws-2): the production dumps WITH weapons,
-`~/tardigrade-render/aov/inferno_p0_<view>_prodw3/chunk*.npz` (8 frames per
+`~/tardigrade-render/aov/inferno_p0_<view>_prodw4/chunk*.npz` (8 frames per
 view, 2 per chunk; REFERENCE_DUMPS.md), whose `pm_*_w_<weapon>` arrays are
 the gated weapon capture sites in 75_playermodel.py (AOVS.md), and the weapon
 bundles in `content/weapons/`. Override with VKR_PMW_AOV (directory holding
@@ -37,7 +37,7 @@ VIEWS = ("ego", "gow", "sm64", "ac")
 
 
 def _dir(v):
-    return os.path.join(AOV, f"inferno_p0_{v}_prodw3")
+    return os.path.join(AOV, f"inferno_p0_{v}_prodw4")
 
 
 def _have(v):

@@ -291,3 +291,54 @@ full `--content-root`: ego/gow/sm64/ac 8/8 PASS each, minimum PSNR 92.65 / 97.26
 Suites: core 23, parity 12, geom 9, light 4, surf 6, players 21, weapons 16,
 export 6 (+2 skip), native 2 (+1 skip), e2e 4, repo 146 + 1 known failure
 (`test_aov_sites_are_gated`, fixed on the phase-6 branch).
+
+## 7. Sun occlusion polarity and shadow-acne culling, settled against real CS2
+
+**Question (from #6).** `atten = csm * (1 - dot(bakedOcc, (1,0,0,0)))`, and the
+decoded `direct_light_shadows` channel x is ~1 on most texels, so the dynamic sun
+barely reaches world pixels. Inverted / mis-decoded, or correct?
+
+**Ground truth.** The `gt_calib_p0` folder's provenance is stale (its 4 md5s do
+not match the files, which are frames of a later capture), so the GT used is the
+gtq corpus from `GT_QUALITY_LEVEL_MANIFEST.json`: 48 teleport poses on de_inferno
+(`~/poseset48.json` on ws-1, sha256 `1c348b80…` = the manifest's), CS2 build
+2000880. Two captures: `base_fsr0` (preset 0, FSR off) and `preset3` (the
+production preset). Rendered at 960x540 (`--fsr-detail 0` at preset 0, because
+`--fsr-detail 3` currently crashes at `90_selftestsb.py:903`: the frame comes back
+at the FSR raster size 566x318 — not investigated). GT resized 1920x1080 →
+960x540; luminance metrics; pose 0 excluded from the fitted table (the capture log
+marks the first pose unsettled and its framing visibly differs).
+
+| capture | variant | gain/bias-fitted PSNR | NCC | NCC wins |
+|---|---|---|---|---|
+| base_fsr0 | as-is, 2-front | 22.25 | 0.806 | |
+| base_fsr0 | **as-is, 1-front** | **23.12** | **0.841** | 41/47 vs as-is 2-front |
+| base_fsr0 | inverted (1 - occ) | 19.83 | 0.620 | |
+| preset3 | as-is, 2-front | 22.39 | 0.817 | |
+| preset3 | **as-is, 1-front** | **22.88** | **0.836** | 37/47 vs as-is 2-front |
+| preset3 | inverted | 19.62 | 0.609 | |
+
+Unfitted, 48 poses, blurred-luminance NCC (lighting structure): preset 0 as-is
+0.853, inverted 0.648, occlusion ignored 0.809; inverted wins no pose at either
+preset. Every variant is ~17–31 luminance levels brighter than CS2 and greyer
+(missing red/orange tints) — a separate exposure / material-tint gap, not
+addressed here.
+
+**Decision.** (1) The occlusion reading stays as it is: the real game supports
+`1 - occ.x`, so #6's "sun switched off" reading was wrong as a diagnosis — where
+the mask is set the sun is carried by the baked lightmap, and the captures agree.
+(2) The `--cullmode-12` default changes from `2-front` to `1-front`
+(`stages/01_part.py`): better on both presets once the global brightness bias is
+removed, and it removes the diamond shadow acne `2-front` leaves on sunlit walls.
+Both Vulkan paths take `GT_CSM_DEPTH` from torch / the bundle, so they follow
+with no code change. On the two Dust2 windows (tower, crates) the change alters
+0.0% of pixels.
+
+Images (scratchpad): `sunocc_acne_cmp.png` (GT | 2-front | 1-front | inverted on
+poses 43, 18, 0), `sunocc_dust2_cull.png`.
+
+**Parity after #7 (`_prodw4`).** `--vk-check`: ego/gow/sm64/ac 8/8 PASS, PSNR
+98–104 dB, max |d| <= 1, lod/culling EQUAL. Suites: core 23, parity 12, geom 9,
+light 4, surf 6, players 21, weapons 16, export 6 (+2 skip), native 2 (+1 skip),
+e2e 4, repo 146 + the known `test_aov_sites_are_gated` failure (fixed on the
+phase-6 branch).

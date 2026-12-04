@@ -1201,8 +1201,16 @@ parser.add_argument("--front-face-cull", type=int, choices=(0, 1),
                          "without changing the material) -- two "
                          "mechanisms, implemented as two things.")
 parser.add_argument("--cullmode-12", choices=("2-front", "1-front"),
-                    default="2-front",
-                    help="WHICH OF CullMode 1 AND 2 IS THE FRONT FACE IS "
+                    default="1-front",
+                    help="DEFAULT '1-front' IS DECIDED BY GROUND TRUTH, not "
+                         "by shipped data: against real CS2 captures of the "
+                         "48-pose de_inferno set (gtq base_fsr0 and preset3, "
+                         "src/vk_render/FIXES.md #7) '1-front' beats "
+                         "'2-front' on gain/bias-fitted NCC in 41/47 and "
+                         "37/47 poses (0.841 vs 0.806, 0.836 vs 0.817) and "
+                         "removes the diamond shadow acne '2-front' leaves "
+                         "on sunlit walls. "
+                         "WHICH OF CullMode 1 AND 2 IS THE FRONT FACE IS "
                          "NOT DETERMINED by any shipped data. psrs §4.1 "
                          "fixes the partition {0} vs {1,2} and the pairing "
                          "(axis=0 <-> 1, axis=1 <-> 2) by set equality, "
@@ -1211,9 +1219,9 @@ parser.add_argument("--cullmode-12", choices=("2-front", "1-front"),
                          "declared name, and that nothing else in the six "
                          "packages disambiguates it. So it is a FLAG, not "
                          "a constant: '2-front' is the doc's tentative "
-                         "reading and the default only because it is the "
-                         "doc's; '1-front' is the equally-supported "
-                         "alternative. Both are reachable and "
+                         "reading (the default until the GT comparison); "
+                         "'1-front' is what the captures support. Both are "
+                         "reachable and "
                          "--gt-lighting-selftest checks they produce "
                          "different depth atlases, so the ambiguity stays "
                          "a live fork instead of a buried choice.")
