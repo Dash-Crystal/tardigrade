@@ -540,6 +540,62 @@ def render_window(mvp, eye, fwd, tsec=None):
                 if args.material_reference:
                     rgb_g = gt_material_reference(rgb_g, x_gt)
                 alb = torch.cat([rgb_g, alb[..., 3:]], dim=-1)
+            if args.vc_tint != "off" and vc_o is not None and FAMILY:
+                # FIXES.md #8: the painted COLOR_0 tint on the environment
+                # families, which the pack's vcmode columns never enable.
+                _vsel = torch.zeros_like(alb[..., 0], dtype=torch.bool)
+                for _fn in ("csgo_environment.vfx", "csgo_environment_blend.vfx"):
+                    if _fn in FAM_NAMES:
+                        _vsel |= MAT_FAM[mid_op] == FAM_NAMES.index(_fn)
+                _vrgb = alb[..., :3]
+                _vcc = vc_o[..., :3].clamp(0, 1)
+                if args.vc_tint == "hue":
+                    _vt = gt_vertex_color_tint(
+                        _vrgb, vc_o, torch.ones_like(_vrgb[..., 0]), None)
+                elif args.vc_tint == "mul":
+                    _vt = _vrgb * _vcc
+                else:
+                    # per-layer: tint ONE layer of the two-layer blend
+                    # (g_nVertexColorMode1 / 2); single-layer materials
+                    # count as layer 1.
+                    _h2 = sub_has2[m_op][i_o]
+                    _c1 = shade_albedo(uv_o, mat_o, sub_mat2[m_op][i_o], _h2,
+                                       sub_params[m_op][i_o],
+                                       torch.zeros_like(w_eff), tapsC_o,
+                                       uv_l2=uv_l2)[..., :3]
+                    _c2 = shade_albedo(uv_o, mat_o, sub_mat2[m_op][i_o],
+                                       torch.ones_like(_h2),
+                                       sub_params[m_op][i_o],
+                                       torch.ones_like(w_eff), tapsC_o,
+                                       uv_l2=uv_l2)[..., :3]
+                    _w = (w_eff * _h2).clamp(0, 1).unsqueeze(-1)
+                    _blend = (_h2 > 0).unsqueeze(-1)
+                    if args.vc_tint == "model":
+                        # model tint per layer: layer N *= mix(1, COLOR_0,
+                        # g_flModelTintAmount * g_bModelTintN), gates READ
+                        # from the vmat by graft_mat_params.py.
+                        if MAT_MTINT is None:
+                            raise SystemExit(
+                                "REFUSED: --vc-tint model needs mat_mtint "
+                                "in the pack (graft_mat_params.py)")
+                        _mt = MAT_MTINT[mid_op]
+                        _k1 = (_mt[..., 0] * _mt[..., 2]).unsqueeze(-1)
+                        _k2 = (_mt[..., 1] * _mt[..., 2]).unsqueeze(-1)
+                        _t1 = 1 + (_vcc - 1) * _k1
+                        _t2 = 1 + (_vcc - 1) * _k2
+                        _vt = torch.where(_blend,
+                                          _c1 * _t1 * (1 - _w) + _c2 * _t2 * _w,
+                                          _c1 * _t1)
+                    elif args.vc_tint == "mul1":
+                        _vt = _c1 * _vcc * (1 - _w) + _c2 * _w
+                    else:
+                        _vt = torch.where(_blend,
+                                          _c1 * (1 - _w) + _c2 * _vcc * _w,
+                                          _c1 * _vcc)
+                    # keep whatever the GTSURF steps did on top of the blend
+                    _vt = _vt + (_vrgb - (_c1 * (1 - _w) + _c2 * _w))
+                alb = torch.cat([torch.where(_vsel.unsqueeze(-1), _vt, _vrgb),
+                                 alb[..., 3:]], dim=-1)
             if VMAT:
                 rgb_o = alb[..., :3]
                 if args.blend_border and band is not None:
