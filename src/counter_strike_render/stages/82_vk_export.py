@@ -684,13 +684,8 @@ if args.export_bundle:
             raise SystemExit(f"REFUSED: --export-bundle {root} already holds "
                              f"a bundle; give an empty directory")
         print(f"EXPORT BUNDLE -> {root}", flush=True)
-        W = _xb.BundleWriter(root)
-        reads = _xb.all_pass_reads()
-        outputs, sw, sh = _xb_outputs()
-        world = _xb_world(W)
-        t_static = time.time()
 
-        # ---- the walk: warm-up call (state only), then the schedule ----
+        # ---- warm-up call (state only), BEFORE anything is written ----
         warm = min(args.batch, len(rows))
         sched = _xb_schedule()
         # The warm-up is the REAL one (90_selftestsb.py:363-371): it is the
@@ -709,12 +704,26 @@ if args.export_bundle:
                               TIME_S[:warm])
             torch.cuda.synchronize()
             del _
-        except torch.cuda.OutOfMemoryError:
-            print("WARMUP OOM — skipping (will JIT-compile during first "
-                  "real frame)", flush=True)
-            torch.cuda.empty_cache()
+        except torch.cuda.OutOfMemoryError as e:
+            # A real render may skip a failed warm-up (90_selftestsb), but a
+            # bundle may NOT: the warm-up builds setup state the bundle
+            # records (AOPROXY_SET, _WATER_NOISE, pm_script's state), so
+            # continuing wrote a silently wrong bundle. Nothing has been
+            # written yet (the writer starts below), so refuse cleanly.
+            raise SystemExit(
+                f"REFUSED: --export-bundle: the torch warm-up render ran out "
+                f"of GPU memory ({e.__class__.__name__}); its setup state "
+                f"(AOPROXY_SET, _WATER_NOISE, player script state) would be "
+                f"missing from the bundle. Nothing was written to {root}. "
+                f"Free the GPU or lower --batch and re-export.")
         WARMING_UP[0] = False
         torch.cuda.empty_cache()
+
+        W = _xb.BundleWriter(root)
+        reads = _xb.all_pass_reads()
+        outputs, sw, sh = _xb_outputs()
+        world = _xb_world(W)
+        t_static = time.time()
         _XB["record"] = True
         for index, (begin, bsz) in enumerate(sched):
             VS_FRAME0[0] = begin
@@ -905,7 +914,7 @@ if args.export_bundle:
               f"{len(rngs)} vis ranges, {len(inst_i)} player instances, "
               f"{sum(len(b['poses']) for b in _XB['bundles'])} unique poses, "
               f"{len(W.table)} arrays, {W.nbytes / 2**20:.1f} MiB; "
-              f"world static {t_static - t_start:.1f}s, walk "
+              f"warm-up + world static {t_static - t_start:.1f}s, walk "
               f"{t_walk - t_static:.1f}s, write {t_end - t_walk:.1f}s; "
               f"player check {_XB['check']}; missing keys {miss or 'none'}",
               flush=True)

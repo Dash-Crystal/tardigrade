@@ -120,5 +120,28 @@ class VkBackendFlags(unittest.TestCase):
                     n += 1
         self.assertGreater(n, 30)
 
+    def test_export_refuses_on_warmup_oom_before_writing(self):
+        # A warm-up OOM used to be printed and skipped, writing a bundle
+        # without the state the warm-up builds (AOPROXY_SET, _WATER_NOISE,
+        # pm_script). The handler must refuse (SystemExit), and the warm-up
+        # must run before the BundleWriter exists, so nothing is written.
+        import ast
+        tree = ast.parse(_src("82_vk_export.py"))
+        run = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and n.name == "_xb_run")
+        handlers = [h for t in ast.walk(run) if isinstance(t, ast.Try)
+                    for h in t.handlers
+                    if h.type is not None and "OutOfMemoryError" in ast.unparse(h.type)]
+        self.assertTrue(handlers, "no OutOfMemoryError handler in _xb_run")
+        for h in handlers:
+            raises = [n for n in ast.walk(h) if isinstance(n, ast.Raise)]
+            self.assertTrue(raises and all("SystemExit" in ast.unparse(r.exc)
+                                           for r in raises),
+                            "warm-up OOM must raise SystemExit (refuse)")
+        src = ast.unparse(run)
+        self.assertLess(src.index("RENDER_WINDOW("), src.index("BundleWriter("),
+                        "warm-up must run before the bundle writer is created")
+
+
 if __name__ == "__main__":
     unittest.main()
