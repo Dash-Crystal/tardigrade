@@ -1,0 +1,42 @@
+#version 460
+// cull_expand.comp -- one alpha class's face list of one inner chunk, in
+// torch's `sub_faces[m_class]` order (80_render_window.py:57-66 + :172-174),
+// from cull_lod.comp's exclusive slot prefix:
+//   ids[i] = cls_rows[rows_base + slot_off[s] + (i - pfx[s])]
+//   s = the last slot with pfx[s] <= i  (for i < total that slot's visible row
+//       count is > 0, so s is the slot holding output row i)
+// cls_rows (static) lists, per class and per slot s = lv*C + c in ascending
+// s, the class's GLOBAL face rows (into the level-concatenated LOD_* tables)
+// of cluster c's level-lv segment in table order.  Pure index work: exact.
+//
+// Buffers: b0 pfx int32 (the chunk's class prefix, S entries at pfx_base)
+//          b1 slot_off int32 (S, this class's at off_base)
+//          b2 cls_rows int32 (all classes)
+//          b3 ids int32 (n) out
+// Push: n, S, pfx_base, off_base, rows_base.   Dispatch: ceil(n/256).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Pfx { int pfx[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SlotOff { int slot_off[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Rows { int cls_rows[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Ids { int ids[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint S;
+    uint pfx_base;
+    uint off_base;
+    uint rows_base;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint lo = 0u, hi = pc.S - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1;
+        if (uint(pfx[pc.pfx_base + mid]) <= i) lo = mid; else hi = mid - 1u;
+    }
+    uint j = i - uint(pfx[pc.pfx_base + lo]);
+    ids[i] = cls_rows[pc.rows_base + uint(slot_off[pc.off_base + lo]) + j];
+}
