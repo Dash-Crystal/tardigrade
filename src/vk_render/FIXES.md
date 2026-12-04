@@ -624,3 +624,58 @@ production default or kernel changed (references and parity unaffected).
 **Not done.** The per-frame controller (needs the unrecovered L reduction), its
 Vulkan/C++ port, and new GT numbers — there is nothing new to score until the
 radiance gap is found.
+
+## 11. The ~2.3x brightness gap is NOT in the lighting magnitudes (evidence; no change)
+
+**Question.** After #9 (engine material colour) and #10 (exposure band 0.8-1.1, fixed
+post chain), GT still needed our pre-post radiance divided by ~2.26. Is it the lightmap /
+irradiance decode, the probe field, or the sun units? Tools: `vk_render/tools/gt_units/`.
+GT = `preset3` capture (48 poses, build 2000880), inverted through the decompiled chain
+`pow(sRGB(Hable(min(2.8*e*x, m7))*m8), r_fullscreen_gamma*0.4545)` (r0_m0) at e = 1.
+
+**Measured (no fitted quantity):**
+- **BC6H decode is exact.** `sh_check.py`: the solid-angle mean of our BC6H-decoded
+  `env_cubemap_array.vtex_c` faces vs the float `CUBEMAP_RADIANCE_SH` stored in the same
+  file (mean = Y00*c00): **0.9998** median over 116 probes (IQR 0.9986-1.0006, every
+  channel). The lightmap and sky cube use the same decoder and format (19, unsigned).
+- **The lightmap is used raw by the engine**: `csgo_environment_ps` composes
+  `(direct + lm.xyz * ao) * albedo*(1-metal)` (:1227-1241), no intensity uniform.
+- **The factor is common to the SKY.** `regions.py` (poses 18, 43): sky 2.28 / 2.36 (tight
+  IQR), sun-lit 2.36 / 2.54, baked-only 2.51 / 2.01. Our sky is `cube * 1.6` with the cube
+  BC6H-exact and 1.6 read from the engine's own sky constants (07_part.py, wallA2 capture).
+  Neither lightmap, probe, sun nor albedo touches the sky -> a lighting-magnitude error
+  cannot explain it.
+- **It is a pure scale, not a transfer-curve error.** `curve_test.py`: under the sRGB display
+  reading the geometry ratio is flat across display levels 0.15-0.9 (2.2-2.8) and the sky
+  2.2-2.4; the alternative "linear display" (an _SRGB->UNORM blit decoding the output) swings
+  0.49-1.46 and is rejected. `gamma_scan.py`: no display exponent k (r_fullscreen_gamma
+  != 2.2) with or without the real colour-correction LUT gives a flat ratio near 1.
+- **It is constant across poses**, not scene-adaptive. `perpose.py` (7 poses, fresh renders):
+  2.02-2.44, median 2.24, while GT mean display luminance spans 0.21-0.62 (dark interiors 6,
+  22 and bright exteriors 2, 18 agree; corr -0.27). A free `0.18/L` exposure would move it
+  strongly; a pinned or fixed scalar does not.
+- **Ruled out from the files:** `.vpost` `m_flExposureBias` = 0.0 (`vpost.py`, full KV3 dump)
+  -> `_4349._m0` = 1; `post_processing_volume` is `master: true` (map-wide band 0.8-1.1,
+  `ppvol.py`); the sky-material scale in libclient (`0xda2e8f-0xda2f2e`:
+  `2^g_flBrightnessExposureBias * 2^g_flRenderOnlyExposureBias` via `V_powf(2.0, .)`, read
+  from the material that owns `g_tSkyTexture`) is a SKY scale, already inside the captured
+  1.6; CTonemapSystem's getter (vtable slot 1, `0x395280`) returns the controller output
+  unchanged.
+
+**Conclusion.** Our scene radiance is engine-exact for the sky and its lighting terms use the
+data raw as the engine does; the ~2.24x is a **scene-wide scalar between the HDR scene buffer
+and the Hable curve** in the GT capture: effective `_4459._m0 * _4349._m0 ~ 0.446` (constant),
+where the derived band says the controller alone gives 0.8-1.1. So the per-view
+`g_flToneMapScalarLinear` (view constant offset 288) carries more than the controller output,
+or the GT capture ran with a non-default value. Not recovered: the libclient code that fills
+offset 288 (behind a virtual call; libscenesystem prints it at view +0x9d8). A single RenderDoc
+capture of CS2 at one GT pose (RenderDoc 1.40 and `~/cs2-rdcap-inner.sh` exist on ws-1) reading
+set 1 / binding 1 offset 288 settles it; no fitted constant is shipped meanwhile.
+
+**Also found:** de_inferno_prefab.vpost has `m_bHasColorCorrection: true` with a 32^3 RGBA8
+LUT (`[b][g][r]` layout, mean |LUT - identity| 0.043): a contrast S-curve on neutrals
+(0.097->0.020, 0.29->0.235, 0.58->0.58, 0.87->0.91). The #8 inversion assumed an identity LUT;
+the LUT variant should be part of the display chain once the post variant that runs is known.
+
+**Changed.** Nothing in the renderer (production, references and parity unaffected); the
+analysis tools are added under `src/vk_render/tools/gt_units/`.
