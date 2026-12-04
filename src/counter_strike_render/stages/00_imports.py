@@ -845,6 +845,15 @@ parser.add_argument("--cc-mode", choices=("off", "tint", "sat", "full"),
                     default="tint",
                     help="Source per-layer colour correction to apply")
 parser.add_argument("--no-cc", action="store_true", help="alias for off")
+parser.add_argument("--material-colour", choices=("engine", "legacy"),
+                    default="engine",
+                    help="csgo_environment(_blend) layer colour. engine: the "
+                         "shader's own per-layer chain (colour matrices built "
+                         "by CS2's material system, tint mask from g_tHeightN "
+                         ".g, luminance-preserving instance model tint; "
+                         "csgo_environment_blend_ps.glsl:589-604), used only "
+                         "when the pack carries colour_graft.py's ecc_* "
+                         "tables. legacy: the previous path. FIXES.md #9.")
 parser.add_argument("--blend-channel", type=int, default=0,
                     help="SUPERSEDED: which COLOR_0 channel to read when "
                          "--blend-weight is color0. COLOR_0 is NOT the "

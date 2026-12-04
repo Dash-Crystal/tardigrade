@@ -617,6 +617,28 @@ face_mat2_0 = _g2["face_mat2"].to(device).long()
 face_has2_0 = _g2["face_has2"].to(device).float()
 face_sec_0 = _g2["face_secondary"].to(device).float()
 face_params_0 = _g2["face_params"].to(device)
+# --- ENGINE MATERIAL COLOUR (FIXES.md #9) ------------------------------
+# packtools/fam_analysis/colour_graft.py writes, per material, the colour
+# matrices CS2's material system builds at load time (computed by the
+# game's own libmaterialsystem2 functions), the gates and the real tint-mask
+# pages (G of g_tHeightN). csgo_environment / csgo_environment_blend shade
+# them per layer exactly as csgo_environment_blend_ps.glsl:589-604 does;
+# see shade_albedo. Present in the pack -> on by default (it is the shader's
+# own data, nothing fitted); --material-colour legacy keeps the old path.
+ECC = None
+if data.get("ecc_fam") is not None and args.material_colour == "engine":
+    ECC = {k: data[k].to(device) for k in (
+        "ecc_fam", "ecc_mfull", "ecc_madj", "ecc_gate", "ecc_tm",
+        "ecc_mtgate", "ecc_amount", "ecc_tmask")}
+    ECC["ecc_fam"] = ECC["ecc_fam"].long()
+    ECC["ecc_tmask"] = ECC["ecc_tmask"].long()
+    ECC["pages"] = data["ecc_tmask_pages"].to(device)
+    print(f"engine material colour: {int((ECC['ecc_fam'] > 0).sum())} materials "
+          f"graded, {ECC['pages'].shape[0]} tint-mask pages "
+          f"({data.get('ecc_src', '?')[:160]})", flush=True)
+elif data.get("ecc_fam") is None and args.material_colour == "engine":
+    print("engine material colour: pack carries no ecc_* tables "
+          "(colour_graft.py); legacy colour path", flush=True)
 _fm = data.get("face_alpha_mode")
 face_mode0 = (torch.zeros(len(faces0), dtype=torch.long, device=device)
               if _fm is None else _fm.to(device).long())
