@@ -153,7 +153,20 @@ Addition to the layout above: a third group `sched/` holds the ragged tables.
   order; `sched/pm_inst_i (I,6)` [frame, draw, slot, pose, ent_j, team];
   `sched/pm_inst_f (I,5)` [cos, sin, x, y, z] f32; `sched/hud_px (P,2)` [y, x]
   painted with `frames/hud_color` (session sink only).
-- Players: `static/pm.<kind>.<name>.pose_{pos,nrm,tan}` (P, nv, 3) = every UNIQUE
+- Players, `players.mode == "gpu-skin"` (default): NO skinned poses are stored.
+  `static/pm.<kind>.<name>.pose_*` holds only pose 0 (team bind / weapon zeros);
+  `pm_inst_i[:,3]` = anim id + 1 (0 = that base pose). `players.anims`: per unique
+  (clip, t) the local bones torch sampled (`anim_t/anim_q` f32 at `anim_off`,
+  `anim_clip`), per clip its parents and socket tracks (`clip_sock`: wpn,
+  wpnHand_L, wpnHand_R); per bundle `anim`: `loc`, `nrm_src`/`tan_src` (source
+  axes), team skin `index/weight/dead`, `bind_t/bind_q`, `maps` (palette join per
+  clip), weapon `part` + `root_bind` + `sockets`. vkr_render composes, builds the
+  palette (native/anim_core.hpp) and skins on the GPU (shaders/pm_skin.comp, f64)
+  -- bit-equal to pm_pose_arrays / pm_weapon_geom (BUILD.md "GPU skinning"). The
+  t of each anim is the t torch's pose / socket caches would pose at (the exporter
+  simulates both caches from PM_POSE_T / PM_WPN_T).
+- Players, `--export-pose-stacks` (`players.mode == "pose-stacks"`, verification):
+  `static/pm.<kind>.<name>.pose_{pos,nrm,tan}` (P, nv, 3) = every UNIQUE
   skinned pose (pose 0 = bind / zeros), plus `.tri .uv .mat_of_tri .page<mi>.<slot>`.
   Placed vertices = `export_bundle.player_vertices` (float32, no FMA:
   `r0=a2*s+a0*c; r2=a2*c-a0*s; pos=((r0+y)*S,(a1+z)*S,(r2+x)*S)`), bit-equal to

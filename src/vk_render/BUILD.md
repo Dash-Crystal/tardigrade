@@ -379,3 +379,60 @@ quality level; streams round-robin over the queues.
 **End to end** (`vkr_render`, 444-frame bundle, batch-2 schedule, video only, `--repeat 3`
 interleaved): vk-h264 125-128 fps, libx264 117-121 fps (one stream is render-bound;
 round 1 of libx264 measured 10.5 fps while another agent held GPU 1 at 28 GB/100%).
+
+## GPU skinning (players.mode `gpu-skin`, default)
+
+The exporter no longer skins players. It keeps the decision code (pm_script /
+clip choice, unchanged Python) and, per unique (clip, t), ships the local bones
+torch sampled (`anim_script.sample_block`, ~2 KB). vkr_render composes them,
+builds the bone palette / weapon socket transforms (`native/anim_core.hpp`,
+float64, numpy's op order) and poses every vertex on the GPU
+(`shaders/pm_skin.comp`, float64, all `precise`) into a per-draw pose stack;
+`pm_place.comp` places it as before. `--export-pose-stacks` restores the CPU
+stacks for verification (`tools/skin_check.py`, `export_bundle.player_vertices`).
+
+Why sampling stays in the exporter: torch's CPU `acos`/`sin` are MKL VML HA
+kernels (`torch.backends.mkl`): 7.5% / 4.7% of float32 results differ by 1 ulp
+from both SLEEF and correctly-rounded values, so no C++ port is bit-exact.
+
+The anim of an instance is the t torch's caches would pose at: `pm_pose_arrays`
+returns the pose of the FIRST t that filled `(bundle, clip, round(t,4))` and
+clears at > 512 entries; weapons hang on `PM_WPN_POSE` (first fill per
+`(clip, round(t,4))`, never cleared). 71_muzzle_flash.py now records those t
+(`PM_POSE_T`, `PM_WPN_T`, bookkeeping only); the exporter simulates both caches
+starting from the warm-up render's state.
+
+Exactness (ws-1 GPU 0, Inferno replay 0 unless noted):
+
+| check | result |
+|---|---|
+| compose / palette / socket vs numpy (`tools/anim_ref_check.py`, 1,144 clips) | 0 of 5.3M / 6.5M / 72k float64 values differ |
+| `pm_skin.comp` vs torch's CPU poses (`tools/skin_check.py`), 2-agent session, 3 windows | 2,280 poses, 0 of 198M float32 values differ |
+| two-socket items (Dual Berettas, Molotov, Shadow Daggers close-ups) | 256 poses, 0 differing values; 16/16 frames identical |
+| frames vs the pose-stack bundle, 2-agent session (2,444 frames) | 0 differ (*) |
+| vs torch `_prodw4` PNGs (ws-2), ego / gow / sm64 / ac | 8/8 each, worst PSNR 102.3 / 97.5 / 98.9 / 97.0 dB, max \|d\| 1 |
+| vs fresh torch PNGs, de_dust2 replay 19 tower / crates (with players) | 8/8 each, identical (PSNR inf) |
+
+(*) with `static/VOL.npy` and `static/MAT_UVSCALE.npy` taken from the same export:
+torch's setup builds those with float atomics, so two exports of one run differ
+there (1-code pixels in ~9% of frames) whatever the player path.
+
+Cost (2-agent ego session, 2,444 frames, 38,724 player instances):
+
+| | pose stacks (CPU skinning) | GPU skinning |
+|---|---|---|
+| export walk | 125.4 s | 1.6 s |
+| export total (wall) | 2 min 18 s | 13 s |
+| bundle | 7.5 GB (8,464 poses) | 4.6 GB (6,662 samples; rest is world static) |
+| vkr_render, no video | 376.8 fps | 368.9 fps (playermodels +0.044 ms GPU, +0.05 ms host) |
+
+10-agent full-length ego session (replay 0, 40,613 frames, 565,270 instances):
+export 48 s (walk 26.9 s, peak RSS 6.1 GB, no OOM -- the pose path OOM'd), bundle
+4.9 GB (93,974 samples), vkr_render 396.7 fps without video, 393.6 fps with
+libx264 (10 mp4s, 104 s): about 2.5 min end to end against torch's 114 min.
+
+The off-frustum player cull (skip-work) bounds a GPU-skinned instance by
+`max sum|w| * max(|loc| + |t_bone|)` (looser than the posed box, so it culls
+less but never a visible instance); an anim whose every instance is culled is
+not skinned. `VKR_PM_HOST_PLACE` needs pose stacks and refuses otherwise.
+`VKR_SKIN_DUMP=1` + `--aov-dump` records each draw's stack (`pm_skin_*`).
