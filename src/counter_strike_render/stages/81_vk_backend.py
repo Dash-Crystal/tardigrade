@@ -544,7 +544,8 @@ if args.backend == "vulkan":
                       "fwd": fwd[c0:c1],
                       "tsec": tsec[c0:c1] if tsec is not None else None,
                       "batch_mvp": mvp, "batch_eye": eye,
-                      "per_frame_visible": bst["per_frame_visible"],
+                      "per_frame_visible": bst.get("per_frame_visible"),
+                      "cull": bst.get("cull"),   # passes_frame GPU decision
                       "c0": c0, "c1": c1, "aov": {}, "check": check,
                       "aov_on": check}
                 empty = False
