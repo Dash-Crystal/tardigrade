@@ -57,8 +57,11 @@ def main(argv):
 
     exact = {"frames": 0, "pass": 0, "psnr_min": 1e9, "max_abs": 0,
              "px_over_1": 0, "px_total": 0, "missing": 0}
+    in_bundle = {int(s["index"]) for s in m["outputs"]["agents"]}
     for a in sorted(d for d in os.listdir(tpng) if d.startswith("a")):
         ai = int(a[1:])
+        if ai not in in_bundle:          # torch run covered more agents
+            continue
         for f in sorted(os.listdir(os.path.join(tpng, a))):
             fi = int(f[1:6])
             r = row_of.get((ai, fi))

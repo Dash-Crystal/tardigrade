@@ -55,5 +55,28 @@ player colour space/clips, two-part weapons) the remaining deliberate quirks are
 - Water on Inferno is drawn by the opaque pass (water_fancy never reaches a pixel).
 - Final encode truncates (`(x*255).to(uint8)`), then the 5-tap horizontal blur.
 
-## Full-match results
-(filled in from the phase-6 run; see below)
+## Full-match results (replay 0, ego view, ws-2 GPU 0, batch 24, production argv)
+Code: torch side and native side both from vk-phase6 at 7a5bddc/40c56dc (post FIXES
+#1-#5; before FIXES #6/#7 and the decoded Inferno family table -- the native export
+pins `--fam-side` to the pre-15:23 file the torch run loaded, sha1 6684b1c0a044).
+
+| | frames | wall | fps | peak VRAM |
+|---|---|---|---|---|
+| torch, 10 agents (`--png-every 64`, ~1 % cost) | 40,613 | 1:53:41 | 6.0 | 31.3 GB |
+| native export (p0+p1 full length) | 6,035 | 6:01 | 16.7 | 22.5 GB |
+| native `vkr_render` (same bundle, libx264) | 6,035 | 0:14.8 | **422** | 9.8 GB |
+| native end to end (export + render) | 6,035 | 6:16 | 16.0 | |
+
+- Exact frames: 95 sampled frames (every 64th, both agents, HUD masked) all pass the
+  gate, max |d| 1, 0 px > 1 code (`tools/fullmatch_compare.py`).
+- Decoded videos: torch-decoded vs native-decoded median 53.6 dB (p0) / 99 dB (p1),
+  offset 0 always best (no misalignment); each side vs its own frames is 36-40 dB
+  (libx264 crf 23 + yuv420p), so frame-gate thresholds do not apply to decoded mp4s.
+- Bottleneck is now the export walk (Python per-frame decisions + CPU skinning,
+  ~17 fps): a full 10-agent ego export projects to ~39 min (+ ~1.6 min render) vs
+  torch's 114 min, ~2.8x end to end. The bundle stores every unique skinned pose
+  (30,222 for 2 agents -> 15 GB; ~100 GB projected for 10 agents): exporting bone
+  palettes and skinning on the GPU is the next step for production use.
+- All 10 agents x 4 views natively was not completed: on the shared node the native
+  export was OOMed by other jobs on the same GPU and, once, terminated by an external
+  SIGTERM after 39.5 min (logged in `wt-phase6/fm/log/`).
