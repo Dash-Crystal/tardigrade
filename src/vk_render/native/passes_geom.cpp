@@ -74,7 +74,8 @@ static void pass_raster(Renderer& R, St& st) {
             continue;
         }
         Tensor r = R.scratch("geom.rast_" + s, dims4(st, 4));
-        R.raster(clip, tri, st.B, V, (uint32_t)tri.dim(0), st.H, st.W, r);
+        if (st.multi) R.raster_ranged(clip, tri, st.lay.at(s), V, st.H, st.W, r);
+        else R.raster(clip, tri, st.B, V, (uint32_t)tri.dim(0), st.H, st.W, r);
         st.t["rast_" + s] = r;
         Tensor out = R.scratch("geom.uv_" + s, dims4(st, 2));
         R.run("interpolate", groups(npix), {r, uv_attr, tri, out}, Push().u(npix).u(2));
@@ -239,9 +240,9 @@ static void pass_sky_pass(Renderer& R, St& st) {
     // inv(chunk mvp) per frame -- computed by the exporter with torch's own
     // op on the chunk's batch (frames/sky_inv; FIXES.md #2)
     std::vector<float> inv(size_t(st.B) * 16);
-    for (int i = 0; i < st.B; i++) memcpy(&inv[i * 16], R.B.frame_row("sky_inv", st.c0 + i), 64);
+    for (int i = 0; i < st.B; i++) memcpy(&inv[i * 16], R.B.frame_row("sky_inv", st.frame_at(i)), 64);
     Tensor invb = R.upload_vec("geom.sky_inv", {st.B, 4, 4}, DType::F32, inv);
-    int tb = st.B;   // torch inverts the chunk's own batch (gemm when 1)
+    int tb = st.multi ? st.orig_B : st.B;   // torch inverts the chunk's own batch (gemm when 1)
     double th = R.B.af("sky_cube_zrot", 115.0) * 3.141592653589793 / 180.0;
     auto push = [&](uint32_t wa) {
         return Push().u(st.B).u(st.H).u(st.W).i(N).f((float)std::cos(th)).f((float)std::sin(th))

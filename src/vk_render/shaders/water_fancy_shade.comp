@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // water_fancy_shade.comp -- csgo_water_fancy, the BLEND-class family path.
 //
 // Ports
@@ -115,6 +116,10 @@ layout(std430, set = 0, binding = 13) readonly buffer SceneZ { float scene_z[]; 
 layout(std430, set = 0, binding = 14) readonly buffer Frame { float frame[]; };
 layout(std430, set = 0, binding = 15) buffer CxBuf { float cx_buf[]; };
 layout(std430, set = 0, binding = 16) buffer AlbB { vec4 alb_b[]; };
+// pass_id bit2 (value 4, vkr_render multi-frame pass): each layer is its own
+// torch chunk -- counts at frame[B*7 + 3*b], and an uncovered pixel's fallback
+// face is that layer's first blend face lb[b]. Python binds a dummy here.
+layout(std430, set = 0, binding = 17) readonly buffer LB { uint lb[]; };
 
 layout(push_constant) uniform PC {
     uint npix;
@@ -249,9 +254,13 @@ VKR_DEFINE_SAMPLE_U8(sample_fam, famtex, pc.TF)
 // small helpers
 // ---------------------------------------------------------------------
 vec3 wpos_at(uint q) { return vec3(wpos[3u*q], wpos[3u*q+1u], wpos[3u*q+2u]); }
+int face_at(uint q) {
+    int i = vkr_tid(rast_b[q].w) - 1;           // (rast.w.long()-1).clamp(min=0)
+    if (i < 0) i = ((pc.pass_id & 4u) != 0u) ? int(lb[q / (uint(pc.H) * uint(pc.W))]) : 0;
+    return i;
+}
 int mid_at(uint q) {
-    int i = max(int(rast_b[q].w) - 1, 0);   // (rast.w.long()-1).clamp(min=0)
-    return f_mid[i];
+    return f_mid[face_at(q)];
 }
 float sum2_t(vec2 v) { precise float s = v.x + v.y; return s; }
 
@@ -389,7 +398,7 @@ void main() {
     if (p >= pc.npix) return;
     uint HW = uint(pc.H) * uint(pc.W);
     if ((pc.pass_id & 2u) != 0u) {
-        uint t = (pc.npix / HW) * 7u;
+        uint t = (pc.npix / HW) * 7u + (((pc.pass_id & 4u) != 0u) ? 3u * (p / HW) : 0u);
         g_n_iter = floatBitsToInt(frame[t]);
         g_ssr_n = floatBitsToInt(frame[t + 1u]);
         g_inv_ssr_n = frame[t + 2u];
@@ -403,7 +412,7 @@ void main() {
     int y = int(rem / uint(pc.W));
     int x = int(rem - uint(y) * uint(pc.W));
 
-    int fi = max(int(rast_b[p].w) - 1, 0);
+    int fi = face_at(p);
     int mid = f_mid[fi];
     bool on = mat_fam[mid] == pc.fam_water;
 

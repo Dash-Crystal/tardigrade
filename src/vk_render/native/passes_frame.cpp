@@ -29,9 +29,12 @@ struct FaceTab { const char* lod; const char* sfx; int words; };
 
 static void pass_lod_select(Renderer& R, St& st) {
     auto& B = R.B;
-    if (st.chunk_index < 0) throw std::runtime_error("lod_select: no chunk record");
-    const ChunkRec& c = B.chunks.at(st.chunk_index);
-    if (c.empty) { st.empty_view = true; return; }
+    std::vector<int> cids = st.multi ? st.chunk_ids : std::vector<int>{st.chunk_index};
+    if (cids.empty() || cids[0] < 0) throw std::runtime_error("lod_select: no chunk record");
+    if (!st.multi && B.chunks.at(cids[0]).empty) { st.empty_view = true; return; }
+    for (int ci : cids)
+        if (B.chunks.at(ci).empty)   // the driver renders empty chunks alone (black)
+            throw std::runtime_error("lod_select: empty chunk inside a multi-frame pass");
     st.empty_view = false;
     if (json_truthy(B.g("VS_ON")))
         throw std::runtime_error("REFUSED: vkr_render: the vertex stage (VS_ON) is not ported");
@@ -50,6 +53,12 @@ static void pass_lod_select(Renderer& R, St& st) {
     const NpyArray& vr = B.sched("vis_ranges");
     std::vector<int32_t> runs[3], offs[3];
     int64_t cnt[3] = {0, 0, 0};
+    // per-layer triangle offsets per class (multi-frame pass): layer b's faces
+    // are [lay[b], lay[b+1]) of the concatenation, in that chunk's own order
+    std::vector<uint32_t> lay[3];
+    for (int ci : cids) {
+    const ChunkRec& c = B.chunks.at(ci);
+    for (int k = 0; k < 3; k++) lay[k].push_back((uint32_t)cnt[k]);
     for (int r = 0; r < c.range_count; r++) {
         const int32_t* rr = vr.as<int32_t>() + 2 * size_t(c.range_begin + r);
         int32_t f = rr[0], end = rr[0] + rr[1];
@@ -65,6 +74,14 @@ static void pass_lod_select(Renderer& R, St& st) {
             f = e;
             k++;
         }
+    }
+    }
+    for (int k = 0; k < 3; k++) {
+        if (cnt[k] >= (int64_t(1) << 30))
+            // kernels decode ids with vkr_tid (exact past 2^24); tri indices are
+            // int32 x 3 (the driver sizes multi-frame passes to stay below)
+            throw std::runtime_error("lod_select: >= 2^30 faces in one class of one pass");
+        lay[k].push_back((uint32_t)cnt[k]);
     }
     if (B.has_static("MAT_FAM") && !R.has_stat("LOD_FAM")) {
         // per-face MAT_FAM[LOD_MATID] (passes_geom._mat_fam over the face table), once
@@ -96,6 +113,7 @@ static void pass_lod_select(Renderer& R, St& st) {
     for (int k = 0; k < 3; k++) {
         std::string s(1, cls[k]);
         int64_t n = cnt[k];
+        if (st.multi) st.lay[s] = lay[k];
         if (!n) {
             st.t.erase("tri_" + s);
             for (auto& [key, lod] : tabs[k]) st.t.erase(key);

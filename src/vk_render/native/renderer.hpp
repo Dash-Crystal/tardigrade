@@ -76,6 +76,18 @@ struct St {
     bool empty_view = false;
     int chunk_index = -1;                      // sched/chunks row (inner chunk)
     int call = -1;                             // sched/calls row (batch)
+    // Multi-frame pass (vkr_render --cams-per-pass N > 1): the B layers are B
+    // separate torch chunks of ONE frame each (possibly different calls /
+    // agents). Every per-chunk quantity stays per layer: face lists are
+    // concatenated with per-layer triangle ranges (`lay`), the camera rows come
+    // from `fr`, and the chunk-level reductions torch makes (s3lp any, water
+    // loop counts, `_sft`) are evaluated per layer.
+    bool multi = false;
+    std::vector<int> fr;                       // absolute frame of each layer
+    std::vector<int> chunk_ids;                // sched/chunks row of each layer
+    std::map<std::string, std::vector<uint32_t>> lay;   // class -> B+1 triangle offsets
+    int orig_B = 0;                            // torch's chunk size per layer (1)
+    int frame_at(int b) const { return multi ? fr.at(b) : c0 + b; }
     bool has(const std::string& k) const { auto it = t.find(k); return it != t.end() && bool(it->second); }
     Tensor get(const std::string& k) const { auto it = t.find(k); return it == t.end() ? Tensor{} : it->second; }
     Tensor need(const std::string& k, const char* who) const {
@@ -122,6 +134,8 @@ public:
     void run(const std::string& kernel, uint32_t gx, const std::vector<Tensor>& bufs, const Push& p);
     void raster(const Tensor& pos, const Tensor& tri, uint32_t Bn, uint32_t V, uint32_t T,
                 uint32_t H, uint32_t W, const Tensor& out);
+    void raster_ranged(const Tensor& pos, const Tensor& tri, const std::vector<uint32_t>& layers,
+                       uint32_t V, uint32_t H, uint32_t W, const Tensor& out);
 
     // ---- buffers -----------------------------------------------------------
     // pooled device buffer `key` (capacity grows; contents undefined)

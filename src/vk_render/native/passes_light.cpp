@@ -479,7 +479,11 @@ static void sun_specular(Renderer& R, St& st) {
         tail(rgb, flags);
         Tensor sel = R.scratch("light.composed_sel", rgb.shape);
         uint64_t nw = rgb.nbytes() / 4;
-        R.run("pm_select", groups(nw), {rgb0, rgb, st.t["emis_flag"], sel}, Push().u(nw).u(1));
+        if (st.multi)       // per frame: emis exists iff THAT frame's chunk had an s3lp pixel
+            R.run("frame_select", groups(nw), {rgb0, rgb, st.t["emis_flag"], sel},
+                  Push().u(nw).u(nw / uint64_t(st.B)).u(8).u(1));
+        else
+            R.run("pm_select", groups(nw), {rgb0, rgb, st.t["emis_flag"], sel}, Push().u(nw).u(1));
         rgb = sel;
     } else {
         tail(rgb, flags);
