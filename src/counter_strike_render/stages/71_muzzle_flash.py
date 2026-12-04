@@ -485,6 +485,9 @@ PM_CLIPS_NOTE = [None]      # why there is none, printed once
 PM_SCRIPT = [_anim.Scripter()]
 PM_PREV_ROW = {}            # entity key -> the previous row the scripter saw
 PM_POSE_CACHE = {}          # (bundle, clip, t) -> (pos, nrm, tan) in world axes
+PM_POSE_T = {}              # same keys -> the exact t_sec the cached pose was
+                            # computed at (read by the scene-bundle exporter,
+                            # which poses on the GPU from these t; no effect here)
 PM_EVENT_COUNT = {}         # event -> entity-frames that chose it
 PM_ANIM_NOTE = []           # the SKINNED-live line, printed once
 PM_ORPHAN_NOTE = set()      # bundles whose orphan report has been printed
@@ -520,6 +523,7 @@ PM_ANIM_MOVED = [0.0]       # max vertex displacement vs bind, metres
 # is not reused here even before its view-space placement disqualifies it.
 PM_WPN_POSE = {}            # (clip, t) -> (mq, mt) of the rig's `wpn` bone
 PM_WPN_SOCK = {}            # (clip, t) -> {wpnHand_L/R: (mq, mt) or None}
+PM_WPN_T = {}               # (clip, t) -> the exact t_sec the sockets were posed at
 # rig hand sockets for two-part items (FIXES.md #5)
 PM_HAND_SOCKETS = {"L": "wpnHand_L", "R": "wpnHand_R"}
 PM_WBUNDLES = {}            # basename -> model-space weapon bundle
@@ -1513,6 +1517,7 @@ def pm_pose_arrays(name, b, clip, t_sec):
     _wk = (clip["clip"], round(float(t_sec), 4))
     if _wk not in PM_WPN_POSE:
         _wi = _anim.bone_track(blk, "wpn")
+        PM_WPN_T[_wk] = float(t_sec)
         PM_WPN_POSE[_wk] = (None if _wi is None
                             else (mq[_wi].copy(), mt[_wi].copy()))
         _socks = {}
@@ -1612,7 +1617,9 @@ def pm_pose_arrays(name, b, clip, t_sec):
                   flush=True)
     if len(PM_POSE_CACHE) > 512:
         PM_POSE_CACHE.clear()
+        PM_POSE_T.clear()
     PM_POSE_CACHE[key] = out
+    PM_POSE_T[key] = float(t_sec)
     return out
 
 

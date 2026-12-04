@@ -35,6 +35,14 @@ if args.export_bundle:
         "bundles": [],       # [{kind, name, src, poses: [(p,n,t)], hash: {}}]
         "bundle_ix": {},     # (kind, name) -> index
         "pose_memo": {},     # id(tensor) -> (tensor, pose id)
+        # GPU-skinning mode (default; --export-pose-stacks restores the CPU
+        # pose stacks): one row per unique (clip, t) the walk poses at
+        "anims": [],         # [(clip index, t float32 (nt,3), q float32 (nt,4))]
+        "anim_ix": {},       # (clip path, t) -> anim index
+        "clips": [],         # [(clip dict, block)]
+        "clip_ix": {},       # clip path -> clip index
+        "simp": None,        # PM_POSE_CACHE simulation: key -> t it was posed at
+        "simw": None,        # PM_WPN_POSE simulation: (clip, t) -> t posed at
         "hud_px": [],        # per frame (N,2) int32 (y, x)
         "check": {"calls": 0, "draws": 0, "max_abs": 0.0, "mismatch": 0},
         "record": False,
@@ -139,6 +147,99 @@ if args.export_bundle:
         _XB["pose_memo"][k] = (refs, pid)
         return pid
 
+    def _xb_clip(clip, blk):
+        ci = _XB["clip_ix"].get(clip["clip"])
+        if ci is None:
+            ci = len(_XB["clips"])
+            _XB["clip_ix"][clip["clip"]] = ci
+            _XB["clips"].append((clip, blk))
+        return ci
+
+    def _xb_anim(clip, blk, t):
+        """Anim id of (clip, t): the clip's local bones SAMPLED BY TORCH
+        (anim_script.sample_block, as pm_pose_arrays samples them). The
+        sampling stays here because torch's CPU acos/sin are MKL VML kernels
+        nothing else reproduces bit-exactly; compose, palette and the vertex
+        blend are vkr_render's (native/anim_core.hpp, shaders/pm_skin.comp)."""
+        k = (clip["clip"], float(t))
+        ai = _XB["anim_ix"].get(k)
+        if ai is None:
+            ci = _xb_clip(clip, blk)
+            tt, qq, _s = _anim.sample_block(blk, float(t), clip["duration"],
+                                            clip["frames"])
+            ai = len(_XB["anims"])
+            _XB["anim_ix"][k] = ai
+            _XB["anims"].append((ci, np.ascontiguousarray(
+                np.asarray(tt, np.float32)), np.ascontiguousarray(
+                np.asarray(qq, np.float32))))
+        return ai
+
+    def _xb_sim_init():
+        """The pose and socket caches as torch left them (the warm-up render
+        fills both before the walk), keyed exactly as pm_pose_arrays keys
+        them, valued by the t each entry was really posed at."""
+        if _XB["simp"] is None:
+            _XB["simp"] = {k: PM_POSE_T[k] for k in PM_POSE_CACHE}
+            _XB["simw"] = dict(PM_WPN_T)
+
+    def _xb_sim_pose(name, b, clip, t):
+        """pm_pose_arrays' cache behaviour WITHOUT the skinning: the (t,
+        block) whose pose torch would return for this call, or (None, None)
+        where it returns None (bind). A hit returns the pose of the FIRST t
+        that filled the key (round(t, 4)); a miss poses at t, fills the
+        socket cache once per (clip, t) key, and clears the pose cache when
+        it holds more than 512 entries -- all as 71_muzzle_flash.py does."""
+        _xb_sim_init()
+        key = (name, clip["clip"], round(float(t), 4))
+        simp = _XB["simp"]
+        blk = _skin.block_for(clip, PM_CLIPS[0].skeleton)
+        if key in simp:
+            return simp[key], blk
+        if b.get("skin") is None or blk is None:
+            return None, None
+        wk = (clip["clip"], round(float(t), 4))
+        if wk not in _XB["simw"]:
+            _XB["simw"][wk] = float(t)
+        if len(simp) > 512:
+            simp.clear()
+        simp[key] = float(t)
+        return float(t), blk
+
+    def _xb_weapon_anim(wb, e):
+        """pm_weapon_geom's decision for one slot: the anim id of the socket
+        pose its weapon is hung on (+1), or 0 where it is not placed."""
+        if e is None or e.get("_clip") is None:
+            return 0
+        clip = e["_clip"]
+        wk = (clip["clip"], round(float(e["_t"]), 4))
+        tw = _XB["simw"].get(wk)
+        if tw is None:
+            return 0
+        blk = _skin.block_for(clip, PM_CLIPS[0].skeleton)
+        socks = ([wb["_sockets"][k][1] for k in ("L", "R")]
+                 if wb.get("_sockets") is not None else ["wpn"])
+        if blk is None or any(_anim.bone_track(blk, sn) is None
+                              for sn in socks):
+            return 0
+        return _xb_anim(clip, blk, tw) + 1
+
+    def _xb_record_ids(kind_i, bi, nslots, sel, pids, b0, B):
+        call = _XB["call"]
+        d = len(_XB["draws"])
+        _XB["draws"].append([call, kind_i, bi, nslots])
+        for i in range(B):
+            f = _XB["row2f"][b0 + i]
+            for k, (j, e) in enumerate(sel[i]):
+                th = math.radians(float(e["yaw"]))
+                _XB["inst_i"].append([f, d, k, pids[i][k], j,
+                                      _XB_TEAM.get(str(e.get("team")), -1)])
+                _XB["inst_f"].append([np.float32(math.cos(th)),
+                                      np.float32(math.sin(th)),
+                                      np.float32(float(e["x"])),
+                                      np.float32(float(e["y"])),
+                                      np.float32(float(e["z"]))])
+        return d
+
     def _xb_record_draw(kind_i, bi, nslots, sel, geo_pos, geo_nrm, geo_tan,
                         b0, B):
         call = _XB["call"]
@@ -223,6 +324,9 @@ if args.export_bundle:
         for i in range(B):
             pm_script(per_frame[i], ticks[i])
         rec = _XB["record"]
+        if not args.export_pose_stacks:
+            _xb_players_anim(B, b0, per_frame, rec)
+            return
         used = sorted({e.get("_bundle") for f in per_frame for e in f
                        if e.get("_bundle")})
         for team in used:
@@ -286,6 +390,69 @@ if args.export_bundle:
                                                per_slot=wgeo[i][2])
                                 for i in range(B)]))
             _xb_check_draw(d, B, b0, ref)
+
+    def _xb_players_anim(B, b0, per_frame, rec):
+        """_xb_players with the poses recorded as anim ids instead of skinned:
+        the same draws, slots and order as playermodel_pass, and the same
+        cache behaviour as pm_slot_geom / pm_weapon_geom (simulated)."""
+        if HV_FRAMES:
+            raise SystemExit("REFUSED: --export-bundle with --hv-capture: "
+                             "hypervisor bone poses are not exported for GPU "
+                             "skinning; use --export-pose-stacks")
+        used = sorted({e.get("_bundle") for f in per_frame for e in f
+                       if e.get("_bundle")})
+        for team in used:
+            sel = [[(j, e) for j, e in enumerate(f)
+                    if e.get("_bundle") == team] for f in per_frame]
+            nslots = max(len(s_) for s_ in sel)
+            if nslots == 0:
+                continue
+            b = PM_BUNDLES[team]
+            ents_of = [[e for _j, e in s_] for s_ in sel]
+            # pm_slot_geom(team, b, ents_of[i], nslots), frame by frame
+            pids = []
+            for i in range(B):
+                row = []
+                for k in range(nslots):
+                    e = ents_of[i][k] if k < len(ents_of[i]) else None
+                    pid = 0
+                    if PM_CLIPS[0] is not None and e is not None \
+                            and e.get("_clip") is not None:
+                        t_eff, blk = _xb_sim_pose(team, b, e["_clip"], e["_t"])
+                        if t_eff is not None:
+                            pid = _xb_anim(e["_clip"], blk, t_eff) + 1
+                    row.append(pid)
+                pids.append(row)
+            nv = int(b["pos"].shape[0])
+            if int(b["tri"].shape[0]) * nslots == 0 or nslots * nv == 0:
+                continue
+            if not rec:
+                continue
+            bi = _xb_bundle("team", team, (b["pos"], b["nrm"], b["tan"]))
+            _xb_record_ids(0, bi, nslots, sel, pids, b0, B)
+        for wname in sorted({e.get("_weapon") for f in per_frame for e in f
+                             if e.get("_weapon")}):
+            wsel = [[(j, e) for j, e in enumerate(f)
+                     if e.get("_weapon") == wname] for f in per_frame]
+            wslots = max(len(s_) for s_ in wsel)
+            if not wslots:
+                continue
+            wb = PM_WBUNDLES[wname]
+            wnv = wb["loc"].shape[0]
+            if int(wb["tri"].shape[0]) * wslots == 0:
+                continue
+            wents = [[e for _j, e in s_] for s_ in wsel]
+            _xb_sim_init()
+            pids = [[_xb_weapon_anim(wb, wents[i][k] if k < len(wents[i])
+                                     else None) for k in range(wslots)]
+                    for i in range(B)]
+            if not any(p for row in pids for p in row):
+                continue
+            if not rec:
+                continue
+            wzero = torch.zeros((wnv, 3), device=device, dtype=torch.float32)
+            bi = _xb_bundle("weapon", wname, (wzero, wzero, wzero))
+            _xb_record_ids(1, bi, wslots, wsel, pids, b0, B)
 
     def _xb_window(mvp, eye, fwd, tsec):
         """render_window's decision skeleton (80_render_window.py:15-102,
@@ -592,6 +759,122 @@ if args.export_bundle:
                                                        None))
         return g
 
+    def _np(t, dt):
+        t = t.cpu().numpy() if hasattr(t, "cpu") else np.asarray(t)
+        return np.ascontiguousarray(t.astype(dt))
+
+    def _xb_palette_map(skin, ids):
+        """skin_anim.bone_transforms' join, precomputed per (bundle, clip):
+        >= 0 the rig track of a palette bone the clip poses; -1 identity
+        (unsubstituted orphan); <= -2 copy palette bone (-m - 2) (the
+        nearest posed ancestor that is in the palette)."""
+        pal = list(skin["palette"])
+        pidx = {nm: i for i, nm in enumerate(pal)}
+        anc = skin.get("palette_ancestors") or [[]] * len(pal)
+        m = []
+        for i, nm in enumerate(pal):
+            if nm in ids:
+                m.append(ids.index(nm))
+                continue
+            chain = [c for c in (anc[i] or []) if c in ids and c in pidx]
+            m.append(-(pidx[chain[0]]) - 2 if chain else -1)
+        return np.asarray(m, np.int32)
+
+    def _xb_anim_static(W, tag, kind, b):
+        """What pm_skin.comp needs, in pm_pose_arrays' own frames: `loc`
+        (SOURCE axes) and nrm/tan mapped back to source axes, the skin
+        binding, the dead-vertex mask (sum of weights <= 1e-6, computed here
+        exactly as torch computes it), the palette binds and, per exported
+        clip, the palette join. Weapons: the part of each vertex and each
+        part's root bind + rig socket (pm_weapon_geom)."""
+        skin = b["skin"]
+        nrm = _pm_to_src_axes_np(_np(b["nrm"], np.float32))
+        tan = _pm_to_src_axes_np(_np(b["tan"], np.float32))
+        A = {"loc": W.put("static", f"{tag}.loc", _np(b["loc"], np.float32)),
+             "nrm_src": W.put("static", f"{tag}.nrm_src",
+                              np.ascontiguousarray(nrm)),
+             "tan_src": W.put("static", f"{tag}.tan_src",
+                              np.ascontiguousarray(tan))}
+        if kind == "team":
+            idx = _np(skin["index"], np.int64)
+            wgt = _np(skin["weight"], np.float32)
+            idx = idx.reshape(idx.shape[0], -1)
+            wgt = wgt.reshape(wgt.shape[0], -1)
+            dead = (wgt.astype(np.float64).sum(1, keepdims=True) <= 1e-6)
+            maps = np.stack([_xb_palette_map(skin, list(blk["bone_ids"]))
+                             for _c, blk in _XB["clips"]]) \
+                if _XB["clips"] else np.zeros((0, len(skin["palette"])),
+                                              np.int32)
+            A.update({
+                "index": W.put("static", f"{tag}.skin_index",
+                               idx.astype(np.int32)),
+                "weight": W.put("static", f"{tag}.skin_weight", wgt),
+                "dead": W.put("static", f"{tag}.skin_dead",
+                              dead[:, 0].astype(np.int32)),
+                "bind_t": W.put("static", f"{tag}.bind_t",
+                                _np(skin["bind_t"], np.float32)),
+                "bind_q": W.put("static", f"{tag}.bind_q",
+                                _np(skin["bind_q"], np.float32)),
+                "maps": W.put("static", f"{tag}.palette_maps", maps),
+                "npal": len(skin["palette"]), "K": int(idx.shape[1])})
+        else:
+            pal = list(skin["palette"])
+            if b.get("_sockets") is not None:
+                parts = [b["_sockets"][k] for k in ("L", "R")]
+                part = _np(b["_vside"], np.int32)
+            else:
+                parts = [("weapon_offset", "wpn")]
+                part = np.zeros(int(b["loc"].shape[0]), np.int32)
+            roots = []
+            for root, _sock in parts:
+                ai = pal.index(root)
+                roots.append(np.concatenate([
+                    _np(skin["bind_t"][ai], np.float32),
+                    _np(skin["bind_q"][ai], np.float32)]))
+            A.update({
+                "part": W.put("static", f"{tag}.part", part),
+                "root_bind": W.put("static", f"{tag}.root_bind",
+                                   np.stack(roots).astype(np.float32)),
+                "sockets": [sk for _r, sk in parts]})
+        return A
+
+    def _xb_anims_static(W):
+        """sched-independent tables of every exported (clip, t): its clip's
+        parents and socket tracks, and the torch-sampled local bones."""
+        socks = ["wpn"] + [PM_HAND_SOCKETS[k] for k in ("L", "R")]
+        par, poff, ntr, cs_ = [], [0], [], []
+        for clip, blk in _XB["clips"]:
+            p_ = [int(x) for x in blk["parents"]]
+            par.extend(p_)
+            poff.append(len(par))
+            ntr.append(len(p_))
+            cs_.append([(-1 if _anim.bone_track(blk, sn) is None
+                         else int(_anim.bone_track(blk, sn))) for sn in socks])
+        aoff, ac, at, aq = [0], [], [], []
+        for ci, tt, qq in _XB["anims"]:
+            ac.append(ci)
+            at.append(tt.reshape(-1, 3))
+            aq.append(qq.reshape(-1, 4))
+            aoff.append(aoff[-1] + tt.shape[0])
+        cat = (lambda L_, w: np.concatenate(L_).astype(np.float32) if L_
+               else np.zeros((0, w), np.float32))
+        return {
+            "sockets": socks,
+            "clip_parents": W.put("static", "pm.anim.clip_parents",
+                                  np.asarray(par, np.int32)),
+            "clip_poff": W.put("static", "pm.anim.clip_poff",
+                               np.asarray(poff, np.int32)),
+            "clip_sock": W.put("static", "pm.anim.clip_sock",
+                               np.asarray(cs_, np.int32).reshape(-1, 3)),
+            "clip_names": [c["clip"] for c, _b in _XB["clips"]],
+            "anim_clip": W.put("static", "pm.anim.anim_clip",
+                               np.asarray(ac, np.int32)),
+            "anim_off": W.put("static", "pm.anim.anim_off",
+                              np.asarray(aoff, np.int32)),
+            "anim_t": W.put("static", "pm.anim.anim_t", cat(at, 3)),
+            "anim_q": W.put("static", "pm.anim.anim_q", cat(aq, 4)),
+            "n_anims": len(_XB["anims"]), "n_clips": len(_XB["clips"])}
+
     def _xb_players_static(W):
         """Per bundle: topology, uv, material of triangle, texture pages
         (pm_pages / pm_weapon_pages, as passes_players.Mesh uploads them)
@@ -611,7 +894,11 @@ if args.export_bundle:
             for w, what in enumerate(("pos", "nrm", "tan")):
                 poses[what] = W.put("static", f"{tag}.pose_{what}",
                                     np.stack([p[w] for p in P]))
+            ent = {}
+            if not args.export_pose_stacks:
+                ent["anim"] = _xb_anim_static(W, tag, kind, b)
             out.append({
+                **ent,
                 "kind": kind, "name": name,
                 "nv": int(P[0][0].shape[0]),
                 "ntri": int(b["tri"].shape[0]),
@@ -743,6 +1030,13 @@ if args.export_bundle:
         G, derived = _xb_globals(W, reads)
         G.update(world)
         players = {"S": float(np.float32(S)),
+                   "mode": ("pose-stacks" if args.export_pose_stacks
+                            else "gpu-skin"),
+                   "pose_column": ("pose id into the bundle's pose stack "
+                                   "(0 = base)" if args.export_pose_stacks
+                                   else "anim id + 1 into players.anims "
+                                   "(0 = the bundle's base pose: bind for a "
+                                   "team, zeros for a weapon)"),
                    "bundles": _xb_players_static(W),
                    "draw_order": "per call: teams sorted by name, then "
                                  "weapons sorted by name (75_playermodel.py)",
@@ -750,6 +1044,8 @@ if args.export_bundle:
                               "r0=a2*s+a0*c; r2=a2*c-a0*s; pos=((r0+y)*S, "
                               "(a1+z)*S, (r2+x)*S); nrm/tan=(r0,a1,r2) on the "
                               "pose's nrm/tan; slots without an instance = 0"}
+        if not args.export_pose_stacks:
+            players["anims"] = _xb_anims_static(W)
 
         # ---- frames/ ----
         Fr = _XB["frames"]
@@ -934,7 +1230,10 @@ if args.export_bundle:
         print(f"EXPORT BUNDLE wrote {root}: {F} frames, "
               f"{len(_XB['calls'])} calls, {len(_XB['chunks'])} chunks, "
               f"{len(rngs)} vis ranges, {len(inst_i)} player instances, "
-              f"{sum(len(b['poses']) for b in _XB['bundles'])} unique poses, "
+              + (f"{sum(len(b['poses']) for b in _XB['bundles'])} unique "
+                 f"poses, " if args.export_pose_stacks else
+                 f"{len(_XB['anims'])} unique (clip, t) samples "
+                 f"({len(_XB['clips'])} clips; GPU-skinned), ") +
               f"{len(W.table)} arrays, {W.nbytes / 2**20:.1f} MiB; "
               f"warm-up + world static {t_static - t_start:.1f}s, walk "
               f"{t_walk - t_static:.1f}s, write {t_end - t_walk:.1f}s; "

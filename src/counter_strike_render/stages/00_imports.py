@@ -1113,6 +1113,14 @@ parser.add_argument("--export-bundle", default=None, metavar="DIR",
                          "the same per-frame decision functions in the same "
                          "order (stages/82_vk_export.py), and the process "
                          "exits 0. Off by default; off is output-identical.")
+parser.add_argument("--export-pose-stacks", action="store_true",
+                    help="with --export-bundle: DEBUG/VERIFY ONLY. Also skin "
+                         "every unique player pose on the CPU (torch's "
+                         "pm_pose_arrays) and store the posed vertex stacks "
+                         "in the bundle, as before GPU skinning. Off by "
+                         "default: the bundle carries sampled bones per "
+                         "unique (clip, t) and vkr_render skins in-process "
+                         "on the GPU (shaders/pm_skin.comp).")
 parser.add_argument("--export-vis-ranges", action="store_true",
                     help="with --export-bundle: ALSO record each chunk's "
                          "culling/LOD decision as sched/vis_ranges. Off by "

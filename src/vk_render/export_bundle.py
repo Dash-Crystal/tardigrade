@@ -462,6 +462,12 @@ def player_vertices(bundle, frame, draw_kind="team", name=None,
     Slots without an instance are zero. Returns {draw_index: array}."""
     m = bundle.manifest
     pm = m["players"]
+    if pm.get("mode") == "gpu-skin":
+        raise ValueError(
+            "player_vertices needs the CPU pose stacks; this bundle is "
+            "GPU-skinned (players.mode gpu-skin). Re-export with "
+            "--export-pose-stacks to verify placement against torch; the "
+            "GPU skinning itself is checked by tools/skin_check.py.")
     S = np.float32(pm["S"])
     F = bundle.frames("row").shape[0]
     assert 0 <= frame < F
