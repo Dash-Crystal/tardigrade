@@ -248,6 +248,9 @@ _REQUIRE = (("mip", "off"), ("secondary_uv", "off"), ("cc_mode", "tint"),
             ("fog", False),
             # --engine-exposure on: ported (FIXES.md #15b; tone_lut.engine_mode
             # refuses the parts of the chain that are not)
+            # FIXES.md #16: the directional-lightmap page (and its tangent-frame
+            # fix) is torch-only; no vulkan kernel reads the direction page
+            ("gt_lm_direction", None),
             # FIXES.md #8 colour experiments, torch-only until ported:
             ("vc_tint", "off"), ("tint_space", "srgb"),
             ("hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"))

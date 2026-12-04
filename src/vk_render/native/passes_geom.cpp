@@ -104,6 +104,7 @@ static void check_flags(Renderer& R) {
         // tonemap / srgb_encode / post chain: exact via static/TONE_LUT_* (FIXES.md #8)
         {"bloom", false}, {"supersample", 1}, {"cmaa", "off"},
         {"auto_exposure", false},   // --engine-exposure on: ported (FIXES.md #15b)
+        {"gt_lm_direction", nullptr},   // FIXES.md #16: direction page torch-only
         {"vc_tint", "off"}, {"tint_space", "srgb"},   // FIXES.md #8, torch-only
         {"fog", false}, {"hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"}};
     // the exporter ships TONE_LUT_F exactly when the run is on the engine chain

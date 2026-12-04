@@ -748,9 +748,9 @@ if args.export_bundle:
             _ep = np.frombuffer(_tl.engine_params(globals()), dtype=np.int32)
             g["ENGINE_POST_PARAMS"] = W.tree("static", "ENGINE_POST_PARAMS",
                                              _ep.copy())
-            _cc = _tl.cc_lut_array(globals())
-            if _cc is not None:
-                g["CC_LUT"] = W.tree("static", "CC_LUT", _cc)
+            # CC_LUT itself is written by the generic namespace export (the
+            # Python pass reads ns.get("CC_LUT")): static/CC_LUT, float32
+            # (n,n,n,3), absent when --post-cc is not given.
             _ae0 = _ae_new()
             g["AE_PARAMS"] = W.tree("static", "AE_PARAMS", np.array(
                 [float(_ae0.lo), float(_ae0.hi), float(_ae0.scale),

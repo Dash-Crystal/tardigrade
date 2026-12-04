@@ -918,7 +918,7 @@ the post chain see, i.e. upstream (#11–#14). One finding from the entity dump 
 following: `env_sky` has `brightnessscale 0.5`, while our sky level (1.6) came from a
 capture's constants — a sky-only factor of 2 if it is applied separately.
 
-**Not done.** Vulkan / C++ port: both paths now REFUSE `--engine-exposure on`
+**Not done** (since done: #15b). Vulkan / C++ port: both paths now REFUSE `--engine-exposure on`
 (passes_geom `_REQUIRE`, tone_lut, native passes_geom). The derived chain also needs
 the 3D colour-correction LUT, which the Vulkan tone path never supported (its table
 method is per-channel), so an exact port needs a GLSL engine post chain (Hable /
@@ -981,3 +981,58 @@ flat), only when `--gt-lm-direction` is given (no Vulkan kernel exists for the q
 Images: `/tmp/claude-1000/tardigrade-re/sbs16.png` (GT | #15 | #16, poses 4/18/22/36). Renders in
 ws-2 `/dev/shm/rad/png_{A,C,D}`; Inferno sidecars `/dev/shm/rad/de_inferno.{lm_direction.npy,
 sky_params.json}` (RAM; not deployed to content/).
+
+## 15b. `--engine-exposure on` ported to Vulkan and C++ (exact)
+
+The derived auto-exposure + engine post chain of #15 now runs in the Python-driven
+Vulkan passes and in `vkr_render` instead of being refused. Same flags as torch:
+`--tonemap filmic --post-order engine --srgb-encode true --tm-prescale 2.8
+[--post-cc <map>.cc_lut.npy] --engine-exposure on`.
+
+**Kernels.**
+- `ae_frame.comp` — one frame: sky pre-multiplied by that frame's exposure (sky_vulkan_50_ps,
+  #14), the RGBA16F scene store, and the histogram build (`histogram_cs` r0_m1) with an atomic
+  bin sum. Its `log2` is CUDA's `log2f` ported op for op from the PTX nvcc 13.3 emits
+  (`common/log2f_cuda.glsl`): GLSL `log2` put **341 of 2.07e8** luminances in a different bin.
+- `ae_lum.comp` — the average pass: `float(sum * (1.0/npx))` in double (ATen's
+  divide-by-scalar is a multiply by the reciprocal), then `exp2(m/255*13-8)`.
+- `engine_post.comp` (+ `common/engine_post.glsl`) — exposure → ×2.8 → clamp → Hable/F(W)
+  (division correctly rounded, `/ _TM_WHITE` as ATen's float32 reciprocal multiply) → true sRGB
+  (libdevice powf, exponent float32(1/2.4)) → the 32³ colour-correction volume (trilinear, the
+  shader's half-texel inset, every lerp term rounded separately) → [`--post-decode`] → u8
+  truncation. World frame (`tone_encode`) and the playermodel layer (store first; `pm_composite`
+  `use_lut 3` reads the encoded layer).
+- Controller: torch's own `EngineExposure` stepped on the host in the Python path; a float32
+  port in C++ (`native/engine_exposure.hpp`, `-ffp-contract=off`). The torch controller now calls
+  **libm `log2f`/`exp2f`** (`post/tonemap.py` `_log2f/_exp2f`, ctypes): numpy 2.5's float32
+  `log2` is its own SIMD kernel and differs from glibc on **5.05M of 46.3M** inputs in [0.2, 9]
+  (measured on ws-2), so without this no C++ port could match. The engine is a Linux binary calling
+  libm, so libm is also the more faithful reading. Production is unaffected (flag off).
+- One controller per session agent, advanced in frame order; the Vulkan backend keeps its own
+  states so a `--vk-check` run advances each side once per frame. One GPU→host readback per
+  frame (L is needed before the next frame's sky pre-multiply). Skip-work never reuses a world
+  chunk under the controller. Exporter ships `ENGINE_POST_PARAMS` (the exact push bytes),
+  `AE_PARAMS` and `CC_LUT`.
+- Refused (torch-only): `--engine-exposure-settle on`, `--bloom`, `--auto-exposure`,
+  `--pre-exposure != 1`; also `--gt-lm-direction` (#16: no Vulkan kernel reads the direction
+  page). `--sky-params` (#16) needs nothing: `SKY_LEVEL` is a namespace global both backends read,
+  and the pre-multiply composes with it exactly as in torch.
+
+**Exactness (ws-2, RTX 5090).**
+
+| check | result |
+|---|---|
+| histogram bin vs torch, every float32 luminance in [0.0025, 65504] (2.07e8) | 0 differ (`tests/test_engine_post.py`) |
+| L vs torch, every bin sum at 960×540 (1.32e8) | 0 differ |
+| engine_post on torch's own saved `hdr` + `ae_exposure` vs torch's `encoded`/`post_encode_u8`, 4 batches × both sides | 0 of 2.49e7 differ (`tools/engine_iso.py`) |
+| `--vk-check` ego / gow / sm64 / ac (ticks 530–546), engine chain + CC volume | 8/8 each; PSNR 103.1 / 97.5 / 99.6 / 96.8 dB minimum; `ae_exposure` identical every frame; `post_encode_u8` identical every batch |
+| `--vk-check` surf_fam | 4/4, bit-identical (PSNR ∞) |
+| vkr_render vs Python Vulkan (ego, `--content-root`, weapons) | `ae_exposure` identical; first difference `gt_rgb` (≤1.04e-5, upstream of the chain: the export and the check are separate processes and torch's setup tables are float-atomic, as in #6/phase 6); 5 u8 values differ by 1 |
+| vkr_render 2-agent session, `--cams-per-pass` 1/2/4 × skip on/off | all 6 PNG sets byte-identical |
+
+The remaining 1-code differences against torch are the known upstream `alb` / setup residuals,
+not the chain (the isolated check above is exact).
+
+**Speed** (vkr_render, ego window ×40, no video, ws-2 GPU 0): 315 fps with the chain on vs
+414 fps on the same window with it off — the cost is the per-frame readback the controller
+needs. A GPU-side controller would remove it but must reproduce libm `log2f`/`exp2f` bit for bit.
