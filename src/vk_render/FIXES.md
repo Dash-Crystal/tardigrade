@@ -723,3 +723,63 @@ analysis outputs (`out/wallA2_*`) record per-view texture slots, not the post-pr
 Settling it needs either the remaining libclient trace (find who calls the view setter that writes
 +0x3b8 and what it multiplies in) or a fresh RenderDoc capture at one GT pose (RenderDoc 1.40,
 `launch_rdoc.sh`, `drive_capture.py` and `read_capture.py` are still on ws-1; it needs CS2 to run).
+
+## 13. The full static trace of `g_flToneMapScalarLinear`: it is the auto-exposure value, nothing more (no change)
+
+Static only (objdump + RTTI/vtable recovery from `R_X86_64_RELATIVE` relocs; ws-1 install, build
+2000880; libs copied read-only; no CS2 run). Addresses are objdump addresses (Ghidra = +0x100000).
+
+**Who writes it (libscenesystem.so).**
+- The per-view constant buffer is built by `0x2a2a90` (called from `0x2a310b` with
+  `rdi = layer+0x8b8`, `rsi = CSceneView`, `rdx = CSceneLayer`): it zeroes a 0x280-byte block and
+  calls the filler `0x2a21f0`, which stores CB `+0x120 = s` and `+0x124 = 1/s` (`0x2a246b-0x2a24c8`).
+  CB `+0x120` is the shader's per-view offset 288 = `g_flToneMapScalarLinear` (CB at layer +0x8b8,
+  so layer +0x9d8 is what the debug HTML at `0x2693f5` prints). (#12's "+0x3b8" was the source of
+  a separate snapshot copy at `0x427bb1`, not the writer.)
+- `s = (layer.m_flTonemapScaleOveride != -1.0) ? layer.m_flTonemapScaleOveride
+                                                : *CSceneView::vfunc[27]()` (`0x2a2b11-0x2a2b32`;
+  -1.0 at .rodata `0x190f90`). `CSceneLayer` vtable slot 10 `0x202d70` writes the override at
+  layer +0x8a0; the layer constructor sets it to -1.0 (`0x26517d`). `CSceneView` slot 27
+  `0x2d7a00` returns `&view+0x3c64`; slot 28 `0x2d7a10` = `SetToneMapScale(const float*)` writes
+  it; the view constructor initialises it to 1.0 (`0x2d946c`, .rodata `0x1915c0`).
+
+**Who feeds the view (libengine2.so).** In the engine's per-view render setup
+(`0x3b2059-0x3b2096`): `value = 1.0f; if (m_tonemapSystems[split]) value =
+tonemapSystem->vfunc[1](); sceneView->vfunc[28](&value);`. The tonemap systems array (+0x3300) is
+filled at `0x3ba770` through `ISceneUtils` (`SceneUtils_001`) vtable slot 19 = `CSceneUtils`
+`0x385800` (creates `CTonemapSystem`, gated on the `SceneSystem/Tonemapping` feature). No
+multiplier is applied between the getter and the view.
+
+**The tonemap system (libscenesystem.so `CTonemapSystem`, vtable `0xa0c188`).**
+| slot | addr | role |
+|---|---|---|
+| 0 | `0x395e40` | Update(time): target `0.18/L` (`0x193510`/`+0x4c`), 10-sample weighted history, clamp to [`+0x88`, `+0x8c`], × `+0x90` if > 0, log-domain adaptation at the up/down rates → `+0xc`; `+0x10 = +0xc` (or a decaying blend with `+0x18` when slot 7 armed it; ctor leaves it off) |
+| 1 | `0x395280` | **Get current exposure = `+0x10`** (what the view receives) |
+| 2/3 | `0x395290/0x3952a0` | get min / max |
+| 4 | `0x395340` | SetParams(const float[6] or NULL) → `+0x70..0x84`, resolves `+0x88..0x9c` |
+| 5 | `0x3952b0` | Reset(x) (x ≤ 0 → (min+max)/2) |
+| 8 | `0x395330` | SetLuminance(L) → `+0x4c` |
+Engine defaults (ctor `0x3957d0`, .rodata `0x18fbf0`, `0x1925e0`): min 0.25, max 8.0,
+multiplier 1.0, rate 1.0, 2.0, 100; overridable by `gameinfo` `Tonemapping_DefaultAutoExposureMin/
+Max`. Convars `mat_tonemap_force_min/max/...` override (default unset); `mat_tonemap_force_scale > 0`
+or `mat_fullbright 1` pins the value (defaults: 0 / 0).
+
+**What the client passes (libclient.so, `C_PostProcessingVolume` exposure update `0xe6e120`).**
+Only when `m_bExposureControl` (`+0x105d`, entity key `enableexposure`) is set:
+`params = { m_flMinExposure>0 ? it : 2^m_flMinLogExposure, m_flMaxExposure>0 ? it :
+2^m_flMaxLogExposure, 2^m_flExposureCompensation, m_flExposureFadeSpeedUp, ...FadeSpeedDown,
+m_flTonemapEVSmoothingRange }` (client schema offsets `0x103c..0x1058`, powf base 2.0 at
+`0xafbca0`) → `CTonemapSystem` slot 4. Inferno's master `post_processing_volume` sets
+`enableexposure true`, `minexposure 0.8`, `maxexposure 1.1`, speeds 1.0/1.0, and no
+`exposurecompensation` key; the server constructor zero-initialises `m_flExposureCompensation`
+(libserver `0xe1ac89`, schema offset `0xbec`), so the multiplier is 2^0 = 1.
+Inferno's `.vpost` has `m_flExposureBias = 0` and no local-exposure / local-contrast operator.
+
+**Result.** Under the GT capture's conditions (default convars, #12) the per-view
+`g_flToneMapScalarLinear` = the settled auto-exposure, clamped to **[0.8, 1.1]** on Inferno, with no
+further factor anywhere on the path (engine → view → layer → CB). It **cannot** produce the
+measured ≈0.446 effective pre-tonemap multiplier. Not traced: how libclient/engine turns the GPU
+histogram into `L` for slot 8 — irrelevant to this question because any `L` ends inside the band.
+So the remaining ≈2.2× must sit before the post-process scalar (scene radiance, or a pass between
+the scene and `cs2_post_process_ps`), or in how the GT frames were captured/encoded.
+Nothing in the renderer changed (no fitted value introduced); references and parity are unaffected.
