@@ -105,12 +105,18 @@ if args.export_bundle:
 
     def _xb_pose(bi, trip):
         """Pose id of a (pos, nrm, tan) triple, deduplicated by content.
-        The tensor objects are kept alive in the memo so an id() can never
-        be reused by a different array."""
+        The id() memo holds WEAK references and checks identity on a hit,
+        so a reused id() can never alias a different array -- it used to
+        keep every triple alive, and pm_weapon_geom makes fresh CUDA tensors
+        per call, so a full-length session grew the GPU until OOM. Content
+        hashing (below) decides the pose id either way."""
         k = tuple(id(t) for t in trip)
         hit = _XB["pose_memo"].get(k)
         if hit is not None:
-            return hit[1]
+            refs, pid_hit = hit
+            if all(r() is t for r, t in zip(refs, trip)):
+                return pid_hit
+            del _XB["pose_memo"][k]
         arrs = [np.ascontiguousarray(
             t.detach().float().cpu().numpy() if torch.is_tensor(t)
             else np.asarray(t, np.float32)) for t in trip]
@@ -121,7 +127,15 @@ if args.export_bundle:
             pid = len(B_["poses"])
             B_["poses"].append(arrs)
             B_["hash"][h] = pid
-        _XB["pose_memo"][k] = (trip, pid)
+        try:
+            refs = tuple(weakref.ref(t) for t in trip)
+        except TypeError:                 # not weak-referenceable: no memo
+            return pid
+        if len(_XB["pose_memo"]) > 4096:  # drop entries whose arrays died
+            for kk in [kk for kk, (rr, _p) in _XB["pose_memo"].items()
+                       if any(r() is None for r in rr)]:
+                del _XB["pose_memo"][kk]
+        _XB["pose_memo"][k] = (refs, pid)
         return pid
 
     def _xb_record_draw(kind_i, bi, nslots, sel, geo_pos, geo_nrm, geo_tan,
@@ -900,5 +914,6 @@ if args.export_bundle:
                              "reproduce torch's placement bit-exactly")
 
     import hashlib                                     # noqa: E402
+    import weakref                                     # noqa: E402
     _xb_run()
     raise SystemExit(0)
