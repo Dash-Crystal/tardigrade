@@ -1,0 +1,17 @@
+{
+  "export_host": "ws2",
+  "hosts": {
+    "ws2": {"ssh": "user@ws-2.tailnet.dashcrystal.com", "root": "~/tardigrade-render",
+            "repo": "wt-sched", "python": ".venv/bin/python", "gpus": [0, 1],
+            "peer": {"ws1": "user@10.77.12.1"}},
+    "ws1": {"ssh": "user@ws-1.tailnet.dashcrystal.com", "root": "~/tardigrade-render-vk",
+            "gpus": [0, 1], "peer": {"ws2": "user@10.77.12.2"}}
+  },
+  "bundle_prefix": "match",
+  "cipher": "aes128-gcm@openssh.com",
+  "export_argv": ["--content-root", "content", "--map", "de_inferno", "--lod-weld", "derived",
+                  "--lod-per-frame", "--playermodels", "inputs/playermodels.json",
+                  "--playermodel-weapon-map", "inputs/weapon_map.json", "--batch", "24",
+                  "--preset", "3", "--preset-accept-gaps", "--fps", "32",
+                  "--width", "960", "--height", "540"]
+}

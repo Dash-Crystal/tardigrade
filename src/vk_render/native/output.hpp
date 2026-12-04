@@ -17,6 +17,7 @@ namespace vkrn {
 struct Sink {
     std::string path;
     std::vector<std::string> argv;     // full encoder argv (bundle outputs); empty = template
+    int agent = 0;                     // session agent this sink receives
     FILE* pipe = nullptr;
     int pid = -1;
     int fd = -1;
