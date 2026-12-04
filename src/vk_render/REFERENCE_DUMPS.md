@@ -221,6 +221,21 @@ Vulkan parity on these windows (vkr raster cudaraster-exact, da076aa):
   GPU side: weapon pixels 99.97–100% exact, max |d| 1 code, per-slot weapon
   pixel counts equal to torch's per-entity counts.
 
+### Native driver (`vkr_render`) against the `*_prodw` dumps (PRE-fix reference; see `_prodw2` below)
+Bundles exported with the exact prodw argv (`--content-root`, weapons; minus
+`--png-dir/--out/--aov-*`, plus `--export-bundle`) by the vk-phase6 exporter, rendered
+by `vkr_render --aov-dump`, compared by `tools/native_prodw_check.py` (weapon pixels =
+pixels whose `pre_blur_u8` differs between the `_prodw` and the no-weapon `_prod` dump):
+
+| view | frames passing | PSNR | px > 4/255 | weapon px | exact | max \|d\| |
+|---|---|---|---|---|---|---|
+| ego | 8/8 | 98.3–103.1 | 0 % | 3,047 | 100 % | 0 |
+| gow | 8/8 | 95.4–97.5 | 0 % | 27,100 | 99.97 % | 1 |
+| sm64 | 8/8 | 95.1–100.5 | 0 % | 43,570 | 99.99 % | 1 |
+| ac | 8/8 | 96.1–97.5 | 0 % | 19,660 | 99.995 % | 1 |
+
+Identical to the Python-driven Vulkan path's numbers on the same dumps.
+
 ## After the renderer fixes (`src/vk_render/FIXES.md`): `_prodw2` and friends
 
 The torch renderer changed output in FIXES.md #1 (RIPPLE float32: lighting tail
@@ -236,6 +251,21 @@ before those fixes are no longer references for parity; use:
 | `bundles/inferno_p0_ego_prodw2/` | scene bundle exported by the fixed renderer with the `ego_prodw2` argv, for `test_native.py` | `gpu_render.py <argv.txt minus outputs> --export-bundle` |
 
 Each `_prodw2` run: RC=0, no tracebacks; the G-buffer step no longer raises
+(FIXES.md #3). The pre-fix dumps (`_prod`, `_prodw`, `players_<v>`) are kept for
+history only.
+
+### Native driver (`vkr_render`) against `_prodw2` (post-fix)
+Bundles exported with each dump's own `argv.txt` (minus outputs, plus
+`--export-bundle`) by the vk-phase6 tree (merged with 7899ea9); weapon mask = union
+of the dump's `pm_keep_w_*` (orientation picked by overlap with player pixels: 100 %).
+
+| view | frames passing | PSNR | px > 4/255 | weapon px | exact | max \|d\| |
+|---|---|---|---|---|---|---|
+| ego | 8/8 | 101.0–110.0 | 0 % | 3,046 | 100 % | 0 |
+| gow | 8/8 | 97.3–104.0 | 0 % | 27,072 | 99.985 % | 1 |
+| sm64 | 8/8 | 100.5–104.0 | 0 % | 44,846 | 99.993 % | 1 |
+| ac | 8/8 | 98.0–102.3 | 0 % | 19,701 | 99.990 % | 1 |
+
 (FIXES.md #3). `_prodw2` is kept until `_prodw3` is merged; the pre-fix
 `_prod` and `_prodw` sets were deleted (below).
 

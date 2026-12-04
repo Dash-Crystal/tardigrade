@@ -2,7 +2,10 @@
 #
 # src/vk_render/CONTRACT.md "Native driver": Python keeps setup and every
 # per-frame DECISION, C++ (vkr_render) does every per-frame GPU step. This
-# stage runs after setup (all of 00..81) when --export-bundle is given, walks
+# stage runs after setup (all of 00..81) AND 90_selftests (ORDER puts it
+# just before 90_selftestsb, so every global torch's own warm-up sees --
+# e.g. AOPROXY_SET, which cs2filt_reachability_selftest caches from its
+# synthetic scene -- exists here too) when --export-bundle is given, walks
 # the SAME call schedule 90_selftestsb would (warm-up call first, then the
 # batch schedule incl. session agents and --lod-per-frame inner chunks), and
 # calls the SAME decision functions in the same order as render_window and
@@ -25,6 +28,7 @@ if args.export_bundle:
         "chunks": [],        # [call, row0, row1, roff, rcnt, empty, nvis, nfaces]
         "chunk_t": [],       # vertex/uv-stage time per chunk (float64)
         "ranges": [],        # per chunk (R,2) int64 [face_begin, count]
+        "chunk_eye": [],     # per chunk torch eye[c0:c1].mean(0) (float32)
         "draws": [],         # [call, kind, bundle, nslots]
         "inst_i": [],        # [frame, draw, slot, pose, ent_j, team]
         "inst_f": [],        # [cos, sin, x, y, z]
@@ -102,12 +106,18 @@ if args.export_bundle:
 
     def _xb_pose(bi, trip):
         """Pose id of a (pos, nrm, tan) triple, deduplicated by content.
-        The tensor objects are kept alive in the memo so an id() can never
-        be reused by a different array."""
+        The id() memo holds WEAK references and checks identity on a hit,
+        so a reused id() can never alias a different array -- it used to
+        keep every triple alive, and pm_weapon_geom makes fresh CUDA tensors
+        per call, so a full-length session grew the GPU until OOM. Content
+        hashing (below) decides the pose id either way."""
         k = tuple(id(t) for t in trip)
         hit = _XB["pose_memo"].get(k)
         if hit is not None:
-            return hit[1]
+            refs, pid_hit = hit
+            if all(r() is t for r, t in zip(refs, trip)):
+                return pid_hit
+            del _XB["pose_memo"][k]
         arrs = [np.ascontiguousarray(
             t.detach().float().cpu().numpy() if torch.is_tensor(t)
             else np.asarray(t, np.float32)) for t in trip]
@@ -118,7 +128,15 @@ if args.export_bundle:
             pid = len(B_["poses"])
             B_["poses"].append(arrs)
             B_["hash"][h] = pid
-        _XB["pose_memo"][k] = (trip, pid)
+        try:
+            refs = tuple(weakref.ref(t) for t in trip)
+        except TypeError:                 # not weak-referenceable: no memo
+            return pid
+        if len(_XB["pose_memo"]) > 4096:  # drop entries whose arrays died
+            for kk in [kk for kk, (rr, _p) in _XB["pose_memo"].items()
+                       if any(r() is None for r in rr)]:
+                del _XB["pose_memo"][kk]
+        _XB["pose_memo"][k] = (refs, pid)
         return pid
 
     def _xb_record_draw(kind_i, bi, nslots, sel, geo_pos, geo_nrm, geo_tan,
@@ -156,9 +174,14 @@ if args.export_bundle:
             want = ref[w].detach().float().cpu().numpy().reshape(B, nslots, -1, 3)
             nv = want.shape[2]
             got = np.zeros_like(want)
-            for ii, ff in zip(_XB["inst_i"], _XB["inst_f"]):
-                if ii[1] != d:
-                    continue
+            # draw d's instances are the TAIL of the lists (_xb_record_draw
+            # appends them right before this check): walk back from the end
+            # instead of rescanning every instance of the match per draw,
+            # which was quadratic over a full-length session.
+            k = len(_XB["inst_i"])
+            while k > 0 and _XB["inst_i"][k - 1][1] == d:
+                k -= 1
+            for ii, ff in zip(_XB["inst_i"][k:], _XB["inst_f"][k:]):
                 i = ii[0] - _XB["row2f"][b0]
                 src = poses[ii[3]][w]
                 c, s, x, y, z = ff
@@ -298,8 +321,15 @@ if args.export_bundle:
             if not rec:
                 continue
             rng, nfaces = _xb_vis_ranges(idx, lvl)
+            # the chunk's LOD eye exactly as torch computes it (80:54) --
+            # camera data the GPU decision (cull_lod.comp) takes as input
+            _XB["chunk_eye"].append(
+                eye[c0:c1].mean(dim=0).detach().float().cpu().numpy())
             roff = sum(len(r) for r in _XB["ranges"])
-            _XB["ranges"].append(rng)
+            if args.export_vis_ranges:
+                _XB["ranges"].append(rng)
+            else:                   # decided on the GPU (manifest "cull")
+                roff, rng = 0, rng[:0]
             ci = len(_XB["chunks"])
             _XB["chunks"].append([call, b0 + c0, b0 + c1, roff, len(rng),
                                   int(empty), int(len(idx)), nfaces])
@@ -505,13 +535,15 @@ if args.export_bundle:
                 continue
             if n == "_aoproxy_set_for" and callable(v) \
                     and G.get("AOPROXY_SET") is not None:
-                out[n] = {"callable": n, "result": "AOPROXY_SET (built by "
-                          "the warm-up render's first chunk)"}
+                out[n] = {"callable": n, "result": "AOPROXY_SET (cached by "
+                          "the first _aoproxy_set_for call: "
+                          "cs2filt_reachability_selftest's synthetic "
+                          "wpos, 13_part.py:123)"}
                 continue
             if n == "_aoproxy_set_for" and callable(v):
                 out[n] = {"callable": n, "gap": (
-                    "AOPROXY_SET is built by torch from the FIRST CHUNK'S "
-                    "per-pixel wpos; not exportable without rendering"
+                    "AOPROXY_SET is cached by torch's first _aoproxy_set_for "
+                    "call; nothing built it before export"
                     + ("" if not args.dirocc else " -- AND --dirocc IS ON"))}
                 continue
             if n in out:
@@ -602,7 +634,10 @@ if args.export_bundle:
             for p in r["passes"]:
                 owner.setdefault(p, mod)
         out = []
-        for name in VK_PASSES:
+        # The registry as it stands AFTER every pass module's register():
+        # under --backend torch nothing registered, so entries a module adds
+        # (passes_surf's "sfam") are applied here from its INSERT_AFTER.
+        for name in _xb.pipeline_order(VK_PASSES):
             mod = owner.get(name)
             ent = {"name": name, "module": mod,
                    "status": "ported" if mod else "unported"}
@@ -657,19 +692,16 @@ if args.export_bundle:
             raise SystemExit(f"REFUSED: --export-bundle {root} already holds "
                              f"a bundle; give an empty directory")
         print(f"EXPORT BUNDLE -> {root}", flush=True)
-        W = _xb.BundleWriter(root)
-        reads = _xb.all_pass_reads()
-        outputs, sw, sh = _xb_outputs()
-        world = _xb_world(W)
-        t_static = time.time()
 
-        # ---- the walk: warm-up call (state only), then the schedule ----
+        # ---- warm-up call (state only), BEFORE anything is written ----
         warm = min(args.batch, len(rows))
         sched = _xb_schedule()
         # The warm-up is the REAL one (90_selftestsb.py:363-371): it is the
         # only render whose results are setup state -- pm_script advances
         # through rows [0, warm), and lazily built globals the passes read
-        # are created by it (AOPROXY_SET is synthesised from the first
+        # are created by it (AOPROXY_SET is normally ALREADY cached by
+        # cs2filt_reachability_selftest in 90_selftests, which is why this
+        # stage runs after it; otherwise the warm-up synthesises it from the first
         # chunk's per-pixel wpos, GT_DFG_LUT by gt_env_brdf). Rendering it
         # is the only way to get those values exactly; its frames are
         # discarded, as in a real run.
@@ -680,12 +712,26 @@ if args.export_bundle:
                               TIME_S[:warm])
             torch.cuda.synchronize()
             del _
-        except torch.cuda.OutOfMemoryError:
-            print("WARMUP OOM — skipping (will JIT-compile during first "
-                  "real frame)", flush=True)
-            torch.cuda.empty_cache()
+        except torch.cuda.OutOfMemoryError as e:
+            # A real render may skip a failed warm-up (90_selftestsb), but a
+            # bundle may NOT: the warm-up builds setup state the bundle
+            # records (AOPROXY_SET, _WATER_NOISE, pm_script's state), so
+            # continuing wrote a silently wrong bundle. Nothing has been
+            # written yet (the writer starts below), so refuse cleanly.
+            raise SystemExit(
+                f"REFUSED: --export-bundle: the torch warm-up render ran out "
+                f"of GPU memory ({e.__class__.__name__}); its setup state "
+                f"(AOPROXY_SET, _WATER_NOISE, player script state) would be "
+                f"missing from the bundle. Nothing was written to {root}. "
+                f"Free the GPU or lower --batch and re-export.")
         WARMING_UP[0] = False
         torch.cuda.empty_cache()
+
+        W = _xb.BundleWriter(root)
+        reads = _xb.all_pass_reads()
+        outputs, sw, sh = _xb_outputs()
+        world = _xb_world(W)
+        t_static = time.time()
         _XB["record"] = True
         for index, (begin, bsz) in enumerate(sched):
             VS_FRAME0[0] = begin
@@ -774,11 +820,10 @@ if args.export_bundle:
             "chunk_t": {"array": W.put("sched", "chunk_t", np.array(
                 _XB["chunk_t"], np.float64), keep_f64=True),
                 "note": "(VS_FRAME0+c0)*VS_DT: vertex_stage / foliage-uv time"},
-            "vis_ranges": {"array": W.put("sched", "vis_ranges", rngs),
-                           "cols": ["face_begin", "face_count"],
-                           "note": "into static/LOD_* (global face rows); "
-                                   "concatenated in order = render_window's "
-                                   "sub_faces"},
+            "chunk_eye": {"array": W.put("sched", "chunk_eye", np.array(
+                _XB["chunk_eye"], np.float32).reshape(-1, 3)),
+                "note": "torch eye[c0:c1].mean(0) per chunk: the LOD eye "
+                        "of the GPU decision (cull_lod.comp)"},
             "pm_draws": {"array": W.put("sched", "pm_draws", np.array(
                 _XB["draws"], np.int64).reshape(-1, 4)),
                 "cols": ["call", "kind(0 team,1 weapon)", "bundle", "nslots"]},
@@ -794,6 +839,13 @@ if args.export_bundle:
                 "renderer (session sink, before the mux)"},
         }
         gaps = []
+        if args.export_vis_ranges:
+            sdesc["vis_ranges"] = {
+                "array": W.put("sched", "vis_ranges", rngs),
+                "cols": ["face_begin", "face_count"],
+                "note": "VERIFICATION ONLY (--export-vis-ranges): into "
+                        "static/LOD_* (global face rows); concatenated in "
+                        "order = render_window's sub_faces"}
         if VS_ON:
             gaps.append("VS_ON: vertex_stage(t) moves VS_VPOS per chunk; "
                         "positions are NOT exported (static/VS_VPOS_H is "
@@ -832,6 +884,14 @@ if args.export_bundle:
             "globals": G,
             "derived": derived,
             "decisions": _XB_DECISIONS,
+            "cull": {"decided_on": "gpu",
+                     "vis_ranges": bool(args.export_vis_ranges),
+                     "note": "visibility / LOD / face order are computed "
+                             "by the renderer from frames/mvp + "
+                             "sched/chunk_eye (cull_lod.comp, "
+                             "cull_expand.comp); chunks.range_* and "
+                             "sched/vis_ranges are filled only with "
+                             "--export-vis-ranges (verification)"},
             "world": {"n_levels": int(n_levels), "LOD_FACE0": _XB_FACE0,
                       "notes": [
                           "render_window compacts each chunk's faces with "
@@ -856,8 +916,9 @@ if args.export_bundle:
                 "advance (already reflected in the records).",
                 "warm-up: 90_selftestsb renders rows [0, batch) once before "
                 "the schedule; the exporter runs that same torch render, so "
-                "pm_script state and lazily built globals (AOPROXY_SET from "
-                "the first chunk's wpos) are exactly a real run's. Its "
+                "pm_script state and lazily built globals (AOPROXY_SET: cached "
+                "by 90_selftests' reachability selftest from SYNTHETIC wpos, "
+                "a torch quirk reproduced as-is) are exactly a real run's. Its "
                 "frames are not output and the C++ driver does not "
                 "repeat it."],
             "passes": _xb_pass_table(reads),
@@ -875,7 +936,7 @@ if args.export_bundle:
               f"{len(rngs)} vis ranges, {len(inst_i)} player instances, "
               f"{sum(len(b['poses']) for b in _XB['bundles'])} unique poses, "
               f"{len(W.table)} arrays, {W.nbytes / 2**20:.1f} MiB; "
-              f"world static {t_static - t_start:.1f}s, walk "
+              f"warm-up + world static {t_static - t_start:.1f}s, walk "
               f"{t_walk - t_static:.1f}s, write {t_end - t_walk:.1f}s; "
               f"player check {_XB['check']}; missing keys {miss or 'none'}",
               flush=True)
@@ -884,5 +945,6 @@ if args.export_bundle:
                              "reproduce torch's placement bit-exactly")
 
     import hashlib                                     # noqa: E402
+    import weakref                                     # noqa: E402
     _xb_run()
     raise SystemExit(0)

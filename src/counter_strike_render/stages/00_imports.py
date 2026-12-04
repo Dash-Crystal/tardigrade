@@ -1113,6 +1113,13 @@ parser.add_argument("--export-bundle", default=None, metavar="DIR",
                          "the same per-frame decision functions in the same "
                          "order (stages/82_vk_export.py), and the process "
                          "exits 0. Off by default; off is output-identical.")
+parser.add_argument("--export-vis-ranges", action="store_true",
+                    help="with --export-bundle: ALSO record each chunk's "
+                         "culling/LOD decision as sched/vis_ranges. Off by "
+                         "default: vkr_render makes that decision on the GPU "
+                         "from the camera rows (cull_lod.comp, exact vs "
+                         "torch); the ranges are only for verification "
+                         "(vkr_render --cull-verify).")
 parser.add_argument("--vk-torch-fallback", default=None, metavar="PASS[,PASS]",
                     help="DEBUG ONLY, needs --vk-check: fill the named "
                          "vulkan passes (surface_pbr, sfam) from the torch "

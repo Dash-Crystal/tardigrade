@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // simple_dispatch.comp -- csgo_simple / csgo_simple_3layer_parallax, the
 // OPAQUE-class family dispatch that rewrites albedo/rough/metal/ao/emissive.
 //
@@ -161,7 +162,7 @@ void main() {
     uint p = gl_GlobalInvocationID.x;
     if (p >= pc.npix) return;
     uint bidx = p / (pc.W * pc.H);
-    int m = f_mid[max(int(rast[p].w) - 1, 0)];
+    int m = f_mid[max(vkr_tid(rast[p].w) - 1, 0)];
     int fp = fam_pix[p];
     bool simple_on = (pc.flags & 1u) != 0u && (pc.flags & 4u) != 0u;
     bool s3lp_on = (pc.flags & 2u) != 0u && (pc.flags & 8u) != 0u;

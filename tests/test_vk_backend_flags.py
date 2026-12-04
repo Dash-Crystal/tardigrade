@@ -87,36 +87,61 @@ class VkBackendFlags(unittest.TestCase):
         self.assertEqual(s.count("RENDER_WINDOW("), 2)
 
     def test_aov_sites_are_gated(self):
-        # every _aov* call in the hot path sits under `if AOV_ON:` (directly
-        # or inside a `for` loop that does), so the default path pays one
-        # bool test per site
-        def header(lines, i):
-            ind = len(lines[i]) - len(lines[i].lstrip())
-            j = i - 1
-            while j >= 0 and (not lines[j].strip()
-                              or len(lines[j]) - len(lines[j].lstrip())
-                              >= ind):
-                j -= 1
-            return j
+        # every _aov* call in the hot path has an enclosing `if AOV_ON...:`
+        # among its ANCESTORS (any depth: nested ifs/fors inside the gated
+        # block are fine), without crossing a function boundary, so the
+        # default path pays one bool test per site. AST-based: indentation
+        # walking was fooled by multi-line expressions and nested ifs.
+        import ast
+
+        def gated(node, parents):
+            p = parents.get(node)
+            while p is not None and not isinstance(
+                    p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                if (isinstance(p, ast.If)
+                        and ast.unparse(p.test).startswith("AOV_ON")):
+                    return True
+                p = parents.get(p)
+            return False
+
         n = 0
         for name in ("80_render_window.py", "40_post_chain.py",
                      "17_part.py", "50_lighting_csm.py"):
-            lines = _src(name).splitlines()
-            for i, l in enumerate(lines):
-                t = l.strip()
-                if t.startswith("#") or "_aov" not in t:
-                    continue
-                if t.startswith(("if AOV_ON", "for _an")):
-                    continue
-                if "_aov(" not in t and "_aov_" not in t:
-                    continue
-                j = header(lines, i)
-                while lines[j].strip().startswith("for "):
-                    j = header(lines, j)
-                self.assertTrue(lines[j].strip().startswith("if AOV_ON"),
-                                f"{name}:{i + 1} not under `if AOV_ON:`")
-                n += 1
+            tree = ast.parse(_src(name))
+            parents = {c: p for p in ast.walk(tree)
+                       for c in ast.iter_child_nodes(p)}
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id.startswith("_aov")):
+                    self.assertTrue(gated(node, parents),
+                                    f"{name}:{node.lineno} not under "
+                                    f"`if AOV_ON:`")
+                    n += 1
         self.assertGreater(n, 30)
+
+    def test_export_refuses_on_warmup_oom_before_writing(self):
+        # A warm-up OOM used to be printed and skipped, writing a bundle
+        # without the state the warm-up builds (AOPROXY_SET, _WATER_NOISE,
+        # pm_script). The handler must refuse (SystemExit), and the warm-up
+        # must run before the BundleWriter exists, so nothing is written.
+        import ast
+        tree = ast.parse(_src("82_vk_export.py"))
+        run = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and n.name == "_xb_run")
+        handlers = [h for t in ast.walk(run) if isinstance(t, ast.Try)
+                    for h in t.handlers
+                    if h.type is not None and "OutOfMemoryError" in ast.unparse(h.type)]
+        self.assertTrue(handlers, "no OutOfMemoryError handler in _xb_run")
+        for h in handlers:
+            raises = [n for n in ast.walk(h) if isinstance(n, ast.Raise)]
+            self.assertTrue(raises and all("SystemExit" in ast.unparse(r.exc)
+                                           for r in raises),
+                            "warm-up OOM must raise SystemExit (refuse)")
+        src = ast.unparse(run)
+        self.assertLess(src.index("RENDER_WINDOW("), src.index("BundleWriter("),
+                        "warm-up must run before the bundle writer is created")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1478,3 +1478,41 @@ and are now gone from both sides:
   each layer sample before compositing.
 - Two-part items (FIXES.md #5) need no kernel change (CPU placement in
   `pm_weapon_geom`).
+
+## GPU culling / LOD decision (`cull_lod.comp`, `cull_expand.comp`)
+
+The last per-frame CPU decision of the world path -- which clusters are
+visible, at which LOD, and the exact face order of `sub_faces` -- runs on the
+GPU. A bundle then needs camera rows (`frames/mvp`, `sched/chunk_eye`), not
+per-camera face lists (`sched/vis_ranges` is verification-only,
+`--export-vis-ranges`).
+
+Torch arithmetic, measured on CUDA (torch 2.14, RTX 5090) and reproduced bit
+for bit:
+
+| step | torch | port |
+|---|---|---|
+| planes | `mvp[:,3] ± mvp[:,k]` | elementwise, `precise` |
+| plane norm | `.norm(-1)` over 3 | `sqrt_rn((x0²+x2²)+x1²)`, no contraction |
+| `einsum("bpk,ck->bpc")` | cuBLAS, K=4; **order depends on the CALL's batch B** (probed C = 7..20000, B = 1..512): B ≤ 2 plain `((p0c0+p1c1)+p2c2)+p3c3`, B ≥ 3 fma chain `fma(p3,c3,fma(p2,c2,fma(p1,c1,p0c0)))` | `chunks[k].z` = (call B ≥ 3) |
+| `/ norm` | correctly rounded | `div_rn` |
+| visible | `~(d < -r).any(planes)`, `.any(frames of chunk)` | same comparisons |
+| LOD dist | `(centers - eye.mean(0)).norm(1)` | `norm3`; the mean is an INPUT (`sched/chunk_eye`, torch's own value: exact for 1-frame chunks, but a 32-row CUDA mean is a tree reduction) |
+| level | `bucketize(dist, lod_dist[1:], right=True)` | `#{k: lod_dist[1+k] <= dist}` |
+| face order | levels asc, clusters asc, segment order, stable split by alpha class | static per-class row lists per slot `s = lv*C + c` + exclusive prefix over s |
+
+`cull_lod.comp`: one workgroup per inner chunk; writes `tot = [n_o, n_k, n_b,
+n_visible]` and the per-class exclusive slot prefix. `cull_expand.comp`: binary
+search of the prefix -> global face row (into the level-concatenated `LOD_*`),
+then the existing `face_gather.comp`/`gather_rows.comp` fill the per-class
+tables. The tables are built once (`passes_frame.build_cull_tables`, C++
+`build_tables`): 15.55 M class rows for de_inferno, ~0.3 s.
+
+Exactness (tests/test_gpu_cull.py, 17 tests, ws-2 GPU 1; reference = the
+renderer's torch code on CUDA): every exported call of inferno_p0_ego_prodw4,
+surf_fam, dust2_tower, geom_check (multi-frame chunk) -- 48.8 M face rows,
+0 mismatches; synthetic batches B = 1, 2, 3, 5, 24 × chunk sizes 1, 2, B;
+adversarial clusters with radius exactly torch's `-d` on a plane and one
+float32 ulp either side, and LOD distances exactly on `lod_dist[k]` ± 1 ulp,
+for B = 1, 2, 3, 8. vkr_render: `VKR_CULL_VERIFY=1` reads back every chunk's
+three face lists and compares them with `sched/vis_ranges`.

@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // csm_bias.comp -- the per-texel tail of the CSM depth-only pass:
 // coverage, slope-scaled depth bias and the 1e9 "no caster" fill.
 //
@@ -51,7 +53,7 @@ void main() {
     float gx = (x > 0u) ? abs(z - rast[i - 1u].z) : 0.0;
     float gy = (y > 0u) ? abs(z - rast[i - R].z) : 0.0;
     float slope = max(gx, gy);
-    int fid = max(int(r.w) - 1, 0);
+    int fid = max(vkr_tid(r.w) - 1, 0);
     uint cls = (clsw[uint(fid) >> 2] >> ((uint(fid) & 3u) * 8u)) & 0xffu;
     float dz = 0.0;
     if (cls == 1u && pc.pass_on != 0u) {

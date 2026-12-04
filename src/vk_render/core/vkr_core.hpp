@@ -158,7 +158,16 @@ private:
     void init_cr();
     void record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri, uint32_t B,
                           uint32_t V, uint32_t T, uint32_t H, uint32_t W, Buffer& out,
-                          const std::string& label);
+                          const std::string& label, const std::vector<uint32_t>* layers = nullptr);
+public:
+    // Ranged cudaraster raster: `tri` is the concatenation of B per-layer lists,
+    // layer b owning triangles [layers[b], layers[b+1]) (layers.size() == B+1,
+    // T = layers[B]); ids in the output index the concatenation. Per layer the
+    // result equals rasterizing that layer's list alone (ids offset by layers[b]).
+    void record_raster_ranged(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri,
+                              const std::vector<uint32_t>& layers, uint32_t V, uint32_t H,
+                              uint32_t W, Buffer& out, const std::string& label);
+private:
     void record_resolve(VkCommandBuffer& c, TsSink& ts, Buffer& src, Buffer& pos, Buffer& tri,
                         Buffer& out, uint32_t B, uint32_t V, uint32_t T, uint32_t H, uint32_t W,
                         uint32_t mode);
@@ -245,6 +254,9 @@ public:
                   const std::vector<Buffer*>& bufs, const void* push, size_t npush);
     void rasterize(Buffer& pos, Buffer& tri, uint32_t B, uint32_t V, uint32_t T, uint32_t H,
                    uint32_t W, Buffer& out, uint32_t snap = 1);
+    // per-layer triangle ranges (Context::record_raster_ranged; snap = 1 only)
+    void rasterize_ranged(Buffer& pos, Buffer& tri, const std::vector<uint32_t>& layers,
+                          uint32_t V, uint32_t H, uint32_t W, Buffer& out);
     void copy(Buffer& src, size_t src_off, Buffer& dst, size_t dst_off, size_t n);
     void fill(Buffer& b, uint32_t value, size_t off = 0, size_t n = VK_WHOLE_SIZE);
     void barrier() { Context::barrier_all(cb_); }

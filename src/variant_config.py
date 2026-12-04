@@ -86,6 +86,39 @@ _VARIANTS: dict[str, GameVariant] = {
 VARIANTS: Mapping[str, GameVariant] = MappingProxyType(_VARIANTS)
 VARIANT_IDS = tuple(_VARIANTS)
 
+# The CS2 renderer IMPLEMENTATIONS a profile may name explicitly with
+# "renderer_backend". Closed like the variants: "torch" is the variant's own
+# registration (the default when the key is absent); "native" exports a scene
+# bundle with that same renderer and renders it with the C++ Vulkan driver
+# vkr_render (src/vk_render/README.md), producing the same output files.
+# There is no fallback between them: an unknown name, or a name for a variant
+# that has no such table, is refused.
+_RENDERER_BACKENDS: dict[str, dict[str, RendererBackend]] = {
+    "cs2": {
+        "torch": _VARIANTS["cs2"].renderer,
+        "native": RendererBackend(
+            kind="python_callable",
+            module="vk_render.native_backend",
+            callable="render_session",
+        ),
+    },
+}
+RENDERER_BACKENDS: Mapping[str, Mapping[str, RendererBackend]] = MappingProxyType(
+    {k: MappingProxyType(v) for k, v in _RENDERER_BACKENDS.items()})
+
+
+def get_renderer_backend(variant: GameVariant, value: object = None, *,
+                         source: str = "renderer_backend") -> RendererBackend:
+    """The renderer named by ``value`` for ``variant``; None = its default."""
+    if value is None:
+        return variant.renderer
+    table = _RENDERER_BACKENDS.get(variant.id, {})
+    if not isinstance(value, str) or value not in table:
+        raise VariantConfigurationError(
+            f"unknown {source} {value!r} for {variant.id!r}; supported: "
+            f"{sorted(table) or ['(none: omit the key)']!r}")
+    return table[value]
+
 
 def get_variant(value: object, *, source: str = "game_variant") -> GameVariant:
     if not isinstance(value, str) or not value.strip():

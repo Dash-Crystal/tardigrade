@@ -17,6 +17,7 @@ namespace vkrn {
 struct Sink {
     std::string path;
     std::vector<std::string> argv;     // full encoder argv (bundle outputs); empty = template
+    int agent = 0;                     // session agent this sink receives
     FILE* pipe = nullptr;
     int pid = -1;
     int fd = -1;
@@ -27,7 +28,7 @@ public:
     FrameWriter(int w, int h, int fps, std::vector<std::string> argv_tmpl,
                 std::vector<Sink> sinks, std::string png_dir, size_t max_queue = 64);
     ~FrameWriter();
-    void push(int sink, int frame, std::vector<uint8_t> rgb);   // sink -1 = png only; blocks when full
+    void push(int sink, int frame, std::vector<uint8_t> rgb, bool png = true);   // sink -1 = png only; blocks when full
     void close();                                     // flush, close pipes, wait for ffmpeg
     double write_ms = 0;
     int written = 0;
@@ -40,7 +41,7 @@ private:
     std::vector<Sink> sinks_;
     std::string png_;
     size_t maxq_;
-    struct Item { int sink, frame; std::vector<uint8_t> rgb; };
+    struct Item { int sink, frame; std::vector<uint8_t> rgb; bool png = true; };
     std::deque<Item> q_;
     std::mutex mu_;
     std::condition_variable cv_, cv_space_;

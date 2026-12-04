@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // interpolate.comp -- nvdiffrast.torch.interpolate(attr[None], rast, tri)[0]
 //
 // Ports: the attribute interpolation every raster pass of render_window
@@ -45,7 +47,7 @@ void main() {
     uint p = gl_GlobalInvocationID.x;
     if (p >= pc.npix) return;
     vec4 r = rast[p];
-    int tid = int(r.w);
+    int tid = vkr_tid(r.w);
     uint ob = p * pc.C;
     if (tid <= 0) {
         for (uint c = 0u; c < pc.C; ++c) outv[ob + c] = 0.0;

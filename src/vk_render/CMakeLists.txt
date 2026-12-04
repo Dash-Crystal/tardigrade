@@ -128,7 +128,7 @@ FetchContent_MakeAvailable(nlohmann_json stb)
 add_executable(vkr_render
   native/main.cpp native/bundle.cpp native/npy.cpp native/renderer.cpp native/output.cpp
   native/passes_frame.cpp native/passes_geom.cpp native/passes_surf.cpp
-  native/passes_light.cpp native/passes_players.cpp)
+  native/passes_light.cpp native/passes_players.cpp native/skip.cpp)
 target_include_directories(vkr_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/native ${stb_SOURCE_DIR})
 target_link_libraries(vkr_render PRIVATE vkr_core nlohmann_json::nlohmann_json Threads::Threads)
 # Host float math must follow Python/numpy op by op (push constants, player
