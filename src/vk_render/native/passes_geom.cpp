@@ -4,11 +4,80 @@
 #include <cmath>
 #include <cstdio>
 
+#include "engine_exposure.hpp"
 #include "renderer.hpp"
 
 namespace vkrn {
 
 static constexpr float FAR = 1e9f;
+
+// --engine-exposure on (FIXES.md #15b): the exporter ships ENGINE_POST_PARAMS
+// (the EnginePost push block, packed by tone_lut.engine_params) and AE_PARAMS.
+bool engine_exposure_on(Renderer& R) {
+    return R.B.as("engine_exposure", "off") == "on";
+}
+
+// one controller per session agent, advanced in frame order (72_scope.py
+// _ae_state; the warm-up is torch's and is not replayed here)
+static std::map<int, EngineExposureCtl> g_ae;
+static std::map<int, float> g_ae_row_e;
+
+float engine_row_exposure(int frame) {
+    auto it = g_ae_row_e.find(frame);
+    return it == g_ae_row_e.end() ? 1.0f : it->second;
+}
+
+static Push engine_push(Renderer& R, uint32_t hw, uint32_t npx, bool wf, bool wu8, bool store) {
+    const NpyArray& p = R.B.stat("ENGINE_POST_PARAMS");
+    Push q;
+    q.u(hw).u(npx).u(wf ? 1 : 0).u(wu8 ? 1 : 0).u(store ? 1 : 0);
+    q.raw(p.data, p.nbytes);
+    return q;
+}
+
+// engine_post.comp over (B,H,W,3) float32 `src` with per-frame exposures `e`
+void engine_post(Renderer& R, const std::string& key, const Tensor& src, const Tensor& e,
+                 int Bn, int H, int W, bool store, const Tensor& out_u8, const Tensor& outf) {
+    Tensor cc = R.B.has_static("CC_LUT") ? R.stat("CC_LUT") : R.dummy();
+    uint32_t npx = uint32_t(Bn) * H * W;
+    R.run("engine_post", groups(npx),
+          {src, e, cc, out_u8 ? out_u8 : R.dummy(), outf ? outf : R.dummy()},
+          engine_push(R, uint32_t(H) * W, npx, bool(outf), bool(out_u8), store));
+    (void)key;
+}
+
+// 72_scope.py _ae_expose for each frame of the chunk: step the agent's
+// controller with the previous frame's L, pre-multiply the sky, store, build
+// the histogram (ae_frame.comp), average it (ae_lum.comp), read L back.
+static void ae_expose(Renderer& R, St& st, const Tensor& rgb) {
+    const NpyArray& ap = R.B.stat("AE_PARAMS");
+    const float* aep = ap.as<float>();
+    double dt = 1.0 / std::max(R.B.fps, 1);
+    uint32_t hw = uint32_t(st.H) * st.W;
+    Tensor fg_f = st.need("fg_f", "hdr_store");
+    Tensor sums = R.zeros("geom.ae_sums", {st.B}, DType::U32);
+    Tensor lum = R.scratch("geom.ae_lum", {st.B});
+    double inv_npx = 1.0 / std::max(double(hw), 1.0);
+    std::vector<float> es(st.B);
+    for (int b = 0; b < st.B; b++) {
+        int f = st.frame_at(b);
+        int ag = R.B.frame_val<int32_t>("agent", f);
+        auto it = g_ae.find(ag);
+        if (it == g_ae.end()) it = g_ae.emplace(ag, EngineExposureCtl::from_params(aep)).first;
+        EngineExposureCtl& c = it->second;
+        float e = c.step(c.pending_L, dt);
+        R.run("ae_frame", groups(hw), {rgb, fg_f, sums}, Push().u(hw).u(b).f(e));
+        R.run("ae_lum", 1, {sums, lum}, Push().u(b).u(1).raw(&inv_npx, 8));
+        std::vector<uint8_t> lb = R.read_now(lum);
+        float L;
+        memcpy(&L, lb.data() + 4 * size_t(b), 4);
+        c.pending_L = L;
+        es[b] = e;
+        g_ae_row_e[f] = e;
+    }
+    st.t["ae_e"] = R.upload_vec("geom.ae_e", {st.B}, DType::F32, es);
+    R.rec("ae_exposure", st.t["ae_e"]);
+}
 
 static bool py_eq(const json& a, const json& b) {
     if (a.is_null() || b.is_null()) return a.is_null() && b.is_null();
@@ -34,7 +103,7 @@ static void check_flags(Renderer& R) {
         {"detail_texture", false}, {"texture_animation", false},
         // tonemap / srgb_encode / post chain: exact via static/TONE_LUT_* (FIXES.md #8)
         {"bloom", false}, {"supersample", 1}, {"cmaa", "off"},
-        {"auto_exposure", false}, {"engine_exposure", "off"},   // FIXES.md #15, torch-only
+        {"auto_exposure", false},   // --engine-exposure on: ported (FIXES.md #15b)
         {"vc_tint", "off"}, {"tint_space", "srgb"},   // FIXES.md #8, torch-only
         {"fog", false}, {"hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"}};
     // the exporter ships TONE_LUT_F exactly when the run is on the engine chain
@@ -43,7 +112,12 @@ static void check_flags(Renderer& R) {
         auto& a0 = R.B.m["args"];
         bool chain = (a0.contains("tonemap") && a0["tonemap"] != "off") ||
                      (a0.contains("srgb_encode") && a0["srgb_encode"] != "pow22");
-        if (chain && !R.B.has_static("TONE_LUT_F"))
+        if (engine_exposure_on(R)) {
+            if (!R.B.has_static("ENGINE_POST_PARAMS") || !R.B.has_static("AE_PARAMS"))
+                throw std::runtime_error("REFUSED: --engine-exposure on bundle carries no "
+                                         "static/ENGINE_POST_PARAMS + AE_PARAMS (re-export "
+                                         "with this tree)");
+        } else if (chain && !R.B.has_static("TONE_LUT_F"))
             throw std::runtime_error("REFUSED: bundle runs a post chain but carries no "
                                      "static/TONE_LUT_F (re-export with this tree)");
     }
@@ -302,6 +376,7 @@ static void pass_hdr_store(Renderer& R, St& st) {
     Tensor rgb = st.need("scene_rgb", "hdr_store");
     if (R.B.as("hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT") != "VK_FORMAT_R16G16B16A16_SFLOAT")
         throw std::runtime_error("REFUSED: vulkan hdr_store ports RGBA16F only");
+    if (engine_exposure_on(R)) ae_expose(R, st, rgb);
     R.run("hdr_store", groups(rgb.numel()), {rgb}, Push().u(rgb.numel()));
     st.t["hdr"] = rgb;
     R.rec("hdr", rgb);
@@ -310,6 +385,17 @@ static void pass_hdr_store(Renderer& R, St& st) {
 static void pass_tone_encode(Renderer& R, St& st) {
     Tensor hdr = st.need("hdr", "tone_encode");
     uint64_t n = hdr.numel();
+    if (engine_exposure_on(R)) {
+        Tensor out = R.scratch("geom.post_encode_u8", hdr.shape, DType::U8);
+        bool chk = R.checking();
+        Tensor outf = chk ? R.scratch("geom.encoded", hdr.shape) : Tensor{};
+        engine_post(R, "geom", hdr, st.need("ae_e", "tone_encode"), st.B, st.H, st.W, false,
+                    out, outf);
+        st.t["post_encode_u8"] = out;
+        if (chk) R.rec("encoded", outf);
+        R.rec("post_encode_u8", out);
+        return;
+    }
     // passes_geom.tone_lut(): exact _tone_encode for every float16 in [0, 1]
     // (torch runs the tail in float64: pow with the double 1/2.2, trunc(x*255))
     static std::vector<float> lfv;

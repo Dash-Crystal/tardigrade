@@ -54,7 +54,10 @@ layout(std430, set = 0, binding = 3) readonly buffer Flash { float flash[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer Out { uint8_t outb[]; };
 // b5 lut_f float32 (3, 0x7C00): the engine post chain's encoded value per
 // channel and float16 bit pattern (tone_encode.comp mode 2; FIXES.md #8).
-// Read only when push.use_lut == 2; bind any buffer otherwise.
+// Read when push.use_lut == 2; bind any buffer otherwise.
+// use_lut == 3 (--engine-exposure on, FIXES.md #15b): b5 is instead the
+// layer's encoded float image (B,H,W,3), raster orientation, from
+// engine_post.comp (store=1).
 layout(std430, set = 0, binding = 5) readonly buffer LutF { float lut_f[]; };
 
 layout(push_constant) uniform PC {
@@ -88,6 +91,11 @@ vec3 pm_encode(vec3 v) {
 // raster-orientation fetch of (rgb, a) at display row y, column x
 vec4 layer_at(uint b, uint y, uint x) {
     uint q = (b * pc.H + (pc.H - 1u - y)) * pc.W + x;
+    if (pc.use_lut == 3u)
+        // FIXES.md #15b: the layer was already run through the engine post
+        // chain with its frame's exposure (engine_post.comp store=1,
+        // write_float=1, raster orientation) and bound at b5.
+        return vec4(lut_f[3u*q], lut_f[3u*q+1u], lut_f[3u*q+2u], acc_a[q]);
     return vec4(pm_encode(vec3(acc_rgb[3u*q], acc_rgb[3u*q+1u], acc_rgb[3u*q+2u])), acc_a[q]);
 }
 

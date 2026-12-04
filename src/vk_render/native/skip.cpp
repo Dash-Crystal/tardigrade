@@ -136,6 +136,10 @@ bool SkipPlanner::rows_eq(const std::string& name, int fa, int fb, size_t bytes)
 
 bool SkipPlanner::world_dup(int ci, int prev) {
     if (prev < 0) return false;
+    // --engine-exposure on (FIXES.md #15b): every world chunk advances its
+    // agent's exposure controller (and the exposure enters the frame), so no
+    // world chunk is a duplicate of the previous one
+    if (B.as("engine_exposure", "off") == "on") return false;
     const ChunkRec& c = B.chunks.at(ci);
     const ChunkRec& p = B.chunks.at(prev);
     if (c.f1 - c.f0 != 1 || p.f1 - p.f0 != 1) return false;    // one-frame chunks only

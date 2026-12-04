@@ -340,6 +340,42 @@ def histogram_luminance(rgb, torch_mod=None):
     return t.exp2(mean * HIST_INV_255 * HIST_LOG_RANGE + HIST_LOG_MIN)
 
 
+# The controller's log2/exp2 are libm's float32 log2f/exp2f (the engine is a
+# Linux binary calling libm), not numpy's: numpy 2.x dispatches float32
+# log2/exp2 to its own SIMD kernels, which differ from glibc on ~11% of
+# float32 inputs in [0.2, 9] (measured on ws-2, FIXES.md #15b). Calling libm
+# here makes the C++ port (vk_render/native, compiled against the same libm)
+# reproduce this controller bit for bit.
+def _libm_f32():
+    import ctypes
+    import ctypes.util
+    try:
+        lib = ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+        lg, ex = lib.log2f, lib.exp2f
+        for fn in (lg, ex):
+            fn.restype = ctypes.c_float
+            fn.argtypes = [ctypes.c_float]
+        return lg, ex
+    except (OSError, AttributeError):          # no libm (not Linux)
+        import numpy as np
+        print("post/tonemap.py: libm log2f/exp2f unavailable; EngineExposure "
+              "falls back to numpy (not bit-identical to vkr_render)", flush=True)
+        return (lambda x: np.log2(np.float32(x)), lambda x: np.exp2(np.float32(x)))
+
+
+_LIBM_LOG2F, _LIBM_EXP2F = _libm_f32()
+
+
+def _log2f(x):
+    import numpy as np
+    return np.float32(_LIBM_LOG2F(float(x)))
+
+
+def _exp2f(x):
+    import numpy as np
+    return np.float32(_LIBM_EXP2F(float(x)))
+
+
 class EngineExposure:
     """CTonemapSystem's per-view controller, step for step (libscenesystem.so
     FUN_004958e0 update, FUN_00495340 SetParams, FUN_004957d0 constructor;
@@ -405,14 +441,14 @@ class EngineExposure:
             self.current = tgt
             return float(self.current)
         rate = self.down if self.current > tgt else self.up
-        lc = f(np.log2(self.current))
-        lt = f(np.log2(tgt))
+        lc = f(_log2f(self.current))
+        lt = f(_log2f(tgt))
         d = f(abs(lt - lc))
         if d < self.smooth:
             rate = min(rate, f(d * f(0.5)))
         if self.current > tgt:
             rate = f(-rate)
-        new = f(np.exp2(f(f(max(f(dt), f(0.0))) * rate + lc)))
+        new = f(_exp2f(f(f(max(f(dt), f(0.0))) * rate + lc)))
         new = max(new, tgt) if rate < 0 else min(new, tgt)
         if np.isfinite(new):
             self.current = f(new)
