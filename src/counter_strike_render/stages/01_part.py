@@ -474,15 +474,25 @@ _f3 = lambda s: [float(x) for x in s.split(",")]   # noqa: E731
 #       m_bHasColorCorrection true: 32^3 RGBA8 volume LUT
 #       vignette / local-contrast / fog-scattering: all disabled
 parser.add_argument("--tonemap", choices=("off", "filmic"), default="off",
-                    help="'filmic' = the map's own Hable curve; the lighting "
-                         "coefficients must be refit UNDER it (fit_tone.py)")
+                    help="'filmic' = the map's own Hable curve. The engine "
+                         "chain is --tonemap filmic --post-order engine "
+                         "--tm-prescale 2.8 --srgb-encode true --post-decode; "
+                         "see --pre-exposure for its CALIBRATED exposure "
+                         "(src/vk_render/FIXES.md #8)")
 parser.add_argument("--white-point", type=float, default=4.0,
                     help="m_flWhitePoint from the vpost")
 parser.add_argument("--pre-exposure", type=str, default="1.0",
-                    help="linear gain applied BEFORE the tonemap. Our "
-                         "lighting terms are in arbitrary units; this is "
-                         "what puts them on the curve's scale. 1 or 3 "
-                         "comma-separated values (fit_tone.py emits it)")
+                    help="the scene exposure applied BEFORE the tonemap. "
+                         "CALIBRATION, NOT A DERIVED VALUE: with the engine "
+                         "chain (see --tonemap) 0.4425 = 1/2.26 is the "
+                         "exposure that matches the 48-pose GT corpus -- "
+                         "inverting the chain gives our radiance / engine "
+                         "radiance 2.18-2.43 (median 2.26) at exposure 1, "
+                         "uniform over sun-lit and baked-only pixels, i.e. one "
+                         "global scale outside the map's 0.8-1.1 auto-"
+                         "exposure band whose source is not identified "
+                         "(FIXES.md #8). Fitted numbers are not defaults. 1 or "
+                         "3 comma-separated values")
 parser.add_argument("--post-cc", default=None,
                     help="path to the vpost's 32^3 colour-correction volume "
                          "(cc_lut.npy). Applied in sRGB space, trilinear, "

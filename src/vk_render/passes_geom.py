@@ -239,9 +239,15 @@ _REQUIRE = (("mip", "off"), ("secondary_uv", "off"), ("cc_mode", "tint"),
             ("additive_blend", False), ("opaque_fade", False),
             ("paint_vertex_colors", False), ("complex_tint", False),
             ("fam_only", None), ("layer3", False), ("detail_texture", False),
-            ("texture_animation", False), ("tonemap", "off"),
+            ("texture_animation", False),
+            # --tonemap / --srgb-encode / --post-order / --post-decode /
+            # --tm-prescale / --pre-exposure: any per-element chain is exact
+            # through tone_encode's table (FIXES.md #8; tone_lut.tone_mode
+            # refuses the non-elementwise ones).
             ("bloom", False), ("supersample", 1), ("cmaa", "off"),
-            ("srgb_encode", "pow22"), ("fog", False),
+            ("fog", False),
+            # FIXES.md #8 colour experiments, torch-only until ported:
+            ("vc_tint", "off"), ("tint_space", "srgb"),
             ("hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"))
 
 
@@ -569,17 +575,30 @@ def tone_lut():
     return e.astype(np.float32), (e * 255).astype(np.uint8)
 
 
+from tone_lut import TONE_HALVES, tone_mode, tone_lut_engine  # noqa: E402  FIXES.md #8
+
+
+def tone_luts(ctx, ns):
+    """(mode, lut_f buffer, lut_u8 buffer) for the run, cached per context."""
+    m = tone_mode(ns)
+    if m == 0:
+        lf, lu = _cached(ctx, "tone_lut", lambda: tuple(ctx.buffer(a) for a in tone_lut()))
+    else:
+        lf, lu = _cached(ctx, "tone_lut_engine",
+                         lambda: tuple(ctx.buffer(a) for a in tone_lut_engine(ns)))
+    return m, lf, lu
+
+
 def pass_tone_encode(st):
     ctx = st["ctx"]
     hdr = st["hdr"]
     n = hdr.size
-    lf, lu = _cached(ctx, "tone_lut",
-                     lambda: tuple(ctx.buffer(a) for a in tone_lut()))
+    mode, lf, lu = tone_luts(ctx, _STATE["ns"])
     out = ctx.empty(hdr.shape, "uint8")
     chk = _checking(st)
     outf = ctx.empty(hdr.shape, "float32") if chk else hdr
     ctx.kernel("tone_encode")(groups=_groups(n), buffers=[hdr, out, outf, lf, lu],
-                              push=struct.pack("<III", n, 1 if chk else 0, 0))
+                              push=struct.pack("<III", n, 1 if chk else 0, mode))
     st["post_encode_u8"] = out
     _record(st, encoded=outf if chk else None, post_encode_u8=out)
 

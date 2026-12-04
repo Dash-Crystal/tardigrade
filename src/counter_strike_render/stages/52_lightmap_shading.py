@@ -413,6 +413,10 @@ def gt_uncertainty_banner():
 
 def color_correct(c, tint, bright, contrast, sat):
     """Source 2 per-layer colour correction (csgo_environment_blend)."""
+    if args.tint_space == "linear":
+        # FIXES.md #8 experiment: the tint as a LINEAR-light factor applied to
+        # this sRGB-space albedo, i.e. tint ** (1/2.2) here.
+        tint = tint.clamp(min=0) ** (1 / 2.2)
     if args.cc_mode == "off":
         return c.clamp(0, 1)
     if args.cc_mode == "sat":

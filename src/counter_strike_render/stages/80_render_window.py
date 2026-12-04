@@ -549,6 +549,8 @@ def render_window(mvp, eye, fwd, tsec=None):
                         _vsel |= MAT_FAM[mid_op] == FAM_NAMES.index(_fn)
                 _vrgb = alb[..., :3]
                 _vcc = vc_o[..., :3].clamp(0, 1)
+                if args.tint_space == "linear":
+                    _vcc = _vcc ** (1 / 2.2)
                 if args.vc_tint == "hue":
                     _vt = gt_vertex_color_tint(
                         _vrgb, vc_o, torch.ones_like(_vrgb[..., 0]), None)

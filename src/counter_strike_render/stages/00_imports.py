@@ -1186,6 +1186,11 @@ parser.add_argument("--vmat-ao", action="store_true",
                          "the sparse glTF occlusionTexture")
 parser.add_argument("--tint-mask", action="store_true",
                     help="g_tTintMask / F_TINT_MASK")
+parser.add_argument("--tint-space", choices=("srgb", "linear"), default="srgb",
+                    help="how g_vTextureColorTint and the model-tint COLOR_0 "
+                         "multiply this renderer's sRGB-space albedo: "
+                         "'srgb' as-is (historical), 'linear' as linear-light "
+                         "factors (x ** (1/2.2)). FIXES.md #8")
 parser.add_argument("--vc-tint", choices=("off", "hue", "mul", "mul1", "mul2",
                                           "model"),
                     default="off",
