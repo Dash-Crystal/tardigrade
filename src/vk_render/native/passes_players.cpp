@@ -8,7 +8,12 @@
 // weapons sorted). The one host decision of gpu_players (any_pm = counts.sum()
 // > 0 after the draws) is made on the device: pm_composite is recorded with
 // any_pm 0 and 1 and pm_select.comp picks (exact selection).
+#include <array>
+#include <map>
+#include <cmath>
+#include <cstring>
 #include "renderer.hpp"
+#include "skip.hpp"
 
 #if defined(__FP_FAST_FMAF) || defined(__FMA__)
 // contraction must stay off for player_vertices (see CMakeLists: -ffp-contract=off)
@@ -98,6 +103,26 @@ static void place(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn, st
             int slot = ri[2], pid = ri[3];
             const float* rf = iff.as<float>() + size_t(r) * 5;
             float c = rf[0], s = rf[1], x = rf[2], y = rf[3], z = rf[4];
+            if (g_skip_pm_cull) {
+                // perf #5c: an instance whose conservative box is outside the
+                // frustum draws nothing; leave its slot zero (= an absent slot)
+                static std::map<std::pair<const void*, int>, std::array<float, 3>> bounds;
+                auto key = std::make_pair((const void*)poses[0], pid);
+                auto it = bounds.find(key);
+                if (it == bounds.end()) {
+                    const float* src = poses[0]->as<float>() + size_t(pid) * nv * 3;
+                    float rh2 = 0, y0 = 1e30f, y1 = -1e30f;
+                    for (int v = 0; v < nv; v++) {
+                        float a0 = src[v * 3], a1 = src[v * 3 + 1], a2 = src[v * 3 + 2];
+                        rh2 = std::max(rh2, a0 * a0 + a2 * a2);
+                        y0 = std::min(y0, a1); y1 = std::max(y1, a1);
+                    }
+                    it = bounds.emplace(key, std::array<float, 3>{std::sqrt(rh2), y0, y1}).first;
+                }
+                float mvp[16];
+                memcpy(mvp, B.frame_row("mvp", f0 + b), 64);
+                if (nv > 0 && instance_outside(mvp, S, x, y, z, it->second.data())) { g_pm_culled++; continue; }
+            }
             for (int w = 0; w < 3; w++) {
                 const float* src = poses[w]->as<float>() + size_t(pid) * nv * 3;
                 float* o = out[w].data() + b * per + size_t(slot) * nv * 3;

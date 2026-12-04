@@ -17,10 +17,13 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
+#include <sstream>
 
 #include "bundle.hpp"
 #include "output.hpp"
 #include "renderer.hpp"
+#include "skip.hpp"
 
 #ifndef VKR_DEFAULT_SPV_DIR
 #define VKR_DEFAULT_SPV_DIR "spv"
@@ -74,7 +77,11 @@ static void usage() {
     fprintf(stderr,
             "usage: vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR]\n"
             "                  [--png-dir DIR] [--out PATH] [--slots N] [--no-video]\n"
-            "                  [--stats-json PATH] [--repeat K]\n");
+            "                  [--stats-json PATH] [--repeat K] [--agents ID[,ID..]] [--no-skip]\n"
+            "  --agents: render only these session agents (ids like p3_ego, or agent indices\n"
+            "            / ranges 0-4,7); other agents' calls and sinks are skipped\n"
+            "  --no-skip: disable exact skip-work (empty chunks, duplicate world chunks,\n"
+            "             off-frustum player instances); always off with --aov-dump\n");
 }
 
 static void write_aov(const std::string& dir, BatchRec& br, Bundle&) {
@@ -145,7 +152,8 @@ int main(int argc, char** argv) {
     if (argc < 2) { usage(); return 2; }
     std::string bdir = argv[1], aov_dir, png_dir, out_override, out_dir, stats_path;
     int device = 0, fa = -1, fb = -1, slots = 2, repeat = 1;
-    bool no_video = false;
+    bool no_video = false, no_skip = false;
+    std::string agents_arg;
     if (const char* e = getenv("VKR_DEVICE")) device = atoi(e);
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -168,6 +176,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-video") no_video = true;
         else if (a == "--stats-json") stats_path = next();
         else if (a == "--repeat") repeat = std::max(1, std::stoi(next()));
+        else if (a == "--agents") agents_arg = next();
+        else if (a == "--no-skip") no_skip = true;
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
     try {
@@ -179,6 +189,45 @@ int main(int argc, char** argv) {
                 device, ctx.device_name().c_str(), ctx.device_uuid().c_str(), bdir.c_str(),
                 bundle.F, bundle.Wo, bundle.Ho, bundle.W, bundle.H, bundle.calls.size(), bundle.batch,
                 bundle.chunks.size(), bundle.kind.c_str());
+
+        // ---- --agents: which session agents this process renders -------------
+        std::set<int> sel;
+        if (!agents_arg.empty()) {
+            std::stringstream ss(agents_arg);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (tok.empty()) continue;
+                int found = -1;
+                for (auto& o : bundle.sinks) {
+                    std::string id = o.path.substr(o.path.find_last_of('/') + 1);
+                    id = id.substr(0, id.find_last_of('.'));
+                    if (id == tok) found = o.agent;
+                }
+                if (found >= 0) { sel.insert(found); continue; }
+                auto dash = tok.find('-');
+                try {
+                    if (dash != std::string::npos && dash > 0) {
+                        int lo = std::stoi(tok.substr(0, dash)), hi = std::stoi(tok.substr(dash + 1));
+                        for (int i = lo; i <= hi; i++) sel.insert(i);
+                    } else sel.insert(std::stoi(tok));
+                } catch (...) {
+                    throw std::runtime_error("REFUSED: --agents: '" + tok + "' is neither a sink id nor an index");
+                }
+            }
+            for (int a2 : sel) {
+                bool ok = false;
+                for (auto& o : bundle.sinks) ok |= o.agent == a2;
+                if (!ok && bundle.kind == "session")
+                    throw std::runtime_error("REFUSED: --agents names agent " + std::to_string(a2) + " which the bundle does not have");
+            }
+            fprintf(stderr, "vkr_render: --agents: %zu of %zu agents\n", sel.size(), bundle.sinks.size());
+        }
+        auto agent_on = [&](int ag) { return sel.empty() || sel.count(ag); };
+        auto call_on = [&](const CallInfo& c) {
+            for (int f = c.f0; f < c.f0 + c.n; f++)
+                if (bundle.frame_val<uint8_t>("pad", f) == 0 && agent_on(bundle.frame_val<int32_t>("agent", f))) return true;
+            return false;
+        };
 
         PassReg& reg = registry();
         register_frame(reg); register_geom(reg); register_surf(reg);
@@ -215,12 +264,22 @@ int main(int argc, char** argv) {
         if (opt.aov) mkdir(aov_dir.c_str(), 0775);
         if (!png_dir.empty()) mkdir(png_dir.c_str(), 0775);
         Renderer R(ctx, bundle, opt);
+        bool skip = !no_skip && !opt.aov;
+        g_skip_pm_cull = skip;
+        std::unique_ptr<SkipPlanner> planner;
+        if (skip) {
+            planner = std::make_unique<SkipPlanner>(bundle);
+            fprintf(stderr, "vkr_render: skip-work ON (%d time-dependent materials)\n", planner->n_timedep_materials);
+        }
+        int n_empty_skip = 0, n_dup = 0, n_chunks = 0, last_world_chunk = -1;
 
         // ---- output sinks (manifest outputs; session = one mp4 per agent) ------
         std::vector<Sink> sinks;
         if (!no_video) {
             for (auto& o : bundle.sinks) {
+                if (!agent_on(o.agent)) continue;
                 Sink s;
+                s.agent = o.agent;
                 s.path = o.path;
                 s.argv = o.argv;
                 std::string np = o.path;
@@ -230,6 +289,9 @@ int main(int argc, char** argv) {
                     for (auto& x : s.argv) if (x == o.path) x = np;
                     s.path = np;
                 }
+                // VKR_FFMPEG: the manifest's argv names the EXPORT host's ffmpeg
+                // binary; a render host whose ffmpeg lives elsewhere overrides it
+                if (const char* ff = getenv("VKR_FFMPEG"); ff && *ff && !s.argv.empty()) s.argv[0] = ff;
                 if (s.argv.empty())
                     s.argv = {"ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                               "-s", std::to_string(bundle.Wo) + "x" + std::to_string(bundle.Ho), "-r",
@@ -280,8 +342,9 @@ int main(int argc, char** argv) {
                 bool pad = bundle.frame_val<uint8_t>("pad", f) != 0;
                 int agent = bundle.frame_val<int32_t>("agent", f);
                 int sink = -1;
-                if (!pad) for (size_t i = 0; i < bundle.sinks.size() && i < sinks.size(); i++)
-                    if (bundle.sinks[i].agent == agent) sink = (int)i;
+                if (!pad) for (size_t i = 0; i < sinks.size(); i++)
+                    if (sinks[i].agent == agent) sink = (int)i;
+                if (!agent_on(agent)) continue;
                 if (!pad || !png_dir.empty()) writer.push(pad ? -1 : sink, f, std::move(rgb));
                 frames_done++;
             }
@@ -308,6 +371,7 @@ int main(int argc, char** argv) {
             const CallInfo& call = bundle.calls[ci_call];
             int b0 = call.f0, b1 = call.f0 + call.n;
             if (b1 <= A || b0 >= Bend) continue;
+            if (!call_on(call)) continue;
             int s = k % slots;
             harvest(s);                                   // this slot's previous batch
             auto tr0 = std::chrono::steady_clock::now();
@@ -355,7 +419,11 @@ int main(int argc, char** argv) {
                 st.call = ci_call;
                 R.chunk_index = ci;
                 setup_cam(st, "drv.c_");
-                bool empty = false;
+                bool empty = false, dup = false;
+                n_chunks++;
+                if (skip && ch.empty) { empty = true; n_empty_skip++; }
+                else if (skip && planner->world_dup(call.chunk_begin + ci, last_world_chunk)) { dup = true; n_dup++; }
+                if (!empty && !dup)
                 for (auto& p : chunk_passes) {
                     if (p == "lightmap_uv" && !st.has("wpos") && st.has("tri_o")) {
                         // vk_render_window._vk_ensure_wpos (80:2652-2655)
@@ -371,7 +439,14 @@ int main(int argc, char** argv) {
                 }
                 int nb = c1 - c0;
                 size_t eb = size_t(bundle.Ho) * bundle.Wo * 3, zb = size_t(bundle.H) * bundle.W * 4;
-                if (empty) {
+                Tensor last_e = R.scratch("skip.last_enc", {1, bundle.Ho, bundle.Wo, 3}, DType::U8);
+                Tensor last_z = R.scratch("skip.last_zfc", {1, bundle.H, bundle.W});
+                if (dup) {
+                    // (b) byte-identical world inputs: the previous frame's world outputs
+                    cl.copy(*last_e.buf, 0, *enc_all.buf, (c0 - b0) * eb, eb);
+                    cl.copy(*last_z.buf, 0, *zfc_all.buf, (c0 - b0) * zb, zb);
+                    br.rows.push_back({c0 - b0, c1 - b0});
+                } else if (empty) {
                     // torch: BLACK frame (no sky, no post chain), +inf depth
                     cl.fill(*enc_all.buf, 0, (c0 - b0) * eb, nb * eb);
                     cl.fill(*zfc_all.buf, 0x7F800000u, (c0 - b0) * zb, nb * zb);
@@ -381,7 +456,13 @@ int main(int argc, char** argv) {
                     cl.copy(*e.buf, 0, *enc_all.buf, (c0 - b0) * eb, nb * eb);
                     cl.copy(*z.buf, 0, *zfc_all.buf, (c0 - b0) * zb, nb * zb);
                     br.rows.push_back({c0 - b0, c1 - b0});
+                    if (skip && nb == 1) {
+                        cl.copy(*e.buf, 0, *last_e.buf, 0, eb);
+                        cl.copy(*z.buf, 0, *last_z.buf, 0, zb);
+                        last_world_chunk = call.chunk_begin + ci;
+                    } else last_world_chunk = -1;
                 }
+                if (empty) last_world_chunk = -1;
             }
             R.chunk_index = -1;
             bst.t["post_encode_u8"] = enc_all;
@@ -414,6 +495,10 @@ int main(int argc, char** argv) {
         (void)kDefaultPasses;
         fprintf(stderr, "vkr_render: %d frames in %.1f ms = %.2f fps (render loop; incl. writer drain %.2f fps)\n",
                 frames_done, wall, 1000.0 * frames_done / wall, 1000.0 * frames_done / wall_all);
+        if (skip)
+            fprintf(stderr, "vkr_render: skip-work: %d world chunks, %d empty (filled), %d duplicate (reused), "
+                            "%lld off-frustum player instances culled\n",
+                    n_chunks, n_empty_skip, n_dup, (long long)g_pm_culled);
         fprintf(stderr, "vkr_render: GPU %.3f ms/frame (timestamps); host record %.3f ms/frame, "
                         "fence wait %.3f ms/frame, mid-batch sync %.3f ms/frame, writer %.3f ms/frame\n",
                 stats.gpu_ms / n, t_record / n, t_wait / n, stats.sync_ms / n, (writer.write_ms - writer_ms0) / n);
@@ -433,6 +518,8 @@ int main(int argc, char** argv) {
             j["fence_wait_ms_per_frame"] = t_wait / n;
             j["sync_ms_per_frame"] = stats.sync_ms / n;
             j["slots"] = slots;
+            j["skip"] = {{"enabled", skip}, {"chunks", n_chunks}, {"empty", n_empty_skip},
+                         {"dup", n_dup}, {"pm_culled", (long long)g_pm_culled}};
             for (auto& [p, ms] : stats.pass_ms) j["pass_ms_per_frame"][p] = ms / n;
             for (auto& [p, ms] : stats.host_ms) j["host_record_ms_per_frame"][p] = ms / n;
             for (auto& [kk, ms] : stats.kernel_ms) {
