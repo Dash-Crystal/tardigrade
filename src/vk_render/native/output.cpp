@@ -59,10 +59,10 @@ void FrameWriter::open_sink(Sink& s) {
     s.fd = p[1];
 }
 
-void FrameWriter::push(int sink, int frame, std::vector<uint8_t> rgb) {
+void FrameWriter::push(int sink, int frame, std::vector<uint8_t> rgb, bool png) {
     std::unique_lock<std::mutex> l(mu_);
     cv_space_.wait(l, [&] { return q_.size() < maxq_; });
-    q_.push_back({sink, frame, std::move(rgb)});
+    q_.push_back({sink, frame, std::move(rgb), png});
     cv_.notify_one();
 }
 
@@ -90,7 +90,7 @@ void FrameWriter::loop() {
                 d += k; n -= size_t(k);
             }
         }
-        if (!png_.empty()) {
+        if (!png_.empty() && item.png) {
             char name[64];
             snprintf(name, sizeof name, "/f%05d.png", f);
             stbi_write_png((png_ + name).c_str(), w_, h_, 3, item.rgb.data(), w_ * 3);

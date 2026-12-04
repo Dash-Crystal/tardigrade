@@ -33,6 +33,6 @@
 32_part.py
 89_hud.py
 81_vk_backend.py
-82_vk_export.py
 90_selftests.py
+82_vk_export.py
 90_selftestsb.py

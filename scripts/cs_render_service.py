@@ -36,7 +36,8 @@ for _module_dir in (os.path.join(_CHECKOUT, "src"),
 import demo_camera as dc
 from demo_match_export import build_timeline_from_tardigrade
 from tardigrade_v21 import TardigradeV21Recording
-from variant_config import GameVariant, get_variant, resolve_profile_request_variant
+from variant_config import (GameVariant, RendererBackend, get_renderer_backend,
+                            get_variant, resolve_profile_request_variant)
 
 
 def _locate_core():
@@ -101,7 +102,11 @@ def _read_profile_document(profile_path):
             "an explicit 'game_variant' and a 'flags' list")
     # Validate here, even for the server's lightweight inference read.  A
     # profile without this field is never silently treated as CS2.
-    get_variant(doc.get("game_variant"), source="profile game_variant")
+    variant = get_variant(doc.get("game_variant"), source="profile game_variant")
+    # Optional and closed: which implementation renders this variant
+    # (variant_config.RENDERER_BACKENDS). Absent = the variant's default.
+    get_renderer_backend(variant, doc.get("renderer_backend"),
+                         source="profile renderer_backend")
     return profile_path, doc
 
 
@@ -109,6 +114,14 @@ def profile_game_variant(profile_path):
     """Return the canonical explicit variant embedded in a profile."""
     _, doc = _read_profile_document(profile_path)
     return get_variant(doc["game_variant"], source="profile game_variant").id
+
+
+def profile_renderer_backend(profile_path) -> RendererBackend:
+    """The renderer implementation a profile names (default: the variant's)."""
+    _, doc = _read_profile_document(profile_path)
+    variant = get_variant(doc["game_variant"], source="profile game_variant")
+    return get_renderer_backend(variant, doc.get("renderer_backend"),
+                                source="profile renderer_backend")
 
 
 def load_profile(profile_path, expected_variant=None):
@@ -318,7 +331,8 @@ def build_view_path(recording, player_index, view, tick_begin, tick_end,
     return path
 
 
-def _invoke_renderer(variant: GameVariant, backend_args):
+def _invoke_renderer(variant: GameVariant, backend_args,
+                     renderer: RendererBackend | None = None):
     """Invoke exactly the backend registered for ``variant``.
 
     Source 1 exposes a callable because it is an adapter rather than another
@@ -326,7 +340,7 @@ def _invoke_renderer(variant: GameVariant, backend_args):
     ``render_session(argv: list[str], cwd: str)`` and it must return a
     subprocess.CompletedProcess-like value with returncode/stdout/stderr.
     """
-    backend = variant.renderer
+    backend = renderer or variant.renderer
     if backend.kind == "python_subprocess":
         if variant.id != "cs2" or backend.module != "counter_strike_render.gpu_render":
             raise RenderRefusal(
@@ -364,7 +378,7 @@ def _nonempty_ppm(path):
 
 def render_view(recording, recording_path, view, players, tick_begin, tick_end,
                 stride, width, height, profile_flags, out_dir,
-                game_variant="cs2"):
+                game_variant="cs2", renderer=None):
     """Build every player's camera path for one view and render them in ONE
     session (one pack load) -> per-player videos."""
     if game_variant != "cs2":
@@ -412,7 +426,8 @@ def render_view(recording, recording_path, view, players, tick_begin, tick_end,
             stat = os.stat(path)
             before[name] = (stat.st_mtime_ns, stat.st_size)
     variant = get_variant(game_variant)
-    proc = _invoke_renderer(variant, backend_args)
+    renderer = renderer or variant.renderer
+    proc = _invoke_renderer(variant, backend_args, renderer)
     if proc.returncode:
         tail = (proc.stderr or proc.stdout or "")[-2000:]
         raise RenderRefusal(
@@ -437,7 +452,7 @@ def render_view(recording, recording_path, view, players, tick_begin, tick_end,
             f"produce the required non-empty session outputs: "
             f"{', '.join(missing)}")
     return {"view": view, "game_variant": variant.id,
-            "renderer_backend": variant.renderer.descriptor(),
+            "renderer_backend": renderer.descriptor(),
             "rc": 0, "players": manifest,
             "outputs": expected, "output_dir": view_dir}
 
@@ -502,6 +517,7 @@ def render_match(recording_path, profile_path, out_dir, views=VIEWS,
             "normalized state-snapshot JSON request via 'snapshot'"
         )
     profile_flags = load_profile(profile_path, selected_variant.id)
+    renderer = profile_renderer_backend(profile_path)
     with open(recording_path, "rb") as fh:
         data = fh.read()
     rec = TardigradeV21Recording(data)
@@ -515,13 +531,13 @@ def render_match(recording_path, profile_path, out_dir, views=VIEWS,
     result = {"match_id": rec.match_id, "recording": recording_path,
               "profile": profile_path,
               "game_variant": selected_variant.id,
-              "renderer_backend": selected_variant.renderer.descriptor(),
+              "renderer_backend": renderer.descriptor(),
               "n_players": len(rec.players), "stride": stride,
               "resolution": [width, height], "views": {}}
     for view in views:
         r = render_view(rec, recording_path, view, players, tick_begin,
                         tick_end, stride, width, height, profile_flags, out_dir,
-                        selected_variant.id)
+                        selected_variant.id, renderer=renderer)
         result["views"][view] = r
         print(f"[{view}] rc={r.get('rc')} "
               f"players={len(r.get('players', []))} "

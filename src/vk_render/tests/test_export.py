@@ -237,3 +237,13 @@ def test_real_bundle_deterministic():
     ma["args"].pop("export_bundle")
     mb["args"].pop("export_bundle")
     assert ma == mb
+
+
+def test_pipeline_order_applies_module_inserts():
+    """passes_surf adds "sfam" after "weather" at register() time, which never
+    runs under --backend torch; the exporter must apply the same INSERT_AFTER
+    (a bundle without sfam silently skipped the SFAM block in vkr_render)."""
+    assert xb.pass_inserts().get("sfam") == "weather"
+    order = xb.pipeline_order(["dirocc", "ss_shadow", "weather", "gt_baked"])
+    assert order == ["dirocc", "ss_shadow", "weather", "sfam", "gt_baked"]
+    assert xb.pipeline_order(order) == order          # idempotent
