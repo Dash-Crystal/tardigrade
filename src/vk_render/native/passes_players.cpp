@@ -565,11 +565,22 @@ static void pass_playermodels(Renderer& R, St& st) {
     // the bundle carries it (pm_composite.comp use_lut 2), else encode_pow22.
     bool has_tone = R.B.has_static("TONE_LUT_F");
     Tensor tlut = has_tone ? R.stat("TONE_LUT_F") : R.dummy();
+    uint32_t tmode = has_tone ? 2u : 0u;
+    if (engine_exposure_on(R)) {
+        // FIXES.md #15b: the layer through engine_post.comp (store first) with
+        // each row's world exposure; pm_composite reads it in use_lut 3
+        std::vector<float> ev(Bn);
+        for (int i = 0; i < Bn; i++) ev[i] = engine_row_exposure(st.frame_at(i));
+        Tensor eb = R.upload_vec("pm.ae_e", {Bn}, DType::F32, ev);
+        tlut = R.scratch("pm.engine_layer", {Bn, H, W, 3});
+        engine_post(R, "pm", acc_rgb, eb, Bn, H, W, true, Tensor{}, tlut);
+        tmode = 3u;
+    }
     auto comp = [&](const std::string& key, uint32_t any_pm) {
         Tensor out = R.scratch(key, {Bn, Ho, Wo, 3}, DType::U8);
         R.run("pm_composite", groups(uint64_t(Bn) * Ho * Wo), {world, acc_rgb, acc_a, b_flash, out, tlut},
               Push().u(Bn).u(Ho).u(Wo).u(H).u(W).u(any_pm).u(any_flash ? 1 : 0).u(resize)
-                  .f((float)H / (float)Ho).f((float)W / (float)Wo).u(has_tone ? 2u : 0u));
+                  .f((float)H / (float)Ho).f((float)W / (float)Wo).u(tmode));
         return out;
     };
     Tensor out;

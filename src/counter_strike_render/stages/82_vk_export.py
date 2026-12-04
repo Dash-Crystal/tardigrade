@@ -734,10 +734,29 @@ if args.export_bundle:
         # tone_encode.comp / pm_composite.comp read in mode 2 (built by
         # torch's own _tone_encode). Absent when the legacy path is active.
         from vk_render import tone_lut as _tl
-        if _tl.tone_mode(globals()) == 2:
+        _tmode = _tl.tone_mode(globals())
+        if _tmode == 2:
             _lf, _lu = _tl.tone_lut_engine(globals())
             g["TONE_LUT_F"] = W.tree("static", "TONE_LUT_F", _lf)
             g["TONE_LUT_U8"] = W.tree("static", "TONE_LUT_U8", _lu)
+        elif _tmode == 3:
+            # FIXES.md #15b: --engine-exposure on. vkr_render runs the same
+            # engine_post.comp / ae_frame.comp / ae_lum.comp as the Python
+            # passes; it gets the EnginePost push block as the exact bytes the
+            # Python side packs, the colour-correction volume, and the
+            # controller's construction parameters (72_scope.py _ae_new).
+            _ep = np.frombuffer(_tl.engine_params(globals()), dtype=np.int32)
+            g["ENGINE_POST_PARAMS"] = W.tree("static", "ENGINE_POST_PARAMS",
+                                             _ep.copy())
+            # CC_LUT itself is written by the generic namespace export (the
+            # Python pass reads ns.get("CC_LUT")): static/CC_LUT, float32
+            # (n,n,n,3), absent when --post-cc is not given.
+            _ae0 = _ae_new()
+            g["AE_PARAMS"] = W.tree("static", "AE_PARAMS", np.array(
+                [float(_ae0.lo), float(_ae0.hi), float(_ae0.scale),
+                 float(_ae0.up), float(_ae0.down), float(_ae0.smooth),
+                 _ae_tm.AE_KEY, _ae_tm.AE_INITIAL]
+                + list(_ae_tm.AE_HISTORY_WEIGHTS), np.float32))
         for nm in ("VS_VPOS_H", "uvs", "uvs2", "vcolor", "VPAINT", "lmattr",
                    "centers", "radii", "centers_h", "lod_dist",
                    "level_begin", "level_counts", "n_levels", "CHUNK",

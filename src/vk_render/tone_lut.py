@@ -22,6 +22,8 @@ def tone_mode(ns):
     if ns is None:
         return 0
     a = ns["args"]
+    if getattr(a, "engine_exposure", "off") == "on":
+        return engine_mode(ns)
     if (a.tonemap == "off" and not a.bloom and ns.get("CC_LUT") is None
             and a.srgb_encode != "true"):
         return 0
@@ -50,3 +52,67 @@ def tone_lut_engine(ns):
     lf = enc[0, 0].t().contiguous().float().cpu().numpy()
     lu = u8[0, 0].t().contiguous().cpu().numpy()
     return lf, lu
+
+
+def engine_mode(ns):
+    """3: CS2's per-frame auto-exposure + the engine post chain (FIXES.md #15,
+    #15b), per pixel in engine_post.comp (the colour-correction volume mixes
+    channels and the exposure differs per frame, so no per-channel table).
+    Refuses what that kernel does not port."""
+    a = ns["args"]
+    bad = []
+    if a.tonemap != "filmic":
+        bad.append(f"--tonemap {a.tonemap}")
+    if a.post_order != "engine":
+        bad.append(f"--post-order {a.post_order}")
+    if a.srgb_encode != "true":
+        bad.append(f"--srgb-encode {a.srgb_encode}")
+    if a.bloom:
+        bad.append("--bloom")
+    if a.auto_exposure:
+        bad.append("--auto-exposure")
+    if getattr(a, "engine_exposure_settle", "off") == "on":
+        bad.append("--engine-exposure-settle on (stills only; runs the controller "
+                   "to convergence per row, torch-only)")
+    pe = [float(v) for v in str(a.pre_exposure).split(",")]
+    if any(v != 1.0 for v in pe):
+        bad.append(f"--pre-exposure {a.pre_exposure}")
+    cc = ns.get("CC_LUT")
+    if cc is not None and tuple(cc.shape[:3]) != (cc.shape[0],) * 3:
+        bad.append("--post-cc with a non-cubic volume")
+    if bad:
+        raise SystemExit("REFUSED: vulkan --engine-exposure on ports the engine "
+                         "post chain without " + ", ".join(bad))
+    return 3
+
+
+def engine_params(ns):
+    """The EnginePost block of shaders/common/engine_post.glsl (15 words,
+    little endian) for the run, every value rounded the way torch's CUDA
+    kernels receive it (Python double -> float32; the reciprocal of
+    _TM_WHITE computed in float32 on the host, as ATen's div-by-scalar)."""
+    import struct
+    a = ns["args"]
+    f32 = np.float32
+    cc = ns.get("CC_LUT")
+    flags = ((1 if float(a.tm_prescale) != 1.0 else 0)
+             | (2 if cc is not None else 0)
+             | (4 if cc is not None and float(a.cc_amount) != 1.0 else 0)
+             | (8 if a.post_decode else 0))
+    A, B, C, D, E, F = (float(ns[k]) for k in
+                        ("TM_A", "TM_B", "TM_C", "TM_D", "TM_E", "TM_F"))
+    inv_white = f32(1.0) / f32(float(ns["_TM_WHITE"]))
+    vals = [f32(a.tm_prescale), f32(a.tm_clamp), inv_white, f32(A), f32(C * B),
+            f32(D * E), f32(B), f32(D * F), f32(E / F), f32(1 / 2.4),
+            f32(a.final_gamma / 2.2), f32(a.cc_amount), f32(1 - a.cc_amount)]
+    n = int(cc.shape[0]) if cc is not None else 0
+    return struct.pack("<I13fI", flags, *vals, n)
+
+
+def cc_lut_array(ns):
+    """CC_LUT as float32 (n, n, n, 3) numpy, or None."""
+    cc = ns.get("CC_LUT")
+    if cc is None:
+        return None
+    return cc.detach().float().cpu().numpy().astype(np.float32) \
+        if hasattr(cc, "detach") else np.asarray(cc, np.float32)

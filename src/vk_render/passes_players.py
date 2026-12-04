@@ -56,11 +56,15 @@ SLOT_CH = {"colour": 3, "mask": 2, "normal": 2, "ao": 1}
 # registration
 # --------------------------------------------------------------------------
 
-def _tone_lut(ctx):
+def _tone_lut(ctx, acc_rgb=None, B=0, H=0, W=0):
     """(use_lut, lut_f) for pm_composite: the world's own post-chain table
     (passes_geom.tone_luts, FIXES.md #8) so players encode exactly like the
-    world; mode 0 keeps the legacy encode_pow22 and binds the table unused."""
+    world; mode 0 keeps the legacy encode_pow22 and binds the table unused.
+    Mode 3 (--engine-exposure on, FIXES.md #15b): the layer itself, run
+    through engine_post.comp with each row's world exposure."""
     import passes_geom
+    if _NS is not None and passes_geom.tone_mode(_NS) == 3:
+        return 3, passes_geom.engine_layer(ctx, acc_rgb, B, H, W)
     mode, lf, _lu = passes_geom.tone_luts(ctx, _NS)
     return mode, lf
 
@@ -294,7 +298,7 @@ def gpu_players(ctx, *, mvp, eye, world, zfc, draws, H, W, sun, quality,
     any_flash = int(bool((flash_np > 0).any()))
     out = ctx.empty((B, Ho, Wo, 3), "uint8")
     resize = int((H, W) != (Ho, Wo))
-    tmode, tlut = _tone_lut(ctx)
+    tmode, tlut = _tone_lut(ctx, acc_rgb, B, H, W)
     k_comp(groups=((B * Ho * Wo + 255) // 256,),
            buffers=[b_world, acc_rgb, acc_a, b_flash, out, tlut],
            push=struct.pack("<8I2fI", B, Ho, Wo, H, W, any_pm, any_flash,
@@ -382,7 +386,7 @@ def _gpu_players_capture(ctx, L):
     Ho, Wo = L["Ho"], L["Wo"]
     out = ctx.empty((B, Ho, Wo, 3), "uint8")
     resize = int((H, W) != (Ho, Wo))
-    tmode, tlut = _tone_lut(ctx)
+    tmode, tlut = _tone_lut(ctx, L["acc_rgb"], B, H, W)
     L["k_comp"](groups=((B * Ho * Wo + 255) // 256,),
                 buffers=[L["b_world"], L["acc_rgb"], L["acc_a"], L["b_flash"],
                          out, tlut],

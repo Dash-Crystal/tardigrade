@@ -201,5 +201,12 @@ bool csm_shadow_into(Renderer& R, const Tensor& wpos, const Tensor& eye, int H, 
                      uint64_t N, const Tensor& out);
 Tensor interp(Renderer& R, const std::string& key, const Tensor& rast, const Tensor& attr,
               const Tensor& tri);
+// --engine-exposure on (passes_geom.cpp; FIXES.md #15b): whether the bundle runs
+// it, the exposure the world of absolute frame `frame` was encoded with (1.0
+// when no world pass ran for it), and engine_post.comp over a (B,H,W,3) image.
+bool engine_exposure_on(Renderer& R);
+float engine_row_exposure(int frame);
+void engine_post(Renderer& R, const std::string& key, const Tensor& src, const Tensor& e,
+                 int Bn, int H, int W, bool store, const Tensor& out_u8, const Tensor& outf);
 
 }  // namespace vkrn

@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+// ae_frame.comp -- one frame of the CS2 auto-exposure input (--engine-exposure
+// on; FIXES.md #15 / #15b). Ports stages/72_scope.py `_ae_expose` for one row:
+//     s = store(torch.where(sky, f * e, f))          (sky_vulkan_50_ps pre-multiply,
+//                                                     then the RGBA16F scene store)
+//     and the build pass of post/tonemap.py `histogram_luminance(s)`:
+//     y = r*.2125 + g*.7154 + b*.0721;  bin = int64(clamp((log2(max(y, .005))
+//         - (-8)) * float32(1/13), 0, 1) * 255);  sums[b] += bin
+// writing the stored values back in place (the chunk's hdr_store afterwards is
+// then a no-op on this frame: clamp + fp16 rounding are idempotent).
+//
+// log2 is CUDA's log2f ported op for op (common/log2f_cuda.glsl): GLSL log2
+// moved 341 of 2.07e8 luminances across a bin boundary. Equality of the whole
+// bin step with torch's is measured exhaustively over every float32 luminance
+// a stored pixel can produce (tests/test_engine_post.py).
+//
+// Buffers (set 0): b0 rgb float32 (B,H,W,3) in/out, b1 fg uint8 (B,H,W)
+//   (0 = sky), b2 sums uint32 (B,) (zeroed by the caller).
+// Push: hw = H*W, b = frame index in the chunk, e = float32 exposure.
+// Dispatch: ceil(hw / 256).
+#include "common/log2f_cuda.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) buffer Rgb { float rgb[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Fg { uint8_t fg[]; };
+layout(std430, set = 0, binding = 2) buffer Sums { uint sums[]; };
+
+layout(push_constant) uniform PC {
+    uint hw;
+    uint b;
+    float e;
+} pc;
+
+const float HALF_MAX = 65504.0;
+const float MIN_NORMAL = 6.103515625e-05;
+const float DSTEP = 5.9604644775390625e-08;
+float quantize_half(float a) {                 // hdr_store.comp, verbatim
+    float o;
+    if (a < MIN_NORMAL) {
+        o = roundEven(a / DSTEP) * DSTEP;
+    } else {
+        int e = int((floatBitsToUint(a) >> 23) & 0xffu) - 127;
+        o = ldexp(roundEven(ldexp(a, 10 - e)), e - 10);
+    }
+    return min(o, HALF_MAX);
+}
+
+// post/tonemap.py HIST_* (float32-exact literals)
+const float L0 = 0.2125000059604644775390625;
+const float L1 = 0.7153999805450439453125;
+const float L2 = 0.07209999859333038330078125;
+const float Y_FLOOR = 0.004999999888241291046142578125;
+const float LOG_SCALE = 0.07692307978868484;   // 0x3d9d89d9
+
+uint hist_bin(vec3 v) {
+    precise float y0 = v.x * L0;
+    precise float y1 = v.y * L1;
+    precise float y01 = y0 + y1;
+    precise float y2 = v.z * L2;
+    precise float y = y01 + y2;
+    float l = log2f_cuda(max(y, Y_FLOOR));
+    precise float t1 = l + 8.0;
+    precise float t2 = t1 * LOG_SCALE;
+    precise float t4 = clamp(t2, 0.0, 1.0) * 255.0;
+    return uint(t4);                            // .to(int64) truncates
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.hw) return;
+    uint q = pc.b * pc.hw + p;
+    vec3 v = vec3(rgb[3u * q], rgb[3u * q + 1u], rgb[3u * q + 2u]);
+    if (uint(fg[q]) == 0u) {
+        precise vec3 ve = v * pc.e;
+        v = ve;
+    }
+    v = vec3(quantize_half(clamp(v.x, 0.0, HALF_MAX)),
+             quantize_half(clamp(v.y, 0.0, HALF_MAX)),
+             quantize_half(clamp(v.z, 0.0, HALF_MAX)));
+    rgb[3u * q] = v.x; rgb[3u * q + 1u] = v.y; rgb[3u * q + 2u] = v.z;
+    atomicAdd(sums[pc.b], hist_bin(v));
+}

@@ -1,0 +1,127 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+// engine_post.comp -- the engine post chain with CS2's per-frame exposure
+// (--engine-exposure on; FIXES.md #15 / #15b). Ports stages/72_scope.py
+// `_tone_encode` on its engine-order branch (no bloom, no --auto-exposure)
+// followed by `(rgb * 255).to(torch.uint8)` (stages/40_post_chain.py), for the
+// world frame (tone_encode) and the playermodel layer (75_playermodel.py:
+// `_tone_encode(_hdr_store(acc_rgb), ..., exposure=AE_ROW_E)`; push.store = 1
+// runs the RGBA16F store first, as hdr_store.comp).
+//
+// Unlike tone_encode.comp's per-channel tables this is per PIXEL: the 32^3
+// colour-correction volume mixes channels, and the exposure differs per frame.
+//
+// Buffers (set 0, std430):
+//   b0 hdr   float32 (B,H,W,3)  stored scene (store = 0) or unstored layer
+//   b1 e     float32 (B,)       per-frame exposure (g_flToneMapScalarLinear)
+//   b2 cc    float32 (n,n,n,3)  CC_LUT[b][g][r] (bind any buffer when no LUT)
+//   b3 out   uint8   (B,H,W,3)  truncated frame (written when write_u8 != 0)
+//   b4 outf  float32 (B,H,W,3)  pre-cast value  (written when write_float != 0)
+// Push: hw = H*W, npx = B*H*W, write_float, write_u8, store, then EnginePost.
+// Dispatch: ceil(npx / 256), one pixel per invocation.
+#include "common/fmath.glsl"
+#include "common/engine_post.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Hdr { float hdr[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Ex { float ex[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Cc { float cc[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Out { uint8_t outb[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer OutF { float outf[]; };
+
+layout(push_constant) uniform PC {
+    uint hw;
+    uint npx;
+    uint write_float;
+    uint write_u8;
+    uint store;
+    EnginePost P;
+} pc;
+
+const float HALF_MAX = 65504.0;
+const float MIN_NORMAL = 6.103515625e-05;
+const float DSTEP = 5.9604644775390625e-08;
+float quantize_half(float a) {                 // hdr_store.comp, verbatim
+    float o;
+    if (a < MIN_NORMAL) {
+        o = roundEven(a / DSTEP) * DSTEP;
+    } else {
+        int e = int((floatBitsToUint(a) >> 23) & 0xffu) - 127;
+        o = ldexp(roundEven(ldexp(a, 10 - e)), e - 10);
+    }
+    return min(o, HALF_MAX);
+}
+
+vec3 cc_at(uint b, uint g, uint r) {
+    uint n = pc.P.cc_n;
+    uint k = ((b * n + g) * n + r) * 3u;
+    return vec3(cc[k], cc[k + 1u], cc[k + 2u]);
+}
+
+// _apply_cc: c = (src*(n-1) + 0.5).clamp(0, n-1); i0 = floor; f = c - i0;
+// i1 = (i0+1).clamp(max=n-1); three lerps v0*(1-f) + v1*f in r, g, b order.
+vec3 apply_cc(vec3 srgb) {
+    vec3 src = clamp(srgb, 0.0, 1.0);
+    float nm1 = float(pc.P.cc_n - 1u);
+    precise vec3 cs = src * nm1;
+    precise vec3 ch = cs + 0.5;
+    vec3 c = clamp(ch, 0.0, nm1);
+    vec3 i0f = floor(c);
+    precise vec3 f = c - i0f;
+    uvec3 i0 = uvec3(i0f);
+    uvec3 i1 = min(i0 + 1u, uvec3(pc.P.cc_n - 1u));
+    precise float omr = 1.0 - f.x;
+    precise float omg = 1.0 - f.y;
+    precise float omb = 1.0 - f.z;
+    precise vec3 c00 = cc_at(i0.z, i0.y, i0.x) * omr + cc_at(i0.z, i0.y, i1.x) * f.x;
+    precise vec3 c01 = cc_at(i0.z, i1.y, i0.x) * omr + cc_at(i0.z, i1.y, i1.x) * f.x;
+    precise vec3 c10 = cc_at(i1.z, i0.y, i0.x) * omr + cc_at(i1.z, i0.y, i1.x) * f.x;
+    precise vec3 c11 = cc_at(i1.z, i1.y, i0.x) * omr + cc_at(i1.z, i1.y, i1.x) * f.x;
+    precise vec3 c0 = c00 * omg + c01 * f.y;
+    precise vec3 c1 = c10 * omg + c11 * f.y;
+    precise vec3 o = c0 * omb + c1 * f.z;
+    if ((pc.P.flags & EP_CC_AMOUNT) != 0u) {
+        precise vec3 a = o * pc.P.cc_amount;
+        precise vec3 s = src * pc.P.cc_rest;
+        precise vec3 m = a + s;
+        o = m;
+    }
+    return o;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.npx) return;
+    float e = ex[p / pc.hw];
+    vec3 h = vec3(hdr[3u * p], hdr[3u * p + 1u], hdr[3u * p + 2u]);
+    if (pc.store != 0u)
+        h = vec3(quantize_half(clamp(h.x, 0.0, HALF_MAX)),
+                 quantize_half(clamp(h.y, 0.0, HALF_MAX)),
+                 quantize_half(clamp(h.z, 0.0, HALF_MAX)));
+    vec3 s = vec3(ep_tonemap_encode(h.x, e, pc.P),
+                  ep_tonemap_encode(h.y, e, pc.P),
+                  ep_tonemap_encode(h.z, e, pc.P));
+    if ((pc.P.flags & EP_CC) != 0u)
+        s = apply_cc(s);
+    if ((pc.P.flags & EP_DECODE) != 0u) {
+        vec3 c = clamp(s, 0.0, 1.0);
+        vec3 lin = vec3(ep_srgb_to_linear(c.x), ep_srgb_to_linear(c.y),
+                        ep_srgb_to_linear(c.z));
+        lin = max(lin, vec3(1e-8));
+        s = vec3(ep_pow_scalar(lin.x, pc.P.final_exp),
+                 ep_pow_scalar(lin.y, pc.P.final_exp),
+                 ep_pow_scalar(lin.z, pc.P.final_exp));
+    }
+    vec3 o = clamp(s, 0.0, 1.0);
+    if (pc.write_float != 0u) {
+        outf[3u * p] = o.x; outf[3u * p + 1u] = o.y; outf[3u * p + 2u] = o.z;
+    }
+    if (pc.write_u8 != 0u) {
+        precise vec3 v = o * 255.0;
+        outb[3u * p] = uint8_t(uint(v.x));
+        outb[3u * p + 1u] = uint8_t(uint(v.y));
+        outb[3u * p + 2u] = uint8_t(uint(v.z));
+    }
+}

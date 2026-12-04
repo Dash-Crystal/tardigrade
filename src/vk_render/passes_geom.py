@@ -246,9 +246,11 @@ _REQUIRE = (("mip", "off"), ("secondary_uv", "off"), ("cc_mode", "tint"),
             # refuses the non-elementwise ones).
             ("bloom", False), ("supersample", 1), ("cmaa", "off"),
             ("fog", False),
-            # FIXES.md #15: the engine auto-exposure (per-frame histogram +
-            # controller state) is torch-only until ported
-            ("engine_exposure", "off"),
+            # --engine-exposure on: ported (FIXES.md #15b; tone_lut.engine_mode
+            # refuses the parts of the chain that are not)
+            # FIXES.md #16: the directional-lightmap page (and its tangent-frame
+            # fix) is torch-only; no vulkan kernel reads the direction page
+            ("gt_lm_direction", None),
             # FIXES.md #8 colour experiments, torch-only until ported:
             ("vc_tint", "off"), ("tint_space", "srgb"),
             ("hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"))
@@ -588,17 +590,120 @@ def pass_sky_pass(st):
 
 
 def pass_hdr_store(st):
-    """RGBA16F scene store (clamp + fp16 RNE), in place."""
+    """RGBA16F scene store (clamp + fp16 RNE), in place. Under
+    --engine-exposure on, first CS2's auto-exposure for each frame of the
+    chunk, in frame order (72_scope.py `_ae_expose`, FIXES.md #15b)."""
     ctx = st["ctx"]
     rgb = st["scene_rgb"]
     n = rgb.size
     if _flag(st, "hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT") != \
             "VK_FORMAT_R16G16B16A16_SFLOAT":
         raise SystemExit("REFUSED: vulkan hdr_store ports RGBA16F only")
+    ns = _STATE["ns"]
+    if ns is not None and tone_mode(ns) == 3:
+        _ae_expose(st, rgb)
     ctx.kernel("hdr_store")(groups=_groups(n), buffers=[rgb],
                             push=struct.pack("<I", n))
     st["hdr"] = rgb
     _record(st, hdr=rgb)
+
+
+# --- CS2 auto-exposure (--engine-exposure on; FIXES.md #15, #15b) ----------
+# The controller is torch's own post/tonemap.py EngineExposure (made by the
+# renderer's `_ae_new`), stepped on the host; the per-frame GPU work is
+# ae_frame.comp (sky pre-multiply + RGBA16F store + histogram build) and
+# ae_lum.comp (the average pass). The vulkan backend keeps its OWN states and
+# row -> exposure map, keyed like 72_scope.py's (one per session agent; the
+# warm-up isolated), so a --vk-check run, where torch renders the batch first,
+# advances each controller exactly once per frame on each side.
+_AE = {"state": {}, "row_e": {}}
+
+
+def _host(ns, name):
+    """A renderer global only the Python-driven path reads (controller
+    factory, row -> agent map, warm-up flag, batch origin). vkr_render gets
+    the same facts from the bundle (AE_PARAMS, frames/agent, frame index), so
+    these are deliberately NOT written as `ns["NAME"]`: the exporter's
+    pass-key scan (export_bundle.pass_reads) would demand them in bundles."""
+    return ns[name]
+
+
+def _ae_state(ns, row):
+    rows = _host(ns, "ROW_AGENT")
+    ag = int(rows[row]) if row < len(rows) else 0
+    key = ("warm", ag) if _host(ns, "WARMING_UP")[0] else ag
+    if key not in _AE["state"]:
+        _AE["state"][key] = _host(ns, "_ae_new")()
+    return _AE["state"][key]
+
+
+def ae_row_exposure(row):
+    """The exposure the world of `row` was encoded with (the playermodel layer
+    reads it; 1.0 for rows with no world pass, as AE_ROW_E.get(row, 1.0))."""
+    return _AE["row_e"].get(row, 1.0)
+
+
+def _ae_expose(st, rgb):
+    ctx = st["ctx"]
+    ns = _STATE["ns"]
+    B, H, W = _dims(st)
+    hw = H * W
+    fg_f = st["fg_f"]
+    dt = 1.0 / max(_host(ns, "args").fps, 1)
+    row0 = int(_host(ns, "VS_FRAME0")[0]) + int(st.get("c0", 0))
+    sums = ctx.zeros((B,), "uint32")
+    lum = ctx.empty((B,), "float32")
+    inv_npx = 1.0 / max(float(hw), 1.0)
+    k_frame, k_lum = ctx.kernel("ae_frame"), ctx.kernel("ae_lum")
+    es = []
+    for b in range(B):
+        row = row0 + b
+        sa = _ae_state(ns, row)
+        e = sa.step(float(getattr(sa, "pending_L", 0.0)), dt)
+        k_frame(groups=_groups(hw), buffers=[rgb, fg_f, sums],
+                push=struct.pack("<IIf", hw, b, np.float32(e)))
+        k_lum(groups=(1,), buffers=[sums, lum],
+              push=struct.pack("<IId", b, 1, inv_npx))
+        L = float(lum.numpy()[b])                # one readback per frame
+        sa.pending_L = L
+        es.append(e)
+        if not _host(ns, "WARMING_UP")[0]:
+            _AE["row_e"][row] = e
+            print(f"VK-ENGINE-EXPOSURE f{row:06d}: L {L:.5f} -> exposure "
+                  f"{e:.5f}", flush=True)
+    st["ae_e"] = ctx.buffer(np.asarray(es, np.float32))
+    _record(st, ae_exposure=np.asarray(es, np.float32))
+
+
+def _engine_post(ctx, src, e_buf, B, H, W, store, write_u8, write_float):
+    """engine_post.comp over (B,H,W,3) float32 `src`: (u8, float) buffers."""
+    ns = _STATE["ns"]
+    from tone_lut import engine_params, cc_lut_array
+    cc = _cached(ctx, "engine_cc_lut",
+                 lambda: (ctx.buffer(cc_lut_array(ns))
+                          if ns.get("CC_LUT") is not None else ctx.zeros((1,))))
+    npx = B * H * W
+    out = ctx.empty((B, H, W, 3), "uint8") if write_u8 else _cached(
+        ctx, "engine_u8_dummy", lambda: ctx.zeros((4,), "uint8"))
+    outf = ctx.empty((B, H, W, 3), "float32") if write_float else src
+    ctx.kernel("engine_post")(
+        groups=_groups(npx), buffers=[src, e_buf, cc, out, outf],
+        push=struct.pack("<5I", H * W, npx, int(write_float), int(write_u8),
+                         int(store)) + engine_params(ns))
+    return out, outf
+
+
+def engine_layer(ctx, acc_rgb, B, H, W):
+    """The playermodel layer through the engine chain with its rows' world
+    exposures (75_playermodel.py: _tone_encode(_hdr_store(acc_rgb), ...,
+    exposure=AE_ROW_E[b0+i])): float32 (B,H,W,3), raster orientation."""
+    ns = _STATE["ns"]
+    b0 = int(_host(ns, "VS_FRAME0")[0])
+    e = ctx.buffer(np.asarray([ae_row_exposure(b0 + i) for i in range(B)],
+                              np.float32))
+    _u8, f = _engine_post(ctx, acc_rgb, e, B, H, W, store=1, write_u8=0,
+                          write_float=1)
+    return f
 
 
 def tone_lut():
@@ -617,6 +722,9 @@ from tone_lut import TONE_HALVES, tone_mode, tone_lut_engine  # noqa: E402  FIXE
 def tone_luts(ctx, ns):
     """(mode, lut_f buffer, lut_u8 buffer) for the run, cached per context."""
     m = tone_mode(ns)
+    if m == 3:
+        raise RuntimeError("tone_luts: mode 3 (--engine-exposure on) has no "
+                           "per-channel table; callers use engine_post")
     if m == 0:
         lf, lu = _cached(ctx, "tone_lut", lambda: tuple(ctx.buffer(a) for a in tone_lut()))
     else:
@@ -629,6 +737,14 @@ def pass_tone_encode(st):
     ctx = st["ctx"]
     hdr = st["hdr"]
     n = hdr.size
+    if _STATE["ns"] is not None and tone_mode(_STATE["ns"]) == 3:
+        B, H, W = _dims(st)
+        chk = _checking(st)
+        out, outf = _engine_post(ctx, hdr, st["ae_e"], B, H, W, store=0,
+                                 write_u8=1, write_float=chk)
+        st["post_encode_u8"] = out
+        _record(st, encoded=outf if chk else None, post_encode_u8=out)
+        return
     mode, lf, lu = tone_luts(ctx, _STATE["ns"])
     out = ctx.empty(hdr.shape, "uint8")
     chk = _checking(st)

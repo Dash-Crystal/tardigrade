@@ -1,0 +1,38 @@
+#version 460
+// ae_lum.comp -- the average pass of post/tonemap.py `histogram_luminance`:
+//     s    = sum(bins).to(float64)
+//     mean = (s / float(npx)).to(float32)       -- ATen: s * (1.0 / npx) in double
+//     L    = exp2(mean * float32(1/255) * 13 + (-8))
+// for frame slot b, into lum[b] (also the general array form used by the
+// exhaustive tests: n slots at once). exp2 is GLSL exp2; equality with CUDA
+// exp2f over every reachable `mean` at the production npx is measured
+// (tests/test_engine_post.py), not assumed.
+//
+// Buffers (set 0): b0 sums uint32 (n,), b1 lum float32 (n,).
+// Push: first slot, n slots, inv_npx (double, host 1.0 / npx).
+// Dispatch: ceil(n / 256).
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Sums { uint sums[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Lum { float lum[]; };
+
+layout(push_constant) uniform PC {
+    uint first;
+    uint n;
+    double inv_npx;
+} pc;
+
+const float INV_255 = 0.0039215688593685626983642578125;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint k = pc.first + i;
+    precise double m = double(sums[k]) * pc.inv_npx;
+    float mf = float(m);
+    precise float u1 = mf * INV_255;
+    precise float u2 = u1 * 13.0;
+    precise float u3 = u2 + (-8.0);
+    lum[k] = exp2(u3);
+}
