@@ -27,6 +27,7 @@ def tone_mode(ns):
         return 0
     bad = [n for n, on in (("--bloom", a.bloom),
                            ("--auto-exposure", a.auto_exposure),
+                           ("--engine-exposure", getattr(a, "engine_exposure", "off") == "on"),
                            ("--post-cc", ns.get("CC_LUT") is not None)) if on]
     if bad:
         raise SystemExit(f"REFUSED: vulkan tone_encode ports only per-element "

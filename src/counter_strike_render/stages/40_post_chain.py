@@ -938,10 +938,19 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
     # preset0, preset1 and every single-axis arm.
     if AOV_ON:
         _aov("scene_rgb", rgb)
-    rgb = _hdr_store(rgb)
+    _ae_e = None
+    if args.engine_exposure == "on":
+        # sky_vulkan_50_ps multiplies the sky by the per-view exposure before
+        # the scene store; the histogram then reads the stored scene, and the
+        # post shader multiplies everything by the same exposure (FIXES #14/#15)
+        rgb, _ae_e = _ae_expose(rgb, fg_f, _hdr_store)
+        if AOV_ON:
+            _aov("ae_exposure", _ae_e)
+    else:
+        rgb = _hdr_store(rgb)
     if AOV_ON:
         _aov("hdr", rgb)
-    rgb = _tone_encode(rgb, fg_f)
+    rgb = _tone_encode(rgb, fg_f, exposure=_ae_e)
     if AOV_ON:
         _aov("encoded", rgb)
     if args.supersample > 1:

@@ -246,6 +246,9 @@ _REQUIRE = (("mip", "off"), ("secondary_uv", "off"), ("cc_mode", "tint"),
             # refuses the non-elementwise ones).
             ("bloom", False), ("supersample", 1), ("cmaa", "off"),
             ("fog", False),
+            # FIXES.md #15: the engine auto-exposure (per-frame histogram +
+            # controller state) is torch-only until ported
+            ("engine_exposure", "off"),
             # FIXES.md #8 colour experiments, torch-only until ported:
             ("vc_tint", "off"), ("tint_space", "srgb"),
             ("hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"))

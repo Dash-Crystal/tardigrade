@@ -182,7 +182,84 @@ def _tonemap(x):
     return (_hable(x.clamp(min=0)) / _TM_WHITE).clamp(0, 1)
 
 
-def _tone_encode(rgb, fg):
+# --- CS2 auto-exposure (--engine-exposure on; FIXES.md #15) ---------------
+# One CTonemapSystem state per session agent, advanced in FRAME ORDER. The
+# render_window chunk loop sets TM_ROW0 to the chunk's first row; _post_chain
+# calls _ae_expose() on the unexposed scene, which returns the per-frame
+# exposure and the scene with the sky pre-multiplied by it; the playermodel
+# pass looks its rows up in AE_ROW_E. A frame's exposure is computed from the
+# PREVIOUS frame's histogram L (CHistogramReadback delivers L asynchronously,
+# so it cannot reach the frame it was measured on; the exact readback depth
+# beyond that one frame is not recovered).
+TM_ROW0 = [0]
+AE_STATE = {}
+AE_ROW_E = {}
+if args.engine_exposure == "on":
+    if (args.tonemap != "filmic" or args.post_order != "engine"
+            or args.srgb_encode != "true" or args.auto_exposure):
+        raise SystemExit("REFUSED: --engine-exposure on is the engine's exposure "
+                         "for the engine's post chain: it needs --tonemap filmic "
+                         "--post-order engine --srgb-encode true (and "
+                         "--tm-prescale 2.8) and excludes --auto-exposure")
+    if any(abs(float(v) - 1.0) > 0 for v in PRE_EXPOSURE.flatten().tolist()):
+        raise SystemExit("REFUSED: --engine-exposure on computes the exposure; "
+                         "a --pre-exposure factor on top of it would be fitted")
+    from counter_strike_render.post import tonemap as _ae_tm  # noqa: E402
+
+
+def _ae_state(row):
+    ag = int(ROW_AGENT[row]) if row < len(ROW_AGENT) else 0
+    if WARMING_UP[0]:
+        # the warm-up render must not advance any agent's controller
+        return AE_STATE.setdefault(("warm", ag), _ae_new())
+    return AE_STATE.setdefault(ag, _ae_new())
+
+
+def _ae_new():
+    lo, hi = args.engine_exposure_band
+    return _ae_tm.EngineExposure(lo=lo, hi=hi)
+
+
+def _ae_expose(rgb, fg, store):
+    """rgb (B,H,W,3) unexposed linear scene of rows TM_ROW0.., fg its geometry
+    mask (sky = ~fg). Returns (stored scene with sky * e, e (B,)).
+    `store` is the HDR-attachment store (_hdr_store): the histogram reads the
+    STORED values, as histogram_cs reads the scene attachment."""
+    B = rgb.shape[0]
+    dt = 1.0 / max(args.fps, 1)
+    sky = (~fg).unsqueeze(-1)
+    outs, es = [], []
+    for b in range(B):
+        row = TM_ROW0[0] + b
+        st = _ae_state(row)
+        f = rgb[b:b + 1]
+        sk = sky[b:b + 1]
+
+        def scene_at(e):
+            return store(torch.where(sk, f * e, f))
+
+        n = 1
+        if args.engine_exposure_settle == "on":
+            def lum(e):
+                return float(_ae_tm.histogram_luminance(scene_at(e))[0])
+            e, n = st.settle(lum, dt)
+        else:
+            e = st.step(float(getattr(st, "pending_L", 0.0)), dt)
+        s = scene_at(e)
+        st.pending_L = float(_ae_tm.histogram_luminance(s)[0])
+        if not WARMING_UP[0]:
+            AE_ROW_E[row] = e
+            print(f"ENGINE-EXPOSURE f{row:06d}: L {st.pending_L:.5f} "
+                  f"target 0.18/L {0.18 / max(st.pending_L, 1e-12):.4f} -> "
+                  f"exposure {e:.5f} (band {float(st.lo):g}..{float(st.hi):g}, "
+                  f"{n} controller frame(s))", flush=True)
+        outs.append(s)
+        es.append(e)
+    return torch.cat(outs, 0), torch.tensor(es, device=rgb.device,
+                                            dtype=torch.float32)
+
+
+def _tone_encode(rgb, fg, exposure=None):
     """linear HDR -> display.
 
     Two orders are available. 'legacy' is what this file did before the
@@ -201,6 +278,13 @@ def _tone_encode(rgb, fg):
             and args.srgb_encode != "true"):
         return rgb.clamp(0, 1) ** (1 / 2.2)
     rgb = rgb * PRE_EXPOSURE
+    if exposure is not None:
+        # g_flToneMapScalarLinear (_4459._m0) x the vpost bias term (_4349._m0
+        # = 2^ExposureBias = 1 on de_inferno), post_process_vulkan_50_ps:50-51
+        rgb = rgb * exposure.view(-1, 1, 1, 1)
+    elif args.engine_exposure == "on":
+        raise SystemExit("REFUSED: --engine-exposure on reached _tone_encode "
+                         "without a computed exposure")
     if args.auto_exposure:
         lum = (rgb * torch.tensor([0.2126, 0.7152, 0.0722],
                                   device=rgb.device)).sum(-1)
