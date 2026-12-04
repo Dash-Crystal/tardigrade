@@ -115,7 +115,7 @@ visibly "breathe": CS2's idle motion is in ADDITIVE layers, which this renderer
 refuses (no read of the base pose they apply to). Genuinely animated stationary
 loops (e.g. the 5 s hostage idles) now play instead of freezing.
 
-### 4c. Sun shadow on players — NOT applied: the world CSM is built from the wrong side
+### 4c. Sun shadow on players — applied in #6 (was NOT applied: the world CSM was built from the wrong side)
 Implemented (`vm_gt_shade(..., atten=...)` + `gt_csm_shadow` at player
 positions), measured, and backed out. Every player pixel read **0.000**. Probe
 at the player positions, offset along the sun direction:
@@ -174,3 +174,171 @@ substituting the held item in a copy of the player rows
 (`molotov_daggers_zoom.png`): bottle in the right hand + lighter in the left
 (883 px); one dagger in each fist (52 px). `--vk-check` on that close-up: 8/8
 PASS, 100–110 dB.
+
+## 6. Black walls on de_dust2: undecoded family textures, zero decal sentinel
+
+**Wrong.** `fast_pack_fam.py` had no path that decoded family-texture slots
+from `.vtex_c` (only `--glb` PIL images, and `--vtex-root` for `g_tColor3`
+alone), so EVERY declared slot shipped as a per-slot sentinel. The decal
+slot's sentinel is CLEAR = all zeros. Alpha-over decals are neutral against
+it, but `csgo_vertexlitgeneric` with `F_DECAL_BLEND_MODE=1` MULTIPLIES
+(`58_vertexlit.py:156-164`): albedo x 0 = black. de_dust2: 10 materials, 9.26%
+of faces (mudbrick tower plaster/edges x6, shipping crates x4). de_inferno: 0
+such materials, which is why no Inferno render showed it. The B-site white
+flag triangles were the same gap (undecoded family textures on a WHITE
+sentinel).
+**Changed.**
+- Builder: `--vtex-root` now decodes EVERY declared slot through
+  `ash_to_world.read_vtex` + `bc_decode.decode` (one helper, `_decode_vtex`;
+  texels in the file's own encoding, the existing convention). Anything that
+  does not decode stays on its sentinel AND is listed: printed, and recorded in
+  the output as `fam_tex_undecoded` {counts, images, materials}. The layer-3
+  path reuses rows already decoded. `build_all_maps.py` already passes
+  `--vtex-root` when the ash tree has textures, so a normal map build gets it.
+- `fam_analysis/graft_fam_tex.py` (new): puts the decoded texture side
+  (`fam_tex`, every `t_*`, `fam_tex_*`) onto an EXISTING table, everything else
+  from the base -- used for de_inferno, whose deployed table is from an older
+  builder lineage (21 extra glove columns; 4 secondary-UV columns differ on 11
+  materials), so the texel change is isolated from lineage drift.
+- Renderer (torch, `stages/05_part.py`): missing-decal guard. A material whose
+  decal gate (`sf_vl_has_decal`, `has_decal`) is on while its decal page is an
+  all-zero sentinel gets that gate cleared in `MAT_EXT2`, with a WARNING naming
+  every material. Done once in `MAT_EXT2`, so the Python Vulkan passes and the
+  scene bundle (C++ driver) inherit it with no kernel change.
+- Vulkan (`sf_vertexlit_shade.comp`, `passes_surf.py`, `native/passes_surf.cpp`):
+  S_DECAL_TEXTURE and S_SELF_ILLUM are now PORTED (they were refused; de_dust2's
+  vertexlit combo enables both). 11 more ext2 columns, `T_DECAL` and
+  `T_SF_VLSELFILLUM` rows, flag bits 9/10, and `tsec` = torch's per-chunk
+  `_sft` in the push block (84 -> 88 B).
+**Evidence.**
+- de_dust2 table rebuilt: 297/297 declared images decoded, 0 undecoded; ext2
+  and every non-texture key byte-identical to the deployed table. Decal pages
+  of the 10 materials are near-white grime (rgb ~0.9, alpha ~1.0).
+- Torch renders, replay 19 p0 ego (images in the session scratchpad, `decals/`):
+  near-black pixels 4.20% -> 0.05% (tower window 25272), 5.98% -> 0.07% (crates,
+  38080); B-site (31488) flags now textured and red curb paint appears.
+  `cmp_tower.png`, `cmp_w38080.png`, `cmp_w31488.png` = before / guard-only (old
+  table, new code) / fixed. Guard alone already removes the black (named
+  warning for all 10 materials); the decoded table adds the real grime/stencils.
+- de_inferno: only 28 declared images (all decode). Grafted table changes
+  0.24-0.40% of pixels, max 27/255, on a few windows/shutters (gow/ego,
+  ticks 530-546; `cmp_inferno_gow.png`). It is STAGED, not deployed:
+  `content/worlds/de_inferno.fam_side.decoded.pt` (ws-2). **Merge note:** switch
+  `de_inferno.fam_side.pt` to it in the same step that regenerates the Inferno
+  references after the CSM (sun-shadow) fix, so references move once.
+  Asset identity 2000880 vs 2000951 for Inferno's 793 declared texture paths:
+  all live in the shared pak01 (none map-local), which ws-2 only has for 2000951,
+  so it is UNVERIFIED (needs ws-1's 2000880 pak01).
+- First Dust2 parity: `--vk-check` (Python Vulkan vs torch), production flags +
+  weapons, windows tower 25272-25288 and crates 38080-38096: **8/8 + 8/8 PASS,
+  PSNR inf (final frames bit-identical)**, lod/culling equal in 4/4 batches each;
+  `alb` max 1.19e-7 (1 ulp). Families on Dust2 not seen on Inferno's production
+  windows: vertexlit decal + self_illum combo axes (now ported).
+  `vkr_render` vs Python Vulkan (tower bundle): 70/82 AOVs identical; the 12
+  that differ all sit downstream of `dirocc_occ_rt` (every differing `alb` pixel
+  is a differing-dirocc pixel), i.e. the exporter's AOPROXY_SET bug the phase-6
+  work fixes. Final u8 frames differ by <= 1 code on 0.03% of values.
+- References: torch AOV dumps `ws-2:~/tardigrade-render/aov/dust2_tower/`
+  (14 GB) and `aov/dust2_crates/` (12 GB), 8 frames each; bundles
+  `bundles/dust2_tower`, `bundles/dust2_crates` (re-export the latter after the
+  phase-6 exporter fix).
+
+## 6. Cascade shadow camera sat on the side opposite the sun (and 4c, player sun shadow)
+**What was wrong.** `gt_build_csm` (`stages/50_lighting_csm.py`) used `+sun_dir`
+(the vector TO the sun) as the light view's depth axis and put the camera at
+`center - z*radius`, i.e. on the far side. nvdiffrast keeps the SMALLEST z, so
+the atlas held the surface FARTHEST from the sun, and `ref <= stored` lit only
+what lay beneath it. The reference agrees with the fix: the read cascade
+matrices' depth axis lands on the sun direction at dot = -1
+(`passes/lighting.py` `cascade_project`).
+**Evidence** (torch setup + `gt_csm_shadow` probes, de_inferno, `--content-root`):
+
+| probe | before | after |
+|---|---|---|
+| 40 m above the world (must be lit) | 60% lit, 39% dark | **100% lit** |
+| 2 m below the world (must be dark under geometry) | **100% lit** | 54% lit / 44% dark (rest is outside the map's footprint) |
+| upward sun-facing surfaces +5 cm | 1.3% lit, 89% dark | 24% lit, 56% dark |
+
+**Changed.** Depth axis `z = -sun_dir` (one line); every Vulkan / C++ path takes
+`GT_CSM` + the depth atlas from torch (or the bundle), so the world follows by
+construction (parity below). Players and held weapons now take the world's
+`gt_csm_shadow` as `vm_gt_shade`'s sun attenuation (torch `75_playermodel.py`;
+`vm_gt_shade.comp` binding 11 + `has_atten`, push 92 -> 96 B; `passes_players`
+via `passes_light.k_gt_csm_shadow`; native via the shared `csm_shadow_into`).
+The screen-space shadow is not applied to players (its target is world depth).
+**Visual effect.** Small in these frames: 0.9–1.3% of pixels change by > 2/255.
+Players in the sunlit courtyard read 91–98% lit (ego t 0.911 mean, gow 0.980,
+sm64 0.978); held weapons 1.000. Images: `scratchpad/csm/img/cmp3_gow_f00004.png`,
+`cmp3_sm64_f00004.png` (before/after), `viz_before_gow.png` / `viz_after_gow.png`
+(frame | csm | baked_occ.x | ss_shadow).
+**Why the world barely changes — reported, NOT fixed (needs a decision).**
+`sun_atten = sun_shadow * (1 - baked_occ.x)` and `baked_occ.x`
+(direct_light_shadows) reads ~1 almost everywhere (only 4.2% of gow pixels < 0.01,
+sunlit and shaded areas alike), so the world's sun direct term is ~0 on 99.5% of
+pixels with either CSM (`sun_atten` mean 0.003 before, 0.004 after); the frames are
+lit by the baked lightmap. Either the occlusion channel's meaning is inverted or the
+page decode is wrong; settling it changes world lighting everywhere.
+**Also open.** (a) Front- vs back-face casting (`--cullmode-12`, "UNDETERMINED by
+the shipped data") — the default `2-front` shows shadow acne stripes on the ground
+in the CSM term; `1-front` removes them but shadows the whole courtyard. A
+brute-force sun raycast against all 8.4 M world triangles disagrees with both on
+~30–40% of pixels (it finds geometry 1–2 m above street level along this sun
+direction), so the cull choice is not settled here. (b) The CSM term is
+invisible in world frames until (above) is resolved.
+**Parity after #6 + decoded Inferno table (`_prodw3`).** `--vk-check` with the
+full `--content-root`: ego/gow/sm64/ac 8/8 PASS each, minimum PSNR 92.65 / 97.26
+/ 100.51 / 98.29 dB, max |d| <= 3, lod/culling equal; surf_fam 4/4 bit-identical.
+Suites: core 23, parity 12, geom 9, light 4, surf 6, players 21, weapons 16,
+export 6 (+2 skip), native 2 (+1 skip), e2e 4, repo 146 + 1 known failure
+(`test_aov_sites_are_gated`, fixed on the phase-6 branch).
+
+## 7. Sun occlusion polarity and shadow-acne culling, settled against real CS2
+
+**Question (from #6).** `atten = csm * (1 - dot(bakedOcc, (1,0,0,0)))`, and the
+decoded `direct_light_shadows` channel x is ~1 on most texels, so the dynamic sun
+barely reaches world pixels. Inverted / mis-decoded, or correct?
+
+**Ground truth.** The `gt_calib_p0` folder's provenance is stale (its 4 md5s do
+not match the files, which are frames of a later capture), so the GT used is the
+gtq corpus from `GT_QUALITY_LEVEL_MANIFEST.json`: 48 teleport poses on de_inferno
+(`~/poseset48.json` on ws-1, sha256 `1c348b80…` = the manifest's), CS2 build
+2000880. Two captures: `base_fsr0` (preset 0, FSR off) and `preset3` (the
+production preset). Rendered at 960x540 (`--fsr-detail 0` at preset 0, because
+`--fsr-detail 3` currently crashes at `90_selftestsb.py:903`: the frame comes back
+at the FSR raster size 566x318 — not investigated). GT resized 1920x1080 →
+960x540; luminance metrics; pose 0 excluded from the fitted table (the capture log
+marks the first pose unsettled and its framing visibly differs).
+
+| capture | variant | gain/bias-fitted PSNR | NCC | NCC wins |
+|---|---|---|---|---|
+| base_fsr0 | as-is, 2-front | 22.25 | 0.806 | |
+| base_fsr0 | **as-is, 1-front** | **23.12** | **0.841** | 41/47 vs as-is 2-front |
+| base_fsr0 | inverted (1 - occ) | 19.83 | 0.620 | |
+| preset3 | as-is, 2-front | 22.39 | 0.817 | |
+| preset3 | **as-is, 1-front** | **22.88** | **0.836** | 37/47 vs as-is 2-front |
+| preset3 | inverted | 19.62 | 0.609 | |
+
+Unfitted, 48 poses, blurred-luminance NCC (lighting structure): preset 0 as-is
+0.853, inverted 0.648, occlusion ignored 0.809; inverted wins no pose at either
+preset. Every variant is ~17–31 luminance levels brighter than CS2 and greyer
+(missing red/orange tints) — a separate exposure / material-tint gap, not
+addressed here.
+
+**Decision.** (1) The occlusion reading stays as it is: the real game supports
+`1 - occ.x`, so #6's "sun switched off" reading was wrong as a diagnosis — where
+the mask is set the sun is carried by the baked lightmap, and the captures agree.
+(2) The `--cullmode-12` default changes from `2-front` to `1-front`
+(`stages/01_part.py`): better on both presets once the global brightness bias is
+removed, and it removes the diamond shadow acne `2-front` leaves on sunlit walls.
+Both Vulkan paths take `GT_CSM_DEPTH` from torch / the bundle, so they follow
+with no code change. On the two Dust2 windows (tower, crates) the change alters
+0.0% of pixels.
+
+Images (scratchpad): `sunocc_acne_cmp.png` (GT | 2-front | 1-front | inverted on
+poses 43, 18, 0), `sunocc_dust2_cull.png`.
+
+**Parity after #7 (`_prodw4`).** `--vk-check`: ego/gow/sm64/ac 8/8 PASS, PSNR
+98–104 dB, max |d| <= 1, lod/culling EQUAL. Suites: core 23, parity 12, geom 9,
+light 4, surf 6, players 21, weapons 16, export 6 (+2 skip), native 2 (+1 skip),
+e2e 4, repo 146 + the known `test_aov_sites_are_gated` failure (fixed on the
+phase-6 branch).

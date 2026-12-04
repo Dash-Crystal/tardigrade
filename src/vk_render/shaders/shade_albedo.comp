@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // shade_albedo.comp -- two-layer albedo for the OPAQUE and BLEND classes.
 //
 // Ports, in this order, per pixel:
@@ -85,7 +86,7 @@ void main() {
     if (p >= pc.npix) return;
 
     // i = (rast[...,3].long() - 1).clamp(min=0): background pixels use face 0
-    int i = max(int(rast[p].w) - 1, 0);
+    int i = max(vkr_tid(rast[p].w) - 1, 0);
     int l1 = f_mat[i];
     int l2 = f_mat2[i];
     float has2 = f_has2[i];

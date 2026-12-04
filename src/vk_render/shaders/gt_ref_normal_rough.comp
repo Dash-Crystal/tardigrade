@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // gt_ref_normal_rough.comp -- OPAQUE class, the reference-layout normal /
 // roughness / AO pages (the "PBR surface set" producer half).
 //
@@ -91,7 +92,7 @@ vec3 octa_normal_decode(float r, float g) {
 void main() {
     uint p = gl_GlobalInvocationID.x;
     if (p >= pc.npix) return;
-    int i = max(int(rast[p].w) - 1, 0);
+    int i = max(vkr_tid(rast[p].w) - 1, 0);
     int m = f_mid[i];
     vec2 u = uv[p];
     float w = w_eff[p];

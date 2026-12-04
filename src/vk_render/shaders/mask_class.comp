@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 #extension GL_EXT_shader_8bit_storage : require
 // mask_class.comp -- the MASK (alpha-tested) class resolve of render_window.
 //
@@ -71,7 +72,7 @@ void main() {
     if (p >= pc.npix) return;
     vec4 r = rast[p];
     bool fg_k = r.w > 0.0;                     // tri > 0
-    int i = max(int(r.w) - 1, 0);
+    int i = max(vkr_tid(r.w) - 1, 0);
 
     int l = f_mat[i];
     BilinWrap b = bilin_wrap_setup(uv[p], pc.T);

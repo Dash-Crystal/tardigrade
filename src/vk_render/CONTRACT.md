@@ -137,10 +137,18 @@ Addition to the layout above: a third group `sched/` holds the ragged tables.
 - `sched/calls (n,6)` [row_begin, n, chunk_begin, chunk_count, draw_begin,
   draw_count]; `sched/chunks (n,8)` [call, row0, row1, range_begin, range_count,
   empty, n_visible_clusters, n_faces]; `sched/chunk_t` f64 vertex/uv-stage time;
+  `sched/chunk_eye (n,3)` f32 = torch's `eye[c0:c1].mean(0)` per chunk (the LOD eye);
+  the culling / LOD / face-order DECISION is made by the renderer on the GPU from
+  `frames/mvp` + `sched/chunk_eye` + the static cluster tables (`cull_lod.comp`,
+  `cull_expand.comp`; manifest `cull.decided_on = "gpu"`), so a bundle carries camera
+  rows, not per-camera face lists. Only with `--export-vis-ranges` (verification):
   `sched/vis_ranges (R,2)` [face_begin, count] into the level-concatenated
   `static/LOD_*` face tables (`static/LOD_FACE0` = level offsets) — concatenated in
   order they ARE render_window's `sub_faces` (faces keep GLOBAL vertex ids; torch's
-  per-chunk `unique` compaction changes no raster value);
+  per-chunk `unique` compaction changes no raster value) — and `chunks.range_*`;
+  without it those two columns are 0. `chunks.empty / n_visible_clusters / n_faces`
+  are always recorded (cheap cross-check: vkr_render compares its GPU decision with
+  them at start-up);
   `sched/pm_draws (D,4)` [call, kind 0 team/1 weapon, bundle, nslots] in torch draw
   order; `sched/pm_inst_i (I,6)` [frame, draw, slot, pose, ent_j, team];
   `sched/pm_inst_f (I,5)` [cos, sin, x, y, z] f32; `sched/hud_px (P,2)` [y, x]

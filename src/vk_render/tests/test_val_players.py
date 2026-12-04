@@ -1,7 +1,7 @@
 """Playermodel pass (passes_players.py) against the torch AOV dumps.
 
-Fixtures (ws-2): `~/tardigrade-render/aov/players2_<view>/chunk0000.npz`
-(links to chunk0003 of the post-FIXES.md `inferno_p0_<view>_prodw2` dumps)
+Fixtures (ws-2): `~/tardigrade-render/aov/players4_<view>/chunk0000.npz`
+(links to chunk0003 of the post-FIXES.md `inferno_p0_<view>_prodw4` dumps)
 (frames 6-7 of the production window, with the `pm_*` capture sites of
 AOVS.md "Playermodel pass") and the bundles in `content/pm_bundles/`.
 Override with VKR_PM_AOV (directory holding players_<view>/) and
@@ -35,7 +35,7 @@ VIEWS = ("ego", "gow", "sm64", "ac")
 
 # ------------------------------------------------------------- fixtures --
 def _have_dump(v):
-    return os.path.exists(os.path.join(AOV, f"players2_{v}", "chunk0000.npz"))
+    return os.path.exists(os.path.join(AOV, f"players4_{v}", "chunk0000.npz"))
 
 
 _CACHE = {}
@@ -43,13 +43,14 @@ _CACHE = {}
 
 def load_view(v):
     if v not in _CACHE:
-        d = os.path.join(AOV, f"players2_{v}")
+        d = os.path.join(AOV, f"players4_{v}")
         z = np.load(os.path.join(d, "chunk0000.npz"))
         g = np.load(os.path.join(d, "globals.npz"))
         dz = {k: z[k] for k in z.files if k.startswith("pm_") or k in (
             "mvp", "eye", "pre_blur_u8", "post_encode_u8", "zfc")}
-        gl = {k: g[k] for k in ("SUN_COLOR", "sun_dir", "SUN_AMBIENT",
-                                "args_json")}
+        gl = {k: g[k] for k in g.files if k in (
+            "SUN_COLOR", "sun_dir", "SUN_AMBIENT", "args_json", "S")
+            or k.startswith("GT_CSM")}
         _CACHE.clear()
         _CACHE[v] = (dz, gl)
     return _CACHE[v]
@@ -145,7 +146,8 @@ def run_e2e(ctx, v, capture=None):
         ctx, mvp=dz["mvp"], eye=dz["eye"], world=dz["pm_world_u8"],
         zfc=dz["pm_world_zfc"], draws=draws, H=H, W=W, sun=sun, quality=q,
         vol=dz.get("pm_vol"), vol_lo=dz.get("pm_vol_lo"),
-        vol_inv=dz.get("pm_vol_inv"), capture=capture)
+        vol_inv=dz.get("pm_vol_inv"), capture=capture,
+        csm=pp._csm_fn(gl, ctx))       # FIXES.md #6: the world's sun shadow
     return out.numpy(), counts
 
 
@@ -172,9 +174,12 @@ def shade_isolated(ctx, v, team):
     vinv = float(dz["pm_vol_inv"]) if vol is not None else 0.0
     push = (struct.pack("<4f", *sun[0], 0) + struct.pack("<4f", *sun[1], 0)
             + struct.pack("<4f", *sun[2], 0) + struct.pack("<4f", *lo, vinv)
-            + struct.pack("<IiIiii", N, q, int(vol is not None), vd, vh, vw))
+            + struct.pack("<IiIiiiI", N, q, int(vol is not None), vd, vh, vw, 1))
+    # torch's own per-pixel sun attenuation (FIXES.md #6), isolated
+    atten = ctx.buffer(np.ascontiguousarray(
+        dz.get(f"pm_csm_{team}", np.ones(mp.shape, np.float32)), np.float32))
     ctx.kernel("vm_gt_shade")(groups=((N + 255) // 256,),
-                              buffers=bufs + [bv, rgb, a], push=push)
+                              buffers=bufs + [bv, rgb, a, atten], push=push)
     return rgb.numpy(), keep
 
 

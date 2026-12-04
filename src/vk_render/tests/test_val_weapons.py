@@ -1,7 +1,7 @@
 """Weapon draws of the playermodel pass (passes_players.py) against torch.
 
 Fixtures (ws-2): the production dumps WITH weapons,
-`~/tardigrade-render/aov/inferno_p0_<view>_prodw2/chunk*.npz` (8 frames per
+`~/tardigrade-render/aov/inferno_p0_<view>_prodw4/chunk*.npz` (8 frames per
 view, 2 per chunk; REFERENCE_DUMPS.md), whose `pm_*_w_<weapon>` arrays are
 the gated weapon capture sites in 75_playermodel.py (AOVS.md), and the weapon
 bundles in `content/weapons/`. Override with VKR_PMW_AOV (directory holding
@@ -37,7 +37,7 @@ VIEWS = ("ego", "gow", "sm64", "ac")
 
 
 def _dir(v):
-    return os.path.join(AOV, f"inferno_p0_{v}_prodw2")
+    return os.path.join(AOV, f"inferno_p0_{v}_prodw4")
 
 
 def _have(v):
@@ -48,7 +48,9 @@ def chunks(v):
     """[(chunk name, dict of pm_* / frame arrays)] with any weapon drawn."""
     out = []
     g = np.load(os.path.join(_dir(v), "globals.npz"))
-    gl = {k: g[k] for k in ("SUN_COLOR", "sun_dir", "SUN_AMBIENT", "args_json")}
+    gl = {k: g[k] for k in g.files if k in (
+        "SUN_COLOR", "sun_dir", "SUN_AMBIENT", "args_json", "S")
+        or k.startswith("GT_CSM")}
     for c in sorted(glob.glob(os.path.join(_dir(v), "chunk*.npz"))):
         z = np.load(c, mmap_mode="r")
         if not any("_w_" in k for k in z.files):
@@ -132,7 +134,8 @@ def run_e2e(ctx, dz, gl):
     kw = dict(mvp=dz["mvp"], eye=dz["eye"], world=dz["pm_world_u8"],
               zfc=dz["pm_world_zfc"], H=H, W=W, sun=sun, quality=q,
               vol=dz.get("pm_vol"), vol_lo=dz.get("pm_vol_lo"),
-              vol_inv=dz.get("pm_vol_inv"))
+              vol_inv=dz.get("pm_vol_inv"),
+              csm=pp._csm_fn(gl, ctx))     # FIXES.md #6: the world's sun shadow
     out, counts = pp.gpu_players(ctx, draws=tdraws + wdraws, **kw)
     out_nw, _ = pp.gpu_players(ctx, draws=tdraws, **kw)
     return out.numpy(), out_nw.numpy(), counts[len(tdraws):]
@@ -267,9 +270,11 @@ def test_weapon_shade_isolated(ctx, v):
             vinv = float(dz["pm_vol_inv"]) if vol is not None else 0.0
             push = (struct.pack("<4f", *sun[0], 0) + struct.pack("<4f", *sun[1], 0)
                     + struct.pack("<4f", *sun[2], 0) + struct.pack("<4f", *lo, vinv)
-                    + struct.pack("<IiIiii", N, q, int(vol is not None), vd, vh, vw))
+                    + struct.pack("<IiIiiiI", N, q, int(vol is not None), vd, vh, vw, 1))
+            atten = ctx.buffer(np.ascontiguousarray(
+                dz.get(f"pm_csm_w_{w}", np.ones(mp.shape, np.float32)), np.float32))
             ctx.kernel("vm_gt_shade")(groups=((N + 255) // 256,),
-                                      buffers=bufs + [bv, rgb, a], push=push)
+                                      buffers=bufs + [bv, rgb, a, atten], push=push)
             got, ref = rgb.numpy()[keep], dz[f"pm_acc_rgb_w_{w}"][keep]
             ga, ra = a.numpy()[keep], dz[f"pm_acc_a_w_{w}"][keep]
             d = np.abs(got - ref)

@@ -35,7 +35,16 @@ def gt_build_csm(alpha_cut=None, tag=""):
     lo, hi = vertices.min(0).values, vertices.max(0).values
     center = (lo + hi) * 0.5
     radius = float((hi - lo).norm()) * 0.5 + 1.0
-    z = sun_dir / sun_dir.norm()
+    # THE DEPTH AXIS POINTS AWAY FROM THE SUN, and the camera sits on the
+    # sun's side (center - z*radius = center + sun*radius). It used to be
+    # +sun_dir, which put the camera on the far side: nvdiffrast keeps the
+    # SMALLEST z, so the atlas held the surface FARTHEST from the sun and
+    # `ref <= stored` lit only what lay beneath it -- measured on de_inferno,
+    # 89% of upward sun-facing surfaces read shadowed and 100% of points 2 m
+    # below the world read lit. The reference agrees: the read cascade
+    # matrices' depth axis lands on the sun direction at dot = -1.000000
+    # (passes/lighting.py cascade_project). See src/vk_render/FIXES.md #6.
+    z = -sun_dir / sun_dir.norm()
     up = torch.tensor([0.0, 1.0, 0.0], device=device)
     if abs(float(z @ up)) > 0.95:
         up = torch.tensor([1.0, 0.0, 0.0], device=device)

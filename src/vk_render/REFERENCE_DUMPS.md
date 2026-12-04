@@ -265,3 +265,49 @@ of the dump's `pm_keep_w_*` (orientation picked by overlap with player pixels: 1
 | gow | 8/8 | 97.3–104.0 | 0 % | 27,072 | 99.985 % | 1 |
 | sm64 | 8/8 | 100.5–104.0 | 0 % | 44,846 | 99.993 % | 1 |
 | ac | 8/8 | 98.0–102.3 | 0 % | 19,701 | 99.990 % | 1 |
+
+(FIXES.md #3). `_prodw2` is kept until `_prodw3` is merged; the pre-fix
+`_prod` and `_prodw` sets were deleted (below).
+
+## After FIXES.md #6 (sun-side cascades, player sun shadow) + decoded Inferno family table: `_prodw3`
+
+`content/worlds/de_inferno.fam_side.pt` is now the DECODED table
+(sha256 `87a75cdf…`, 28 family images decoded; the previous one is kept as
+`de_inferno.fam_side.nodecode.pt`, `06e09da9…`). Every `_prodw3` reference was
+rendered once with BOTH that table and the #6 cascade fix:
+
+| path (ws-2 `~/tardigrade-render/`) | what | argv |
+|---|---|---|
+| `aov/inferno_p0_<v>_prodw3/` (v = ego, gow, sm64, ac) | 8 frames (ticks 530–546), full `--content-root`; 14–15 GB each; adds `pm_csm_<team>` / `pm_csm_w_<weapon>` | `src/vk_render/tools/prodw_dump.sh <v> prodw3` |
+| `aov/players3_<v>/` | links to `chunk0003` + `globals.npz` of `_prodw3` for `test_val_players.py` | — |
+| `aov/inferno_p0_ego_prod3/png/` | 8 torch PNGs, `e2e_run.sh ego 530 546 … --backend torch` (no weapons dir), for `test_e2e.py` | — |
+| `bundles/inferno_p0_ego_prodw3/` | scene bundle (4.5 GB) for `test_native.py` | `gpu_render.py <argv.txt minus outputs> --export-bundle` |
+
+Parity on `_prodw3` (`--vk-check`, full `--content-root`): ego/gow/sm64/ac 8/8
+PASS each, minimum PSNR 92.65 / 97.26 / 100.51 / 98.29 dB, max |d| <= 3,
+lod/culling EQUAL in every batch; surf_fam window 4/4 bit-identical (PSNR inf).
+First non-identical AOV is now `alb` (max |d| 7.1e-6, mean ~3e-11).
+
+Deleted 2026-12-03 (superseded, 76.2 GB): `aov/inferno_p0_{ac,ego,gow,sm64}_prod/`
+(no weapons, 5.3 GB each) and `aov/inferno_p0_{ac,ego,gow,sm64}_prodw/`
+(pre-fix, 14/13/14/14 GB).
+
+## After FIXES.md #7 (`--cullmode-12` default `1-front`, decided against GT): `_prodw4`
+
+Same argv as `_prodw3` (the new default needs no flag); rendered from the #7 tree.
+
+| path (ws-2 `~/tardigrade-render/`) | what | argv |
+|---|---|---|
+| `aov/inferno_p0_<v>_prodw4/` (v = ego, gow, sm64, ac) | 8 frames (ticks 530–546), full `--content-root`; 14–15 GB each | `src/vk_render/tools/prodw_dump.sh <v> prodw4` |
+| `aov/players4_<v>/` | links to `chunk0003` + `globals.npz` of `_prodw4` for `test_val_players.py` | — |
+| `aov/inferno_p0_ego_prod4/png/` | 8 torch PNGs for `test_e2e.py` (argv in its `argv.txt`) | — |
+| `bundles/inferno_p0_ego_prodw4/` | scene bundle (4.5 GB) for `test_native.py` | prodw argv + `--export-bundle` |
+| `gt/` | real-CS2 GT used by #7: `poseset48.json` (sha256 `1c348b80…`), `gtq48.camera.json`, `gtq/caps/{base_fsr0,preset3}/pose000NN.png` (48 each); copied read-only from ws-1 | — |
+
+Parity on `_prodw4` (`--vk-check`, full `--content-root`): ego/gow/sm64/ac 8/8
+PASS each, PSNR 103.5 / 98.1 / 101.6 / 101.9 dB (whole run), max |d| <= 1,
+lod/culling EQUAL in 4/4 batches each.
+
+Deleted 2026-12-03 (superseded by `_prodw4`, ~118 GB): `aov/inferno_p0_{ac,ego,gow,sm64}_prodw2/`
+(15/14/15/15 GB), `aov/inferno_p0_{ac,ego,gow,sm64}_prodw3/` (15/14/15/15 GB),
+`aov/inferno_p0_ego_prod3/` (4.1 MB), and the link dirs `aov/players2_*`, `aov/players3_*`.

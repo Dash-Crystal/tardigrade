@@ -1,0 +1,187 @@
+#version 460
+// cull_lod.comp -- the per-chunk world DECISION of render_window on the GPU:
+// cluster visibility, LOD level and the ordered face-count prefix that fixes
+// torch's `sub_faces` order.  One workgroup per inner chunk.
+//
+// Ports (exact, measured against torch on CUDA -- tests/test_gpu_cull.py):
+//   45_sky.py:317 cluster_visibility(mvp_batch)
+//     planes = mvp[:,3] +- mvp[:,0|1|2]                       (elementwise)
+//     norm   = planes[..., :3].norm(-1).clamp(min=1e-9)
+//              = sqrt_rn((x0*x0 + x2*x2) + x1*x1)               (torch's 3-wide
+//                reduction order, KERNELS.md; no contraction)
+//     d      = einsum("bpk,ck->bpc", planes, centers_h) / norm
+//              einsum = cuBLAS GEMM, K = 4, whose order depends on the CALL's
+//              batch size B (the cluster count does not matter, probed for
+//              C = 7..20000): B <= 2 -> plain ((p0c0 + p1c1) + p2c2) + p3c3,
+//              B >= 3 -> fma chain fma(p3,c3,fma(p2,c2,fma(p1,c1,p0*c0))).
+//              chunks[k].z carries that choice.  `/` is correctly rounded.
+//     visible[b, c] = !any_p(d < -radii[c])
+//   80_render_window.py:48-56 (one inner chunk = frames [f0, f1) of the call)
+//     visible = vis[f0:f1].any(0);  idx = visible.nonzero()
+//     lvl = bucketize((centers[idx] - eye_mean).norm(1), lod_dist[1:], right=True)
+//         = #{k : lod_dist[1+k] <= dist}; 0 everywhere under --no-lod
+//     eye_mean = eye[f0:f1].mean(0) is an INPUT (the caller supplies torch's own
+//     value; with --lod-per-frame it is the frame's eye exactly).
+//   80_render_window.py:57-66 face order: levels ascending, visible clusters
+//     ascending within a level, each cluster's segment in table order, then
+//     split by alpha class preserving order (m_op / m_mk / m_bl).  So the
+//     class-m face list is the concatenation, over slots s = lv*C + c in
+//     ascending s, of class m's rows of that slot.  slot_cnt[m][s] (static)
+//     is that row count; this kernel writes the EXCLUSIVE prefix over s of
+//     (visible(c) && lvl(c) == lv) ? slot_cnt[m][s] : 0, and the totals.
+//     cull_expand.comp turns prefix + static rows into the face lists.
+//
+// Buffers (set 0, std430):
+//   b0 mvp       float32 (F, 4, 4)     frame mvp rows (row-major)
+//   b1 centers_h float32 (C, 4)        w = 1
+//   b2 radii     float32 (C)
+//   b3 chunks    int32   (nch, 4)      [f0, f1) rows into b0, fma (= the call B >= 3), 0
+//   b4 eye_mean  float32 (nch, 3)      torch's eye[f0:f1].mean(0) per chunk
+//   b5 bounds    float32 (L-1)         lod_dist[1:]
+//   b6 slot_cnt  int32   (3, L*C)      static class row count per slot
+//   b7 pfx       int32   (nch, 3, L*C) out: exclusive prefix per class
+//   b8 tot       int32   (nch, 4)      out: [n_o, n_k, n_b, n_visible_clusters]
+//   b9 vl        int32   (nch, C)      out: lvl of each visible cluster, -1 if
+//                                       not visible (written when write_vl)
+// Push: C, L, nch, no_lod, write_vl, ck0 (chunks/eyem/tot/vl are indexed by
+// ck0 + workgroup, pfx by workgroup: a call-local scratch).
+// Dispatch: (nch, 1, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "common/fmath.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Mvp { float mvp[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Ch { vec4 ch[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Rad { float rad[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Chunks { ivec4 chunks[]; };
+layout(std430, set = 0, binding = 4) readonly buffer EyeM { float eyem[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Bounds { float bounds[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SlotCnt { int slot_cnt[]; };
+layout(std430, set = 0, binding = 7) coherent buffer Pfx { int pfx[]; };
+layout(std430, set = 0, binding = 8) writeonly buffer Tot { int tot[]; };
+layout(std430, set = 0, binding = 9) writeonly buffer Vl { int vl[]; };
+
+layout(push_constant) uniform PC {
+    uint C;
+    uint L;
+    uint nch;
+    uint no_lod;
+    uint write_vl;
+    uint ck0;                                // first chunk of this dispatch
+} pc;
+
+uint g_fma;                                  // this chunk's einsum order
+
+shared uint s_nvis;
+shared int s_part[256];
+
+// one frustum plane of frame b: row3 + sgn * row_k (45_sky.py:318-324)
+vec4 plane_of(uint b, uint p) {
+    uint base = 16u * b;
+    uint k = p >> 1;                        // 0,0,1,1,2,2
+    float sg = ((p & 1u) == 0u) ? 1.0 : -1.0;
+    vec4 r3 = vec4(mvp[base + 12u], mvp[base + 13u], mvp[base + 14u], mvp[base + 15u]);
+    vec4 rk = vec4(mvp[base + 4u * k], mvp[base + 4u * k + 1u],
+                   mvp[base + 4u * k + 2u], mvp[base + 4u * k + 3u]);
+    precise vec4 pl;
+    if (sg > 0.0) pl = r3 + rk; else pl = r3 - rk;
+    return pl;
+}
+
+float norm3(vec3 x) {
+    precise float a = x.x * x.x;
+    precise float b = x.z * x.z;
+    precise float c = x.y * x.y;
+    precise float s = a + b;
+    s = s + c;
+    return sqrt_rn(s);
+}
+
+float dot4(vec4 p, vec4 c) {
+    if (g_fma != 0u) {
+        precise float a = p.x * c.x;
+        a = fma(p.y, c.y, a);
+        a = fma(p.z, c.z, a);
+        a = fma(p.w, c.w, a);
+        return a;
+    }
+    precise float a0 = p.x * c.x;
+    precise float a1 = p.y * c.y;
+    precise float a2 = p.z * c.z;
+    precise float a3 = p.w * c.w;
+    precise float s = a0 + a1;
+    s = s + a2;
+    s = s + a3;
+    return s;
+}
+
+bool frame_visible(uint b, uint c) {
+    vec4 cc = ch[c];
+    float r = rad[c];
+    for (uint p = 0u; p < 6u; ++p) {
+        vec4 pl = plane_of(b, p);
+        float n = max(norm3(pl.xyz), 1e-9);
+        float d = div_rn(dot4(pl, cc), n);
+        if (d < -r) return false;
+    }
+    return true;
+}
+
+void main() {
+    uint ck = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (ck >= pc.nch) return;
+    uint C = pc.C, L = pc.L, S = L * C;
+    uint ga = pc.ck0 + ck;                  // absolute chunk (chunks, eyem, tot, vl)
+    ivec4 fr = chunks[ga];
+    g_fma = uint(fr.z);
+    if (tid == 0u) s_nvis = 0u;
+    barrier();
+    vec3 em = vec3(eyem[3u * ga], eyem[3u * ga + 1u], eyem[3u * ga + 2u]);
+    uint pbase = ck * 3u * S;
+    for (uint c = tid; c < C; c += 256u) {
+        bool vis = false;
+        for (int b = fr.x; b < fr.y && !vis; ++b) vis = frame_visible(uint(b), c);
+        int lvl = -1;
+        if (vis) {
+            atomicAdd(s_nvis, 1u);
+            lvl = 0;
+            if (pc.no_lod == 0u) {
+                precise vec3 dv = ch[c].xyz - em;
+                float dist = norm3(dv);
+                for (uint k = 0u; k + 1u < L; ++k)
+                    if (bounds[k] <= dist) lvl = int(k) + 1;
+            }
+        }
+        if (pc.write_vl != 0u) vl[ga * C + c] = lvl;
+        for (uint m = 0u; m < 3u; ++m)
+            for (uint lv = 0u; lv < L; ++lv) {
+                uint s = lv * C + c;
+                pfx[pbase + m * S + s] = (int(lv) == lvl) ? slot_cnt[m * S + s] : 0;
+            }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    // exclusive scan over S slots, per class, in place
+    uint seg = (S + 255u) / 256u;
+    uint a0 = tid * seg, a1 = min(a0 + seg, S);
+    for (uint m = 0u; m < 3u; ++m) {
+        uint mb = pbase + m * S;
+        int part = 0;
+        for (uint s = a0; s < a1; ++s) part += pfx[mb + s];
+        s_part[tid] = part;
+        barrier();
+        if (tid == 0u) {
+            int run = 0;
+            for (uint t = 0u; t < 256u; ++t) { int v = s_part[t]; s_part[t] = run; run += v; }
+            tot[4u * ga + m] = run;
+        }
+        barrier();
+        int run = s_part[tid];
+        for (uint s = a0; s < a1; ++s) { int v = pfx[mb + s]; pfx[mb + s] = run; run += v; }
+        memoryBarrierBuffer();
+        barrier();
+    }
+    if (tid == 0u) tot[4u * ga + 3u] = int(s_nvis);
+}

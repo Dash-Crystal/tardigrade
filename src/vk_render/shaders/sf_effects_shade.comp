@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // sf_effects_shade.comp -- csgo_effects (census-enabled class,
 // --sf-effects ON because de_inferno carries 160 faces of it, all BLEND).
 //
@@ -114,7 +115,7 @@ void main() {
     if (p >= pc.npix) return;
     uint bi = p / pc.hw;
     vec4 r = rast[p];
-    int ib = max(int(r.w) - 1, 0);
+    int ib = max(vkr_tid(r.w) - 1, 0);
     int m = f_mid[ib];
     float on = (mat_fam[m] == pc.fam_effects) ? 1.0 : 0.0;
     bool sc_bf = (pc.flags & 1u) != 0u, sc_df = (pc.flags & 2u) != 0u;

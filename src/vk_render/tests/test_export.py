@@ -199,11 +199,14 @@ def test_real_bundle_schema():
         assert os.path.exists(os.path.join(BUNDLE, rel)), rel
     ch = b.sched("chunks")
     assert ch.shape[1] == 8 and len(ch) == m["schedule"]["chunks"]
-    rngs = b.sched("vis_ranges")
-    nf = b.static("LOD_FACES").shape[0]
-    assert (rngs[:, 0] >= 0).all() and (rngs.sum(1) <= nf).all()
-    assert (ch[:, 7] == [int(rngs[r0:r0 + rc, 1].sum())
-                         for r0, rc in ch[:, 3:5].tolist()]).all()
+    assert b.sched("chunk_eye").shape == (len(ch), 3) \
+        if "chunk_eye" in m["schedule"]["tables"] else True
+    if "vis_ranges" in m["schedule"]["tables"]:       # --export-vis-ranges
+        rngs = b.sched("vis_ranges")
+        nf = b.static("LOD_FACES").shape[0]
+        assert (rngs[:, 0] >= 0).all() and (rngs.sum(1) <= nf).all()
+        assert (ch[:, 7] == [int(rngs[r0:r0 + rc, 1].sum())
+                             for r0, rc in ch[:, 3:5].tolist()]).all()
     assert not xb.check_keys(b), xb.check_keys(b)
     assert m["selfcheck"]["players_bitexact"]["mismatch"] == 0
     assert m["passes"] and [p["name"] for p in m["passes"]][0] == \

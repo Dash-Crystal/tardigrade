@@ -28,6 +28,7 @@ if args.export_bundle:
         "chunks": [],        # [call, row0, row1, roff, rcnt, empty, nvis, nfaces]
         "chunk_t": [],       # vertex/uv-stage time per chunk (float64)
         "ranges": [],        # per chunk (R,2) int64 [face_begin, count]
+        "chunk_eye": [],     # per chunk torch eye[c0:c1].mean(0) (float32)
         "draws": [],         # [call, kind, bundle, nslots]
         "inst_i": [],        # [frame, draw, slot, pose, ent_j, team]
         "inst_f": [],        # [cos, sin, x, y, z]
@@ -320,8 +321,15 @@ if args.export_bundle:
             if not rec:
                 continue
             rng, nfaces = _xb_vis_ranges(idx, lvl)
+            # the chunk's LOD eye exactly as torch computes it (80:54) --
+            # camera data the GPU decision (cull_lod.comp) takes as input
+            _XB["chunk_eye"].append(
+                eye[c0:c1].mean(dim=0).detach().float().cpu().numpy())
             roff = sum(len(r) for r in _XB["ranges"])
-            _XB["ranges"].append(rng)
+            if args.export_vis_ranges:
+                _XB["ranges"].append(rng)
+            else:                   # decided on the GPU (manifest "cull")
+                roff, rng = 0, rng[:0]
             ci = len(_XB["chunks"])
             _XB["chunks"].append([call, b0 + c0, b0 + c1, roff, len(rng),
                                   int(empty), int(len(idx)), nfaces])
@@ -812,11 +820,10 @@ if args.export_bundle:
             "chunk_t": {"array": W.put("sched", "chunk_t", np.array(
                 _XB["chunk_t"], np.float64), keep_f64=True),
                 "note": "(VS_FRAME0+c0)*VS_DT: vertex_stage / foliage-uv time"},
-            "vis_ranges": {"array": W.put("sched", "vis_ranges", rngs),
-                           "cols": ["face_begin", "face_count"],
-                           "note": "into static/LOD_* (global face rows); "
-                                   "concatenated in order = render_window's "
-                                   "sub_faces"},
+            "chunk_eye": {"array": W.put("sched", "chunk_eye", np.array(
+                _XB["chunk_eye"], np.float32).reshape(-1, 3)),
+                "note": "torch eye[c0:c1].mean(0) per chunk: the LOD eye "
+                        "of the GPU decision (cull_lod.comp)"},
             "pm_draws": {"array": W.put("sched", "pm_draws", np.array(
                 _XB["draws"], np.int64).reshape(-1, 4)),
                 "cols": ["call", "kind(0 team,1 weapon)", "bundle", "nslots"]},
@@ -832,6 +839,13 @@ if args.export_bundle:
                 "renderer (session sink, before the mux)"},
         }
         gaps = []
+        if args.export_vis_ranges:
+            sdesc["vis_ranges"] = {
+                "array": W.put("sched", "vis_ranges", rngs),
+                "cols": ["face_begin", "face_count"],
+                "note": "VERIFICATION ONLY (--export-vis-ranges): into "
+                        "static/LOD_* (global face rows); concatenated in "
+                        "order = render_window's sub_faces"}
         if VS_ON:
             gaps.append("VS_ON: vertex_stage(t) moves VS_VPOS per chunk; "
                         "positions are NOT exported (static/VS_VPOS_H is "
@@ -870,6 +884,14 @@ if args.export_bundle:
             "globals": G,
             "derived": derived,
             "decisions": _XB_DECISIONS,
+            "cull": {"decided_on": "gpu",
+                     "vis_ranges": bool(args.export_vis_ranges),
+                     "note": "visibility / LOD / face order are computed "
+                             "by the renderer from frames/mvp + "
+                             "sched/chunk_eye (cull_lod.comp, "
+                             "cull_expand.comp); chunks.range_* and "
+                             "sched/vis_ranges are filled only with "
+                             "--export-vis-ranges (verification)"},
             "world": {"n_levels": int(n_levels), "LOD_FACE0": _XB_FACE0,
                       "notes": [
                           "render_window compacts each chunk's faces with "

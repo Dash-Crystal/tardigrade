@@ -42,6 +42,12 @@ void Renderer::raster(const Tensor& pos, const Tensor& tri, uint32_t Bn, uint32_
     cl->rasterize(*pos.buf, *tri.buf, Bn, V, T, H, W, *out.buf, 1);
 }
 
+void Renderer::raster_ranged(const Tensor& pos, const Tensor& tri, const std::vector<uint32_t>& layers,
+                             uint32_t V, uint32_t H, uint32_t W, const Tensor& out) {
+    cl->hold(pos.buf); cl->hold(tri.buf); cl->hold(out.buf);
+    cl->rasterize_ranged(*pos.buf, *tri.buf, layers, V, H, W, *out.buf);
+}
+
 Tensor Renderer::scratch(const std::string& key, std::vector<int64_t> shape, DType dt) {
     Tensor t;
     t.shape = std::move(shape);

@@ -8,7 +8,9 @@
 //
 // Buffers: b0 fg_o u8 (B,H,W) as words, b1 mid int32 (B,H,W), b2 MAT_FAM int32 (M),
 //          b3 fam_pix int32 (B,H,W) out, b4 red uint[>=2] (zeroed by the caller)
-// Push: n, unattr, fs, f3, nmat.   Dispatch: ceil(n/256).
+// Push: n, unattr, fs, f3, nmat, hw, per_frame.   Dispatch: ceil(n/256).
+// per_frame = 1 (vkr_render multi-frame pass, each layer its own torch chunk):
+// the flags of layer b go to red[8*b + 0/1] (red sized 8*B, zeroed).
 #extension GL_GOOGLE_include_directive : require
 #include "common/ss_common.glsl"
 layout(local_size_x = 256) in;
@@ -19,7 +21,7 @@ layout(std430, set = 0, binding = 2) readonly buffer MatFam { int mat_fam[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer FamPix { int fam_pix[]; };
 layout(std430, set = 0, binding = 4) buffer Red { uint red[]; };
 
-layout(push_constant) uniform PC { uint n; int unattr; int fs; int f3; int nmat; } pc;
+layout(push_constant) uniform PC { uint n; int unattr; int fs; int f3; int nmat; uint hw; uint per_frame; } pc;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -31,6 +33,7 @@ void main() {
         fp = mat_fam[m];
     }
     fam_pix[i] = fp;
-    if (fp == pc.fs) atomicOr(red[0], 1u);
-    if (fp == pc.f3) atomicOr(red[1], 1u);
+    uint base = pc.per_frame != 0u ? 8u * (i / pc.hw) : 0u;
+    if (fp == pc.fs) atomicOr(red[base + 0u], 1u);
+    if (fp == pc.f3) atomicOr(red[base + 1u], 1u);
 }

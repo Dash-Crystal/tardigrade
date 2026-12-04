@@ -682,6 +682,35 @@ if FAMILY:
         T_NRM3 = _fs["t_nrm3"].to(device).long()
         T_HGT3 = _fs["t_hgt3"].to(device).long()
         T_MET2 = _fs["t_met2"].to(device).long()
+        # MISSING-DECAL GUARD. A declared decal whose image was never
+        # decoded points at an all-zero sentinel page (CLEAR). Alpha-over
+        # (mode 0) is neutral against it, but MULTIPLY (any other mode)
+        # turns the wall black: albedo x 0. That is exactly how de_dust2's
+        # mudbrick and crates went black (fam_side built with no BC
+        # decoder; 10 csgo_vertexlitgeneric materials, 9.26% of faces). A
+        # decal with no texels is "no decal", so its gate is cleared here
+        # -- once, in MAT_EXT2, so every consumer (torch, the Vulkan
+        # passes, and the scene bundle the C++ driver reads) agrees -- and
+        # every material it touches is NAMED, never silently patched.
+        if FAMTEX is not None:
+            _zero_page = FAMTEX.reshape(FAMTEX.shape[0], -1).amax(1) == 0
+            _paths = list(_fs.get("mat_paths") or [])
+            for _gk in ("sf_vl_has_decal", "has_decal"):
+                if _gk not in EXT2:
+                    continue
+                _bad = (MAT_EXT2[:, EXT2[_gk]] > 0.5) & _zero_page[T_DECAL]
+                if bool(_bad.any()):
+                    _ids = _bad.nonzero().flatten().tolist()
+                    print(f"WARNING missing-decal guard: {len(_ids)} "
+                          f"material(s) declare a decal ({_gk}) whose "
+                          f"page is an all-zero sentinel (texture not "
+                          f"decoded into fam_side) -- treated as NO decal "
+                          f"instead of multiplying albedo by 0:", flush=True)
+                    for _i in _ids:
+                        print(f"  material {_i}: "
+                              f"{_paths[_i] if _i < len(_paths) else '?'}",
+                              flush=True)
+                    MAT_EXT2[_bad, EXT2[_gk]] = 0.0
         _n2 = lambda k: int((MAT_EXT2[:, EXT2[k]] > 0.5).sum())
         print("material-surface combo axes, materials carrying each: "
               f"S_DETAIL_TEXTURE {int((MAT_EXT2[:, EXT2['f_detail']] > 0).sum())}"

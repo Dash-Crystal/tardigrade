@@ -79,17 +79,15 @@ parser.add_argument("--align", default=None,
 parser.add_argument("--out", required=True)
 parser.add_argument("--tex-size", type=int, default=512)
 parser.add_argument("--vtex-root", default=None,
-                    help="root of an ash_extract.py `textures/` tree, so "
-                         "the LAYER-3 ALBEDO slot g_tColor3 gets DECODED "
-                         "texels in fam_tex instead of the BLACK sentinel. "
-                         "Only that one slot is filled, and only "
-                         "`t_col3` is rebuilt from the filled rows: every "
-                         "other t_* column keeps the exact row index it "
-                         "had without this flag, so turning it on cannot "
-                         "move any other feature. It is NOT a general "
-                         "texel path -- --glb is that, and it takes PIL "
-                         "images rather than .vtex_c. See the "
-                         "layer-3-albedo conservation line this prints.")
+                    help="root of an ash_extract.py `textures/` tree: EVERY "
+                         "declared family-texture slot gets DECODED texels "
+                         "(bc_decode: BC1/3/4/5/7) in fam_tex instead of its "
+                         "sentinel. Images that do not decode stay on the "
+                         "slot's sentinel and are listed in the output's "
+                         "`fam_tex_undecoded` (and printed) -- never silent. "
+                         "(It used to fill g_tColor3 only; every other slot "
+                         "kept a sentinel, which is how a multiply-mode "
+                         "decal's all-zero sentinel blacked out walls.)")
 # --- NON-WORLD FAMILIES ----------------------------------------------
 # csgo_projected_decals' projection VOLUMES and spritecard's particle
 # QUADS are not map materials and cannot come out of a .glb's material
@@ -2548,7 +2546,50 @@ def _resize_rgba(img, size):
     return Image.merge("RGBA", rgb.split() + (a,))
 
 
+def _decode_vtex(rel):
+    """(RGBA uint8 array, None) for a decoded .vtex_c, or (None, why).
+
+    The ONE decode path for --vtex-root: ash_to_world.read_vtex for the
+    container, bc_decode.decode for the blocks (format NUMBER from the
+    file, never a name). Texels are kept in the FILE's own encoding --
+    sRGB slots stay sRGB, normals stay encoded -- the convention the --glb
+    branch and fast_pack.py already use; the renderer decodes per slot.
+    """
+    if rel is None:
+        return None, "no_path"
+    _a2w_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _a2w_dir not in sys.path:
+        sys.path.insert(0, _a2w_dir)
+    import ash_to_world as _a2w
+    p = None
+    for cand in (rel + "_c", rel):
+        f = os.path.join(args.vtex_root, cand)
+        if os.path.exists(f):
+            p = f
+            break
+    if p is None:
+        return None, "missing_file"
+    r = _a2w.read_vtex(p, want=S, allow_lz4=True)
+    if r is None:
+        return None, "unreadable_container"
+    name, w, h, blk, fmt = r
+    if blk is None:
+        return None, "failed_" + name.split(":")[0].lower()
+    try:
+        return _bc.decode(blk, fmt, w, h), None
+    except Exception as exc:                             # noqa: BLE001
+        return None, f"failed_decode_{type(exc).__name__}"
+
+
 rows, row_of = [], {}
+# Every declared slot whose image could NOT be decoded, by reason. Such a
+# slot keeps its per-slot sentinel, and it is LISTED here and in the
+# output (`fam_tex_undecoded`) -- a sentinel standing in for a texture is
+# a stated gap, never silent data. (The decal slot's sentinel is CLEAR =
+# all zeros, which a MULTIPLY-mode decal turns into a black wall; that is
+# how de_dust2's black mudbrick and crates happened.)
+UNDECODED = collections.Counter()
+UNDECODED_DETAIL = []
 if TEXELS_MEASURED:
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
@@ -2557,6 +2598,27 @@ if TEXELS_MEASURED:
         row_of[j] = len(rows)
         rows.append(np.asarray(_resize_rgba(im, (S, S)), np.uint8))
         print(f"  [{row_of[j]:2d}] {uri_of[j]}  {im.size}", flush=True)
+elif args.vtex_root:
+    # --vtex-root decodes EVERY declared family-texture slot, not only
+    # g_tColor3 as it used to: bc_decode covers BC1/3/4/5/7, which is
+    # nearly every slot CS2 ships, and leaving them as sentinels made
+    # every family shade from placeholders.
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    for j in need:
+        px, why = _decode_vtex(uri_of[j])
+        if px is None:
+            UNDECODED[why] += 1
+            UNDECODED_DETAIL.append((why, uri_of[j]))
+            continue
+        row_of[j] = len(rows)
+        rows.append(np.asarray(_resize_rgba(Image.fromarray(px, "RGBA"),
+                                            (S, S)), np.uint8))
+    print(f"  --vtex-root: decoded {len(row_of)} of {len(need)} declared "
+          f"images; undecoded by reason: {dict(UNDECODED)}", flush=True)
+    for _why, _p in UNDECODED_DETAIL[:40]:
+        print(f"    ! UNDECODED ({_why}) {_p} -> stays on its sentinel",
+              flush=True)
 else:
     # No row is created for a declared-but-undecoded .vtex_c. Creating one
     # and filling it with a sentinel would put a neutral texel at a row
@@ -2706,6 +2768,12 @@ if args.vtex_root:
           f"g_tColor3, {len(_want)} distinct .vtex_c", flush=True)
     for _j in _want:
         _rel = uri_of[_j]
+        if _j in row_of:
+            # Already decoded by the all-slot pass above: same image, same
+            # row, so the two maps cannot disagree.
+            row_of3[_j] = row_of[_j]
+            L3["populated_images"] += 1
+            continue
         if _rel is None:
             L3["no_path"] += 1
             continue
@@ -2972,7 +3040,20 @@ for _li in range(len(ALBEDO_LAYERS)):
           f"shades from transmission and sky is procedural)", flush=True)
 
 out["source"] = "vmat_c" if args.vmats else "gltf"
-out["fam_tex_measured"] = bool(TEXELS_MEASURED)
+out["fam_tex_measured"] = bool(TEXELS_MEASURED or row_of)
+# Declared slots left on a sentinel because their image did not decode:
+# (reason, texture path) pairs plus per-material (slot, path) so a
+# renderer can name the material it is guarding. Empty == every declared
+# slot carries decoded texels.
+out["fam_tex_undecoded"] = {
+    "counts": dict(UNDECODED),
+    "images": [[w, p] for w, p in UNDECODED_DETAIL],
+    "materials": [[int(i), s, uri_of[int(slot_img[s][i])]]
+                  for s in slot_names for i in range(M)
+                  if slot_img[s][i] >= 0
+                  and int(slot_img[s][i]) not in row_of
+                  and (args.vtex_root or TEXELS_MEASURED)],
+}
 # WHICH fam_tex rows are decoded texels rather than sentinels, and which
 # column reads them. `fam_tex_measured` above is the --glb flag and stays
 # False on the --vtex-root path: that path fills ONE slot, so a single
