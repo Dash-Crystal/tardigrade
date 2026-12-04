@@ -118,6 +118,10 @@ layout(std430, set = 0, binding = 19) readonly buffer View { float view[]; };
 layout(std430, set = 0, binding = 20) readonly buffer FogCB { float fogcb[]; };
 layout(std430, set = 0, binding = 21) buffer Alb { vec4 alb[]; };
 layout(std430, set = 0, binding = 22) buffer Unlit { float unlit[]; };
+// flags bit 2048: the scroll time is per FRAME, tsv[b] (vkr_render multi-camera
+// passes, where one dispatch spans several torch chunks of one frame each);
+// otherwise pc.tsec (torch's per-chunk `_sft`). Python binds a dummy here.
+layout(std430, set = 0, binding = 23) readonly buffer TSV { float tsv[]; };
 
 layout(push_constant) uniform PC {
     uint npix;
@@ -311,7 +315,8 @@ void main() {
     }
     // ---- :221-234 S_SELF_ILLUM ----------------------------------------
     if (sc_sil) {
-        precise vec2 suv0 = uvp + vec2(E2(20), E2(21)) * pc.tsec;
+        float tsec_b = ((pc.flags & 2048u) != 0u) ? tsv[b] : pc.tsec;
+        precise vec2 suv0 = uvp + vec2(E2(20), E2(21)) * tsec_b;
         precise vec2 suv = (suv0 - floor(suv0)) + floor(uvp);     // :262
         precise vec3 si0 = sample_fam(suv, TT(6)).rgb * vec3(E2(22), E2(23), E2(24));
         precise float g = E2(25) * E2(26);

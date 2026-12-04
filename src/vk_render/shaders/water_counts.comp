@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // water_counts.comp -- passes_surf.water_counts (host numpy) on the device:
 //   mids = unique(f_mid[clip(int(rast_b.w) - 1, 0)])          over ALL pixels
 //   max over mids of MAT_EXT2[:, wf_wave_iter], [:, wf_ssr_steps], [:, wf_rain_strength]
@@ -18,7 +20,13 @@ layout(std430, set = 0, binding = 1) readonly buffer Fm { int fm[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Ext { float ext[]; };
 layout(std430, set = 0, binding = 3) buffer Red { uint red[]; };
 
-layout(push_constant) uniform PC { uint n; uint ncol; uint c_iter; uint c_ssr; uint c_rain; uint ntri; } pc;
+// per_frame = 1 (vkr_render multi-frame pass): layer b = pixels [b*hw, (b+1)*hw)
+// is its own torch chunk -- its maxima go to red[8*b + 2..4] and an uncovered
+// pixel falls back to THAT layer's first blend face lb[b] (torch: face 0 of the
+// chunk's own list). b4 lb is a dummy otherwise.
+layout(std430, set = 0, binding = 4) readonly buffer LB { uint lb[]; };
+layout(push_constant) uniform PC { uint n; uint ncol; uint c_iter; uint c_ssr; uint c_rain; uint ntri;
+                                   uint hw; uint per_frame; } pc;
 
 uint enc(float x) {
     uint b = floatBitsToUint(x);
@@ -29,10 +37,12 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
     // numpy: r[..., 3].astype(int64) - 1, clipped at 0 (trunc toward zero)
-    int id = int(rast[i].w) - 1;
-    if (id < 0) id = 0;
+    uint b = pc.per_frame != 0u ? i / pc.hw : 0u;
+    int id = vkr_tid(rast[i].w) - 1;
+    if (id < 0) id = pc.per_frame != 0u ? int(lb[b]) : 0;
     int m = fm[id];
-    atomicMax(red[2], enc(ext[uint(m) * pc.ncol + pc.c_iter]));
-    atomicMax(red[3], enc(ext[uint(m) * pc.ncol + pc.c_ssr]));
-    atomicMax(red[4], enc(ext[uint(m) * pc.ncol + pc.c_rain]));
+    uint base = 8u * b;
+    atomicMax(red[base + 2u], enc(ext[uint(m) * pc.ncol + pc.c_iter]));
+    atomicMax(red[base + 3u], enc(ext[uint(m) * pc.ncol + pc.c_ssr]));
+    atomicMax(red[base + 4u], enc(ext[uint(m) * pc.ncol + pc.c_rain]));
 }

@@ -26,6 +26,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <map>
 
 #include "renderer.hpp"
 
@@ -42,6 +43,9 @@ struct Cull {
     // the call being recorded: its chunk-local prefix scratch
     Tensor pfx;
     int call_chunk0 = -1;
+    // multi-frame passes (vkr_render --cams-per-pass): one prefix scratch per
+    // call of the group being recorded (call -> prefix, first chunk)
+    std::map<int, std::pair<Tensor, int>> group_pfx;
     // verification counters
     long long ver_chunks = 0, ver_bad = 0, ver_faces = 0;
 };
@@ -223,6 +227,30 @@ static void pass_cluster_visibility(Renderer& R, St& st) {
               lod_push(cu, nch, R.B.truthy("no_lod"), (uint32_t)call.chunk_begin));
 }
 
+// The GPU decision for every call of a multi-frame group: cull_lod per call,
+// exactly as pass_cluster_visibility records it for that call alone (one
+// workgroup per chunk; each chunk's cuBLAS order comes from ITS call's size,
+// cull.chunks), into one prefix scratch per call. No-op on the ranges path.
+void cull_calls(Renderer& R, const std::vector<int>& calls) {
+    init(R);
+    Cull& cu = cull();
+    cu.group_pfx.clear();
+    if (!cu.gpu) return;
+    for (size_t g = 0; g < calls.size(); g++) {
+        const CallInfo& call = R.B.calls.at(calls[g]);
+        uint32_t nch = (uint32_t)call.chunk_count;
+        Tensor pfx = R.scratch("cull.pfx." + std::to_string(g),
+                               {(int64_t)std::max<uint32_t>(nch, 1), 3, cu.S}, DType::I32);
+        Tensor tot = R.scratch("cull.tot_call", {(int64_t)R.B.chunks.size(), 4}, DType::I32);
+        if (nch)
+            R.run("cull_lod", nch,
+                  {R.stat("cull.mvp"), R.stat("centers_h"), R.stat("radii"), R.stat("cull.chunks"),
+                   R.stat("cull.eyem"), R.stat("cull.bounds"), R.stat("cull.slot_cnt"), pfx, tot, R.dummy()},
+                  lod_push(cu, nch, R.B.truthy("no_lod"), (uint32_t)call.chunk_begin));
+        cu.group_pfx[calls[g]] = {pfx, call.chunk_begin};
+    }
+}
+
 static const std::vector<std::pair<std::string, std::string>> kTabs[3] = {
     {{"tri_mat_o", "LOD_MAT"}, {"tri_mat2_o", "LOD_MAT2"}, {"tri_has2_o", "LOD_HAS2"},
      {"tri_params_o", "LOD_PARAMS"}, {"tri_norm_o", "LOD_NORM"}, {"tri_mid_o", "LOD_MATID"},
@@ -266,14 +294,134 @@ static void ranges_runs(Bundle& B, const ChunkRec& c, std::vector<int32_t> runs[
     }
 }
 
+static void ensure_lod_fam(Renderer& R) {
+    auto& B = R.B;
+    if (B.has_static("MAT_FAM") && !R.has_stat("LOD_FAM")) {
+        const NpyArray& mi = B.stat("LOD_MATID");
+        const NpyArray& mf = B.stat("MAT_FAM");
+        std::vector<int32_t> lf = gather_i32(mf.as<int32_t>(), mf.numel(), mi.as<int32_t>(), mi.numel());
+        R.stat_host("LOD_FAM", {(int64_t)lf.size()}, DType::I32, lf.data(), lf.size() * 4);
+    }
+}
+
+static Tensor gather_tab(Renderer& R, const std::string& key, const std::string& lod, const Tensor& idb,
+                         int64_t n) {
+    Tensor src = R.stat(lod);
+    int64_t C = src.shape.size() > 1 ? src.dim(1) : 1;
+    std::vector<int64_t> sh = {n};
+    if (src.shape.size() > 1) sh.push_back(C);
+    Tensor dst = R.scratch("geo." + key, sh, src.dt);
+    R.run("face_gather", groups(uint64_t(n) * C), {src.as(DType::U32, {src.dim(0), C}), idb,
+          dst.as(DType::U32, {n, C})}, Push().u(n).u(C));
+    return dst;
+}
+
+static void set_world_attrs(Renderer& R, St& st) {
+    auto& B = R.B;
+    Tensor vph = R.stat("VS_VPOS_H");
+    int64_t N = vph.dim(0);
+    Tensor clip = R.scratch("geo.clip", {st.B, N, 4});
+    R.run("world_clip", groups(uint64_t(st.B) * N), {vph, st.need("mvp", "lod_select"), clip},
+          Push().u(N).u(st.B));
+    st.t["clip"] = clip;
+    bool uvstage = json_truthy(B.g("UVSTAGE_ON"));
+    st.t["uv_attr"] = R.stat(uvstage ? "UV_ATTR_ALL" : "uvs");
+    st.t["uv2_attr"] = R.stat("uvs2");
+    st.t["vc_attr"] = R.stat("vcolor");
+    Tensor vp = R.stat("VPAINT");
+    st.t["vpaint_attr"] = vp.view({vp.dim(0)});
+    st.t["vpos_attr"] = R.stat("VS_VPOS");
+    st.t["vnrm_used"] = R.stat("VS_VNRM");
+    st.t["vtan_used"] = R.stat("VS_VTAN");
+    st.t["lm_attr_used"] = R.stat("lmattr");
+}
+
+// Multi-frame pass: each layer b is its own torch chunk (st.chunk_ids[b]). Its
+// per-class face list is decided exactly as for that chunk alone (GPU cull of
+// its own call, or the exported ranges) and the B lists are concatenated per
+// class; st.lay[class] holds the B+1 layer offsets the ranged raster and the
+// per-layer kernels use.
+static void lod_select_multi(Renderer& R, St& st) {
+    auto& B = R.B;
+    Cull& cu = cull();
+    int nl = (int)st.chunk_ids.size();
+    if (nl != st.B) throw std::runtime_error("lod_select: multi pass layer count mismatch");
+    std::vector<int64_t> lc[3];                         // per class, per layer counts
+    std::vector<std::vector<int32_t>> runs[3], offs[3];
+    for (int m = 0; m < 3; m++) { lc[m].assign(nl, 0); runs[m].resize(nl); offs[m].resize(nl); }
+    for (int b = 0; b < nl; b++) {
+        int ci = st.chunk_ids[b];
+        const ChunkRec& c = B.chunks.at(ci);
+        int64_t cnt[3] = {0, 0, 0};
+        if (cu.gpu) {
+            const auto& t = cu.tot.at(ci);
+            if (t[3] == 0) throw std::runtime_error("lod_select: empty chunk inside a multi-frame pass");
+            for (int m = 0; m < 3; m++) cnt[m] = t[m];
+        } else {
+            if (c.empty) throw std::runtime_error("lod_select: empty chunk inside a multi-frame pass");
+            std::vector<int32_t> r3[3], o3[3];
+            ranges_runs(B, c, r3, o3, cnt);
+            for (int m = 0; m < 3; m++) { runs[m][b] = r3[m]; offs[m][b] = o3[m]; }
+        }
+        for (int m = 0; m < 3; m++) lc[m][b] = cnt[m];
+    }
+    st.empty_view = false;
+    ensure_lod_fam(R);
+    const char* cls = "okb";
+    for (int k = 0; k < 3; k++) {
+        std::string s(1, cls[k]);
+        std::vector<uint32_t> lay(1, 0);
+        int64_t n = 0;
+        for (int b = 0; b < nl; b++) { n += lc[k][b]; lay.push_back((uint32_t)n); }
+        if (n >= (int64_t(1) << 30))
+            // kernels decode ids with vkr_tid (exact past 2^24); tri indices are int32 x 3
+            throw std::runtime_error("lod_select: >= 2^30 faces in one class of one pass");
+        st.lay[s] = lay;
+        if (!n) {
+            st.t.erase("tri_" + s);
+            for (auto& [key, lod] : kTabs[k]) st.t.erase(key);
+            continue;
+        }
+        Tensor idb = R.scratch("geo.ids_" + s, {n}, DType::I32);
+        for (int b = 0; b < nl; b++) {
+            int64_t nb = lc[k][b];
+            if (!nb) continue;
+            int ci = st.chunk_ids[b];
+            Tensor tmp = R.scratch("geo.ids_layer_" + s, {nb}, DType::I32);
+            if (cu.gpu) {
+                const CallInfo& call = B.calls.at(B.chunks.at(ci).call);
+                auto it = cu.group_pfx.find(B.chunks.at(ci).call);
+                if (it == cu.group_pfx.end())
+                    throw std::runtime_error("lod_select: multi pass chunk of a call without a group cull");
+                int kc = ci - it->second.second;
+                (void)call;
+                R.run("cull_expand", groups(nb), {it->second.first, R.stat("cull.slot_off"), R.stat("cull.rows"), tmp},
+                      Push().u(nb).u(cu.S).u(uint64_t(kc * 3 + k) * cu.S).u(uint64_t(k) * cu.S).u(cu.base[k]));
+            } else {
+                int64_t Rn = (int64_t)offs[k][b].size();
+                Tensor rb = R.upload_vec("geo.runs_" + s, {Rn, 2}, DType::I32, runs[k][b]);
+                Tensor ob = R.upload_vec("geo.offs_" + s, {Rn}, DType::I32, offs[k][b]);
+                R.run("range_ids", groups(nb), {rb, ob, tmp}, Push().u(nb).u(Rn));
+            }
+            R.cl->hold(tmp.buf);
+            R.cl->copy(*tmp.buf, 0, *idb.buf, size_t(lay[b]) * 4, size_t(nb) * 4);
+        }
+        st.t["tri_" + s] = gather_tab(R, "tri_" + s, "LOD_FACES", idb, n);
+        for (auto& [key, lod] : kTabs[k])
+            if (R.has_stat(lod)) st.t[key] = gather_tab(R, key, lod, idb, n);
+    }
+    set_world_attrs(R, st);
+}
+
 static void pass_lod_select(Renderer& R, St& st) {
     auto& B = R.B;
     Cull& cu = cull();
     init(R);
-    if (st.chunk_index < 0) throw std::runtime_error("lod_select: no chunk record");
-    const ChunkRec& c = B.chunks.at(st.chunk_index);
     if (json_truthy(B.g("VS_ON")))
         throw std::runtime_error("REFUSED: vkr_render: the vertex stage (VS_ON) is not ported");
+    if (st.multi) { lod_select_multi(R, st); return; }
+    if (st.chunk_index < 0) throw std::runtime_error("lod_select: no chunk record");
+    const ChunkRec& c = B.chunks.at(st.chunk_index);
     int64_t cnt[3] = {0, 0, 0};
     std::vector<int32_t> runs[3], offs[3];
     if (cu.gpu) {

@@ -8,6 +8,8 @@
 // weapons sorted). The one host decision of gpu_players (any_pm = counts.sum()
 // > 0 after the draws) is made on the device: pm_composite is recorded with
 // any_pm 0 and 1 and pm_select.comp picks (exact selection).
+#include <cstdlib>
+
 #include "renderer.hpp"
 
 #if defined(__FP_FAST_FMAF) || defined(__FMA__)
@@ -119,6 +121,54 @@ static void place(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn, st
     }
 }
 
+// Device placement (pm_place.comp): the bundle's pose stacks are uploaded once
+// (shared by every camera and tick); per draw only the (frame, slot) instance
+// table -- pid, c, s, x, y, z -- goes up. Same float32 expressions, no FMA, as
+// place() above, which stays as the reference (VKR_PM_HOST_PLACE=1).
+static bool host_place() {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("VKR_PM_HOST_PLACE"); v = (e && *e && *e != '0') ? 1 : 0; }
+    return v == 1;
+}
+
+static void place_dev(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn, const std::string& k,
+                      Tensor out[3]) {
+    auto& B = R.B;
+    json meta = B.m["players"]["bundles"][bi];
+    float S = (float)B.m["players"]["S"].get<double>();
+    const char* what[3] = {"pos", "nrm", "tan"};
+    Tensor pose[3];
+    for (int w = 0; w < 3; w++) {
+        const NpyArray& a = B.array(meta["poses"][what[w]]);
+        pose[w] = R.stat_host("pm." + std::to_string(bi) + ".pose_" + what[w], {(int64_t)a.numel()},
+                              DType::F32, a.data, a.nbytes);
+    }
+    const NpyArray& ii = B.sched("pm_inst_i");
+    const NpyArray& iff = B.sched("pm_inst_f");
+    std::vector<float> inst(size_t(Bn) * ns * 6, 0.f);
+    const int32_t none = -1;
+    for (size_t q = 0; q < size_t(Bn) * ns; q++) memcpy(&inst[q * 6], &none, 4);
+    for (int b = 0; b < Bn; b++) {
+        int ib = B.frame_val<int32_t>("pm_inst_begin", f0 + b), ic = B.frame_val<int32_t>("pm_inst_count", f0 + b);
+        for (int r = ib; r < ib + ic; r++) {
+            const int32_t* ri = ii.as<int32_t>() + size_t(r) * 6;
+            if (ri[1] != d) continue;
+            size_t q = size_t(b) * ns + size_t(ri[2]);
+            int32_t pid = ri[3];
+            memcpy(&inst[q * 6], &pid, 4);
+            memcpy(&inst[q * 6 + 1], iff.as<float>() + size_t(r) * 5, 20);
+        }
+    }
+    Tensor ib = R.upload_vec(k + ".inst", {(int64_t)Bn * ns, 6}, DType::F32, inst);
+    uint64_t n = uint64_t(Bn) * ns * nv;
+    const char* key[3] = {".posw", ".nrmw", ".tanw"};
+    for (int w = 0; w < 3; w++) {
+        out[w] = R.scratch(k + key[w], {Bn, (int64_t)ns * nv, 3});
+        R.run("pm_place", groups(n), {pose[w], ib, out[w]},
+              Push().u(n).u(nv).u(ns).u(w == 0 ? 0 : 1).f(S));
+    }
+}
+
 static void pass_playermodels(Renderer& R, St& st) {
     auto& a = R.B;
     if (a.truthy("viewmodel"))
@@ -172,12 +222,19 @@ static void pass_playermodels(Renderer& R, St& st) {
         if (ns == 0) continue;
         MeshDev& m = mesh_for(R, dr.bundle);
         uint32_t V = uint32_t(ns) * m.nv;
-        std::vector<float> pv[3];
-        place(R, d, dr.bundle, ns, m.nv, st.c0, Bn, pv);
         std::string k = "pm.d" + std::to_string(d - call.draw_begin);
-        Tensor pos = R.upload_vec(k + ".posw", {Bn, (int64_t)V, 3}, DType::F32, pv[0]);
-        Tensor nrm = R.upload_vec(k + ".nrmw", {Bn, (int64_t)V, 3}, DType::F32, pv[1]);
-        Tensor tan = R.upload_vec(k + ".tanw", {Bn, (int64_t)V, 3}, DType::F32, pv[2]);
+        Tensor pos, nrm, tan;
+        if (host_place()) {
+            std::vector<float> pv[3];
+            place(R, d, dr.bundle, ns, m.nv, st.c0, Bn, pv);
+            pos = R.upload_vec(k + ".posw", {Bn, (int64_t)V, 3}, DType::F32, pv[0]);
+            nrm = R.upload_vec(k + ".nrmw", {Bn, (int64_t)V, 3}, DType::F32, pv[1]);
+            tan = R.upload_vec(k + ".tanw", {Bn, (int64_t)V, 3}, DType::F32, pv[2]);
+        } else {
+            Tensor o[3];
+            place_dev(R, d, dr.bundle, ns, m.nv, st.c0, Bn, k, o);
+            pos = o[0]; nrm = o[1]; tan = o[2];
+        }
         Tensor tri = mesh_tri(R, dr.bundle, m, ns);
         Tensor cnt = R.zeros(k + ".cnt", {Bn, ns}, DType::U32);
         Tensor clip = R.scratch(k + ".clip", {Bn, (int64_t)V, 4});

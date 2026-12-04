@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 // pm_resolve.comp -- the playermodel pass between raster and shading:
 // world depth test + attribute interpolation + per-pixel material/slot.
 //
@@ -105,7 +106,7 @@ void main() {
     uint p = gl_GlobalInvocationID.x;
     if (p >= pc.npix) return;
     vec4 r = rast[p];
-    int tid = int(r.w);
+    int tid = vkr_tid(r.w);
     float zprev = zin[p];
     bool covered = tid > 0;
     // _frag_depth: z*0.5 + 0.5 as two eager ops, then clamp(0, 1)

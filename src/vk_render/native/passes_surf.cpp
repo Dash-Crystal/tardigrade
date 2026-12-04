@@ -176,6 +176,8 @@ static int axis(const std::string& s) {
     throw std::runtime_error("vkr_render: bad axis value " + s);
 }
 
+static Tensor layer_begins(Renderer& R, St& st, const std::string& cls);
+
 static void pass_surface_pbr(Renderer& R, St& st) {
     const char* who = "surface_pbr";
     auto& a = R.B;
@@ -219,18 +221,22 @@ static void pass_surface_pbr(Renderer& R, St& st) {
     int fs = fam_id(R, "FAM_SIMPLE", "csgo_simple.vfx");
     int f3 = fam_id(R, "FAM_SIMPLE_3LP", "csgo_simple_3layer_parallax.vfx");
     Tensor fp = R.scratch("surf.fam_pix", d3, DType::I32);
-    Tensor red = R.zeros("surf.red", {8}, DType::U32);
+    // multi-frame pass: one set of chunk reductions per layer (red[8*b ..])
+    Tensor red = R.zeros("surf.red", {st.multi ? 8 * (int64_t)Bn : 8}, DType::U32);
     R.run("fam_pix_any", groups(N),
           {st.need("fg_o", who), mid, R.stat("MAT_FAM"), fp, red},
-          Push().u(N).i(a.gi("FAM_UNATTRIBUTED", -1)).i(fs).i(f3).i(M));
+          Push().u(N).i(a.gi("FAM_UNATTRIBUTED", -1)).i(fs).i(f3).i(M).u(uint64_t(H) * W)
+              .u(st.multi ? 1 : 0));
     bool water = a.truthy("water_fancy") && st.has("tri_b");
     if (water) {
         Tensor rb = st.need("rast_b", who);
         int ci = a.ext2_col("wf_wave_iter"), cs = a.ext2_col("wf_ssr_steps"), cr = a.ext2_col("wf_rain_strength");
         if (ci < 0 || cs < 0 || cr < 0) throw std::runtime_error("REFUSED: MAT_EXT2 lacks wf_* columns");
+        Tensor lbb = st.multi ? layer_begins(R, st, "b") : R.dummy();
         R.run("water_counts", groups(rb.numel() / 4),
-              {rb, st.need("tri_mid_b", who), R.stat("MAT_EXT2"), red},
-              Push().u(rb.numel() / 4).u(ncol(R)).u(ci).u(cs).u(cr).u(st.t["tri_b"].dim(0)));
+              {rb, st.need("tri_mid_b", who), R.stat("MAT_EXT2"), red, lbb},
+              Push().u(rb.numel() / 4).u(ncol(R)).u(ci).u(cs).u(cr).u(st.t["tri_b"].dim(0))
+                  .u(uint64_t(H) * W).u(st.multi ? 1 : 0));
     }
     if (water) {
         // rain = max(wf_rain_strength over visible mids) * water_rain must be 0
@@ -288,12 +294,23 @@ static void pass_surface_pbr(Renderer& R, St& st) {
     if (emis) {
         st.t["emis"] = emis;
         R.rec("emis", emis);
-        // device flag: emis exists in torch iff s3lp_any (red[1])
-        Tensor ef = R.scratch("surf.emis_flag", {1}, DType::U32);
-        R.cl->hold(red.buf);
-        R.cl->copy(*red.buf, 4, *ef.buf, 0, 4);
-        st.t["emis_flag"] = ef;
+        // device flag: emis exists in torch iff s3lp_any (red[1]); per layer
+        // (red[8*b + 1]) in a multi-frame pass, selected by frame_select
+        if (st.multi) {
+            st.t["emis_flag"] = red;
+        } else {
+            Tensor ef = R.scratch("surf.emis_flag", {1}, DType::U32);
+            R.cl->hold(red.buf);
+            R.cl->copy(*red.buf, 4, *ef.buf, 0, 4);
+            st.t["emis_flag"] = ef;
+        }
     } else st.t.erase("emis");
+}
+
+// the class's per-layer triangle offsets of a multi-frame pass, on the device
+static Tensor layer_begins(Renderer& R, St& st, const std::string& cls) {
+    const std::vector<uint32_t>& l = st.lay.at(cls);
+    return R.upload_vec("surf.lb_" + cls, {(int64_t)l.size()}, DType::U32, l);
 }
 
 // ------------------------------------------------------------------ blend_families
@@ -341,16 +358,16 @@ void blend_families(Renderer& R, St& st) {
         Tensor weff = R.stat("WEFFECT"), noise = R.stat("_WATER_NOISE");
         int weff_n = (int)weff.dim(0);
         // frame = cat(eye, fwd, tsec) (B,7) -- host rows of this chunk
-        std::vector<float> fr(size_t(Bn) * 7 + 3, 0.f);
+        std::vector<float> fr(size_t(Bn) * 7 + 3 * size_t(st.multi ? Bn : 1), 0.f);
         const HostArr &he = st.h.at("eye"), &hf = st.h.at("fwd"), &ht = st.h.at("tsec");
         for (int b = 0; b < Bn; b++) {
             for (int k = 0; k < 3; k++) { fr[b * 7 + k] = he.f32()[b * 3 + k]; fr[b * 7 + 3 + k] = hf.f32()[b * 3 + k]; }
             fr[b * 7 + 6] = ht.f32()[b];
         }
-        Tensor frame = R.upload_vec("surf.water_frame", {Bn * 7 + 3}, DType::F32, fr);
+        Tensor frame = R.upload_vec("surf.water_frame", {(int64_t)fr.size()}, DType::F32, fr);
         // n_iter / ssr_n / inv_ssr_n: water_counts.comp maxima (dispatched in
         // surface_pbr) finished on the device into frame[B*7 + 0..2]
-        R.run("water_counts_fin", 1, {st.need("water_red", who), frame}, Push().u(Bn));
+        R.run("water_counts_fin", 1, {st.need("water_red", who), frame}, Push().u(Bn).u(st.multi ? 1 : 0));
         auto P = a.gv("proj");
         if (P.size() != 16) throw std::runtime_error("vkr_render: water needs globals.proj (4,4)");
         double sx = (float)((double)(float)P[0] * 0.5), sy = (float)((double)(float)P[5] * 0.5);
@@ -358,12 +375,14 @@ void blend_families(Renderer& R, St& st) {
         Tensor cx = R.scratch("surf.water_cx", {Bn, H, W});
         std::vector<Tensor> bufs = {rast_b, f_mid, f_norm, R.stat("MAT_FAM"), R.stat("MAT_EXT2"),
                                     cols_buf(R, "water", water_cols()), slots, famtex(R), weff, noise,
-                                    wp, vcb, st.t["alb"], scene_z, frame, cx, alb_b};
+                                    wp, vcb, st.t["alb"], scene_z, frame, cx, alb_b,
+                                    st.multi ? layer_begins(R, st, "b") : R.dummy()};
         auto sd = v3(R, "sun_dir"), scol = v3(R, "SUN_COLOR"), sky = v3(R, "SKY_TOP");
         for (uint32_t pid : {0u, 1u}) {
             Push p;
             p.u(N).i(H).i(W).i(ncol(R)).i(tf_edge(R)).i(weff_n)
-                .i(fam_id(R, "FAM_WATER_FANCY", "csgo_water_fancy.vfx")).i(0).i(0).u(pid | 2u)
+                .i(fam_id(R, "FAM_WATER_FANCY", "csgo_water_fancy.vfx")).i(0).i(0)
+                .u(pid | 2u | (st.multi ? 4u : 0u))
                 .f(1.0f / (float)W).f(1.0f / (float)H).f(0.0).f(sc).f(bi).f(sx).f(sy)
                 .f(sd[0]).f(sd[1]).f(sd[2]).f(scol[0]).f(scol[1]).f(scol[2]).f(sky[0]).f(sky[1]).f(sky[2]);
             R.run("water_fancy_shade", groups(N), bufs, p);
@@ -410,6 +429,10 @@ static void pass_sfam(Renderer& R, St& st) {
                          (cb(c, "alpha_test") ? 256 : 0) |
                          ((cb(c, "decal") && R.has_stat("T_DECAL")) ? 512 : 0) |
                          (cb(c, "self_illum") ? 1024 : 0);
+        // multi-frame pass (vkr_render --cams-per-pass): each layer is its own
+        // torch chunk, so the scroll time is that frame's tsec (flag 2048)
+        bool per_frame_t = st.multi && st.has("tsec");
+        if (per_frame_t) flags |= 2048;
         // torch's `_sft` = float(tsec[c0]): one float per chunk, its first frame
         float sft = 0.f;
         if (st.h.count("tsec")) sft = st.h.at("tsec").f32()[0];
@@ -427,7 +450,8 @@ static void pass_sfam(Renderer& R, St& st) {
                             "T_DECAL", "T_SF_VLSELFILLUM"}),
                famtex(R), alb_src, st.need("nmap", who), wpos, eye, st.need("n_geo", who),
                st.need("tan4", who), st.need("vc_o", who), ind ? ind : d, dro ? dro : d, ss ? ss : d,
-               st.need("nrm", who), st.need("view", who), fogcb(R), alb, unlit},
+               st.need("nrm", who), st.need("view", who), fogcb(R), alb, unlit,
+               per_frame_t ? st.need("tsec", who) : d},
               p);
     }
     st.t["alb"] = alb;
