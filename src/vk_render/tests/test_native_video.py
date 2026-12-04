@@ -9,7 +9,7 @@
     (`--png-dir`, i.e. the exact raw frames) at >= MIN_PSNR dB.
 
 Env: VKR_VIDEO_BIN / VKR_NATIVE_BIN (default build/bin/vkr_video, vkr_render),
-VKR_NATIVE_BUNDLE (default ~/tardigrade-render/bundles/inferno_p0_ego_prodw4),
+VKR_NATIVE_BUNDLE (default ~/tardigrade-render/bundles/inferno_p0_ego_prodw5),
 VKR_DEVICE. Skips without the binaries, ffmpeg, an encode-capable device or the bundle.
 
     VKR_DEVICE=1 python -m pytest -q -s src/vk_render/tests/test_native_video.py
@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 VBIN = os.environ.get("VKR_VIDEO_BIN", os.path.join(ROOT, "build", "bin", "vkr_video"))
 RBIN = os.environ.get("VKR_NATIVE_BIN", os.path.join(ROOT, "build", "bin", "vkr_render"))
 BUNDLE = os.path.expanduser(os.environ.get(
-    "VKR_NATIVE_BUNDLE", "~/tardigrade-render/bundles/inferno_p0_ego_prodw4"))
+    "VKR_NATIVE_BUNDLE", "~/tardigrade-render/bundles/inferno_p0_ego_prodw5"))
 DEVICE = os.environ.get("VKR_DEVICE", "0")
 MIN_PSNR = 40.0     # measured 46+ dB at the default CQP 18/20 (BUILD.md)
 

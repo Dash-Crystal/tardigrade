@@ -8,7 +8,7 @@ player placement (pm_place.comp) must give the same placed vertices as the
 host reference (VKR_PM_HOST_PLACE=1), compared through the pm_posw_* AOVs.
 
 Env: VKR_NATIVE_BIN (default build/bin/vkr_render), VKR_BATCH_BUNDLES (comma
-list; default the prodw4 single-agent bundle and the 2-agent sess2_ego session
+list; default the prodw5 single-agent bundle and the 2-agent sess2_ego session
 bundle under ~/tardigrade-render/bundles), VKR_DEVICE. Skips when the binary,
 a bundle or a Vulkan device is absent.
 
@@ -26,7 +26,7 @@ BIN = os.environ.get("VKR_NATIVE_BIN", os.path.join(ROOT, "build", "bin", "vkr_r
 DEVICE = os.environ.get("VKR_DEVICE", "0")
 BUNDLES = [os.path.expanduser(b) for b in os.environ.get(
     "VKR_BATCH_BUNDLES",
-    "~/tardigrade-render/bundles/inferno_p0_ego_prodw4,~/tardigrade-render/bundles/sess2_ego").split(",")]
+    "~/tardigrade-render/bundles/inferno_p0_ego_prodw5,~/tardigrade-render/bundles/sess2_ego").split(",")]
 BUNDLES = [b for b in BUNDLES if os.path.exists(os.path.join(b, "manifest.json"))]
 
 pytestmark = pytest.mark.skipif(not (os.path.exists(BIN) and BUNDLES),

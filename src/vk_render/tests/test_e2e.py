@@ -12,7 +12,7 @@ through `tools/e2e_run.sh`, then checks:
   * test_gate_vs_live_torch: every frame passes parity.frame_gate against
     the torch frame of the same run.
   * test_gate_vs_reference_dump: the Vulkan PNGs pass the gate against the
-    reference dump's PNGs (`aov/inferno_p0_ego_prod4/png`, rendered by torch
+    reference dump's PNGs (`aov/inferno_p0_ego_prod5/png`, rendered by torch
     on the other GPU), an independent reference.
 
   * test_surf_fam_window: the surf_fam camera (tests/data/surf_fam.camera.json,
@@ -49,7 +49,7 @@ sys.path.append(_VKR_DIR)
 import parity  # noqa: E402
 
 R = os.path.expanduser(os.environ.get("VKR_RENDER_ROOT", "~/tardigrade-render"))
-DUMP = os.path.join(R, "aov", "inferno_p0_ego_prod4")   # torch PNGs after FIXES.md (incl. #6)
+DUMP = os.path.join(R, "aov", "inferno_p0_ego_prod5")   # torch PNGs after FIXES.md (incl. #6)
 OUT = os.environ.get("VKR_E2E_OUT", os.path.join(ROOT, "out", "test_e2e"))
 NFRAMES = 2
 
