@@ -490,9 +490,14 @@ parser.add_argument("--pre-exposure", type=str, default="1.0",
                          "radiance 2.18-2.43 (median 2.26) at exposure 1, "
                          "uniform over sun-lit and baked-only pixels, i.e. one "
                          "global scale outside the map's 0.8-1.1 auto-"
-                         "exposure band whose source is not identified "
-                         "(FIXES.md #8). Fitted numbers are not defaults. 1 or "
-                         "3 comma-separated values")
+                         "exposure band. The engine's controller clamps "
+                         "its exposure to that band for ANY scene (read out "
+                         "of libscenesystem.so, FIXES.md #10), so this "
+                         "factor is NOT an exposure: it stands in for an "
+                         "unidentified scene-radiance difference upstream "
+                         "of the post chain (FIXES.md #8, #10). Fitted "
+                         "numbers are not defaults. 1 or 3 comma-separated "
+                         "values")
 parser.add_argument("--post-cc", default=None,
                     help="path to the vpost's 32^3 colour-correction volume "
                          "(cc_lut.npy). Applied in sRGB space, trilinear, "

@@ -97,6 +97,48 @@ AE_SPEED_UP = 1.0
 AE_SPEED_DOWN = 1.0
 AE_FADE_TIME = 1.5
 
+# -- CTonemapSystem, READ OUT of libscenesystem.so (CS2 build 2000880) -----
+# Ghidra addresses (image base 0x100000; subtract it for ELF vaddrs).
+# Constructor FUN_004957d0, effective-parameter resolve FUN_004955b0,
+# per-frame update FUN_004958e0 (vtable slot 0 is FUN_00495e40, which
+# re-resolves the parameters then runs the same update); measured-luminance
+# setter = vtable slot 8 at 0x00495330 (`xchg %eax, 0x4c(%rdi)`).
+#
+# target   = AE_KEY / L                     (FUN_004958e0: DAT_00293510)
+# smoothed = sum(w_i * target_{t-i}) / sum(w), the last 10 targets
+# E_band   = clamp(smoothed, min, max)      (min/max resolved below)
+# E        = E_band * scale (if scale > 0)  (object +0x90, default 1.0)
+# then adapted in log2 space toward E at the up/down rates, and blended
+# through a fade; the result is the per-view g_flToneMapScalarLinear that
+# post_process_vulkan_50_ps reads as _4459._m0 (per-view CB offset 288).
+AE_KEY = 0.18000000715255737            # float32 of 0.18, DAT_00293510
+AE_HISTORY_WEIGHTS = (1.0, 0.8, 0.6, 0.4, 0.2, 0.0, 0.2, 0.4, 0.6, 0.8)
+# ^ DAT_0028fdb0.. / DAT_00291640.. / DAT_00292740, in ring order; see FIXES #10
+# Engine defaults used when neither a mat_tonemap_force_* convar nor the
+# post_processing_volume sets a value (constructor, DAT_0028fbf0 /
+# DAT_002925e0). gameinfo.gi may override the two band defaults through
+# Engine2/RenderingPipeline Tonemapping_DefaultAutoExposureMin/Max; CS2's
+# gameinfo.gi does not.
+AE_DEFAULT_MIN = 0.25
+AE_DEFAULT_MAX = 8.0
+# Resolution order for the band (FUN_004955b0): force convar if >= 0, else
+# the volume's value if >= 0, else the default; max = max(min, max). With
+# mat_tonemap_uncap_exposure the band is (0, 100). On de_inferno the volume
+# sets 0.8 / 1.1, so E is in [0.8, 1.1] for ANY measured luminance.
+# The mat_tonemap_force_percent_target / _percent_bright_pixels /
+# _average_lum_min / _rate / _log_lum_min / _log_lum_max /
+# _accelerate_exposure_down convars are registered but have NO readers in
+# this build (legacy). How L is reduced from the 256-bin log2 histogram
+# (histogram_cs_vulkan_50_cs) is NOT recovered: its caller reaches the
+# setter through a virtual call from libclient.so.
+
+# -- display gamma: post_process_vulkan_50_ps's last step ------------------
+# rgb = pow(rgb, _5618._m3 * 0.454545...); _5618._m3 is r_fullscreen_gamma,
+# registered in librendersystem*.so with default 0x400ccccd = 2.2, so the
+# step is the identity unless the user moved the brightness setting. The
+# GT capture manifest records no gamma, i.e. the default.
+DISPLAY_GAMMA_DEFAULT = 2.200000047683716
+
 # -- sRGB transfer function, THE SHADER'S LITERALS, NOT THE IDEAL VALUES ---
 # These are transcribed from cs2_post_process_ps.glsl:71-99 exactly as they
 # appear, because they are float32 constants and the textbook values are
@@ -182,22 +224,22 @@ def exposure_gain(avg_luminance, key: float,
                   lo: float = AE_MIN, hi: float = AE_MAX):
     """The entity's exposure, clamped to its own band.
 
-    `key` is the controller's target luminance. It is NOT read out of the
-    engine — see EXPOSURE_KEY_UNREAD — so it is a required argument with no
-    default: a caller must state the number it is using, and it lands in
-    the render-identity stamp instead of hiding in a signature."""
+    `key` is the controller's target luminance; the engine's is AE_KEY
+    (0.18). It stays a required argument because the engine's L (how it
+    reduces its histogram) is unread -- see EXPOSURE_KEY_UNREAD -- so a key
+    paired with our own mean-luminance L is not the engine's computation."""
     return clip(key / maximum(avg_luminance, 1e-5), lo, hi)
 
 
 EXPOSURE_KEY_UNREAD = (
-    "post_processing_volume's exposure TARGET luminance has not been read "
-    "out of CS2; only the band (min 0.8, max 1.1), the speeds (1.0/1.0) and "
-    "the fade time (1.5) are decoded from the map. `key` is therefore an "
-    "explicit caller argument with no default. Route to read it: the "
-    "engine's exposure controller state, or r_ exposure convars on the CS2 "
-    "install. Measured consequence of the band alone: the clamp saturates "
-    "on all 48 frames of the scored corpus, so the term is pinned rather "
-    "than free -- report the saturation fraction, do not assume it is 1.0.")
+    "The controller's key IS read now: AE_KEY = 0.18 (CTonemapSystem, "
+    "libscenesystem.so FUN_004958e0, DAT_00293510). What is still unread is "
+    "how the engine reduces the 256-bin log2 luminance histogram to the L "
+    "it divides by (the setter is vtable slot 8, called from libclient.so "
+    "through a virtual call). Whatever L is, E is clamped to the volume's "
+    "band, [0.8, 1.1] on de_inferno -- so no in-band exposure can be the "
+    "0.4425 the GT corpus fits (FIXES.md #10): that gap is in the scene "
+    "radiance, not in the exposure.")
 
 
 def adapt_exposure(prev, target, dt: float,
