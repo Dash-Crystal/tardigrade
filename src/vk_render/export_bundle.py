@@ -276,6 +276,35 @@ def _const_strs(v):
     return None
 
 
+def pass_inserts():
+    """{entry: after} for registry entries the pass modules ADD at register()
+    time (module-level `INSERT_AFTER = {...}` literals, read statically)."""
+    out = {}
+    for m in PASS_MODULES:
+        p = module_path(m)
+        if not os.path.exists(p):
+            continue
+        for node in ast.parse(open(p).read()).body:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "INSERT_AFTER"):
+                out.update(ast.literal_eval(node.value))
+    return out
+
+
+def pipeline_order(names):
+    """VK_PASSES order as it is AFTER every module's register(): `names` (the
+    stage's declared registry) with pass_inserts() applied the way
+    passes_surf.insert_entries does."""
+    order = list(names)
+    for name, after in pass_inserts().items():
+        if name in order:
+            continue
+        order.insert(order.index(after) + 1 if after in order
+                     else len(order), name)
+    return order
+
+
 def all_pass_reads():
     """{module: {"ns": [...], "args": [...], "passes": [...]}} for the pass
     modules present in this checkout."""

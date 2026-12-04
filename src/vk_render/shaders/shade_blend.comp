@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 #extension GL_EXT_shader_8bit_storage : require
 // shade_blend.comp -- BLEND class: `_shade_blend` + its single-layer
 // composite.  Run shade_albedo.comp on the blend raster FIRST (it ports the
@@ -66,7 +67,7 @@ void main() {
     if (p >= pc.npix) return;
     vec4 r = rast[p];
     bool fg_b = r.w > 0.0;
-    int i = max(int(r.w) - 1, 0);
+    int i = max(vkr_tid(r.w) - 1, 0);
     vec4 ab = alb_b[p];
     vec3 rgb_b = ab.rgb;
     float zb = r.z;

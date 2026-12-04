@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common/tid.glsl"
 #extension GL_EXT_shader_8bit_storage : require
 // opaque_init.comp -- the per-pixel state the OPAQUE class hands to the
 // rest of render_window (glue for the "albedo" pass, passes_geom.py).
@@ -54,7 +56,7 @@ void main() {
     if (p >= pc.npix) return;
     vec4 r = rast[p];
     bool cov = r.w > 0.0;
-    int i = max(int(r.w) - 1, 0);
+    int i = max(vkr_tid(r.w) - 1, 0);
     fg[p] = uint8_t(cov ? 1u : 0u);
     own_o[p] = uint8_t(cov ? 1u : 0u);
     depth[p] = cov ? r.z : 1e9;

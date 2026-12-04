@@ -65,25 +65,20 @@ ms/frame (playermodels' vertex placement 0.31 of it) and there is no mid-batch
 host sync (the Python passes' per-frame host decisions run on the device, see
 CONTRACT.md).
 
-Parity (AOPROXY_SET patched to torch's, see the bundle note below):
-- vs the Python-driven Vulkan passes (`VKR_CHECK_SAVE` of `--vk-check` runs of the
-  same windows, `tools/native_vs_pyvk.py`): `inferno_p0_ego_prod` 8 frames, **83/83
-  AOVs bit-identical** (rast_*, alb, nrm, fam_pix, dirocc, baked, csm, gt_rgb,
-  composed, hdr, post_encode_u8, pre_blur_u8 incl. both player teams,
-  post_blur_u8, ...); `surf_fam` 4 frames (water, vertexlit, black_unlit, lmg):
-  81/83 identical, the 2 others are pre/post_blur_u8 because that bundle was
-  exported without `--playermodels` while the check run drew players
-  (post_encode_u8 identical).
-- vs torch (`aov/inferno_p0_ego_prod`): rast_o/k/b, dirocc bit-exact;
-  post_blur_u8 PSNR 100-102 dB (3-20 px of 1 code per pair of frames); alb /
-  composed differ only by torch's float64 weather (RIPPLE) residual.
-
-Bundle note: the v1 exporter's `globals.AOPROXY_SET` differs from the set torch's
-render uses (bundles inferno_p0_ego_prod and surf_fam: torch's dumps hold the sphere
-at (1.0096, -0.0474, 5.6697) r² 0.86 in both windows; the bundles hold other
-centres) -- with the bundle as written dirocc differs on ~50 % of pixels (max 0.02),
-frame gate still PASS. And the manifest `passes` list lacks `sfam` (vkr_render
-inserts it after `weather`, as passes_surf.register does).
+Parity (vk-phase6, POST renderer fixes 7899ea9; bundles re-exported by the fixed
+exporter: AOPROXY_SET as torch has it, `sfam` in the pass list; no manifest patching):
+- vs the Python-driven Vulkan passes (fresh `--vk-check` runs with `VKR_CHECK_SAVE`,
+  `tools/native_vs_pyvk.py`): **83/83 AOVs bit-identical** on `inferno_p0_ego_prod`
+  (8 frames, players) and on `surf_fam` (4 frames: water, vertexlit, black_unlit, lmg).
+- vs torch, same runs: rast_o, alb, dirocc_occ_rt, dirocc, composed, post_encode_u8
+  **bit-exact** (the RIPPLE float32 fix removed the old float64 residual);
+  pre_blur_u8 / post_blur_u8 differ on 32-40 of 12.4M values by 1 code (player pixels);
+  surf_fam: every compared AOV bit-exact.
+- WITH weapons vs `aov/inferno_p0_<v>_prodw2` (`tools/native_prodw_check.py`, weapon
+  mask = union of `pm_keep_w_*`): **32/32 frames pass**, PSNR 97.3-110.0 dB, 0 px >
+  4/255; weapon pixels ego 3,046 (100 %), gow 27,072 (99.985 %), sm64 44,846
+  (99.993 %), ac 19,701 (99.990 %), max |d| 1.
+- Pre-fix numbers (against `_prodw`) are in REFERENCE_DUMPS.md for history.
 
 ### Shaders
 CMake globs every top-level `shaders/*.comp|*.vert|*.frag` plus `core/shaders/*.comp`
@@ -266,3 +261,45 @@ turned `x/0` into NaN where CUDA's `div.rn` gives ±inf. On one zero-area blend 
 now returns the plain quotient when the corrected one is NaN but the quotient is not.
 Every validation suite is unchanged: test_core 23, val_geom 9, val_light 4, val_surf 6,
 val_players 21, parity_tools 12, e2e 4, all passing.
+
+## vkr_render `--cams-per-pass N` (multi-camera passes) and device player placement
+
+`vkr_render BUNDLE --cams-per-pass N` renders N one-frame chunks -- from any
+session agents; a group is the same call rank of every agent, i.e. the same
+tick range seen by every camera -- as ONE pass: per-layer face lists
+concatenated (GPU cull per call, `cull_calls`, or the exported ranges), one
+ranged cudaraster raster (`CmdList::rasterize_ranged`: one draw per layer,
+`raster_clip` ranged mode), every kernel dispatched once over N frames, then the
+batch-post passes (playermodels, b3 blur) per call as before. Needs a
+`--lod-per-frame` bundle; refuses `--aov-dump` (use N = 1).
+Per-chunk torch semantics stay per layer: sky gemm order from the original chunk
+size, vertexlit scroll time per frame (flag 2048), s3lp `emis` existence per
+frame (`fam_pix_any` per-frame + `frame_select.comp`), water loop counts and the
+uncovered-pixel fallback face per layer. Triangle ids are decoded with
+`common/tid.glsl` (`vkr_tid`: equals `int(w)` up to 2^24, exact beyond), so a pass
+may exceed 2^24 faces (bound 2^30).
+Player vertices are placed on the device (`pm_place.comp`) from pose stacks
+uploaded once per bundle; `VKR_PM_HOST_PLACE=1` keeps the host reference.
+
+Exactness (`tests/test_native_batch.py`, `tools/batch_invariance.sh`): N = 2, 4,
+8, 16 byte-identical to N = 1 on `inferno_p0_ego_prodw4` (1 agent) and
+`sess2_ego` (2 agents, layers of both agents mixed in one 16-layer pass,
+47 M faces); GPU cull verified (`VKR_CULL_VERIFY=1`: 0 mismatches); device
+placement bit-identical to host (`pm_posw_*`, 4.2 M values).
+
+Throughput (`tools/batch_bench.sh`, ws-2 GPU 0 with an idle co-tenant holding
+12.5 GB; video off; 10-agent ego session of replay 0, 600 frames x 3 repeats;
+bundle `sess10s_ego` is BENCHMARK-ONLY, see its BENCHMARK_ONLY.txt):
+
+| N | fps | GPU ms/frame | host record ms/frame | VRAM MiB |
+|---|---|---|---|---|
+| 1 | 418.7 | 1.949 | 0.372 | 6358 |
+| 2 | 449.0 | 1.819 | 0.176 | 7218 |
+| 5 | 447.0 | 1.883 | 0.112 | 9674 |
+| 10 | 434.4 | 1.960 | 0.088 | 13394 |
+| 20 | 20.5 | 47.6 | 0.077 | 19621 (+12.5 GB co-tenant: paging) |
+
+The gain is small (+7%): the per-frame GPU work is per-face/per-pixel work
+(face_gather ~0.4 ms, world_clip ~0.19 ms, raster ~0.3 ms, probe ~0.2 ms per
+frame) that batching does not shrink; one command buffer per call already kept
+launch overhead low. VRAM grows ~0.8 GB per layer. N = 2..5 is the sweet spot.

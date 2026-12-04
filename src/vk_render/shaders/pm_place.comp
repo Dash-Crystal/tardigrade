@@ -1,0 +1,52 @@
+#version 460
+// pm_place.comp -- player vertex placement on the device (vkr_render, trick #2):
+//   placed = pose + instance, exactly export_bundle.player_vertices
+//   (29_part.py:455-483 in float32 WITHOUT FMA; the C++ reference it replaces
+//   is native/passes_players.cpp place(), compiled with -ffp-contract=off):
+//     r0 = a2*s + a0*c;  r2 = a2*c - a0*s
+//     pos = ((r0+y)*S, (a1+z)*S, (r2+x)*S);  nrm/tan = (r0, a1, r2)
+//   empty slots (pid < 0) = 0.
+// The pose stacks of a bundle are uploaded ONCE (shared by every camera and
+// every tick); per draw only the (frame, slot) instance table is uploaded, so
+// the per-camera host cost is O(instances), not O(vertices).
+//
+// Buffers (set 0, std430):
+//   b0 pose  float32 (P, nv, 3)  (pos | nrm | tan stack of the bundle)
+//   b1 inst  float32 (Bn*ns, 6)  pid (as float bits, int), c, s, x, y, z
+//   b2 out   float32 (Bn, ns*nv, 3)
+// Push: n = Bn*ns*nv, nv, ns, mode (0 = pos, 1 = nrm/tan), S.
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer Pose { float pose[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Inst { float inst[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { float outv[]; };
+layout(push_constant) uniform PC { uint n; uint nv; uint ns; uint mode; float S; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint v = i % pc.nv;
+    uint bs = i / pc.nv;                       // b * ns + slot
+    uint o = 3u * i;
+    int pid = floatBitsToInt(inst[6u * bs]);
+    if (pid < 0) { outv[o] = 0.0; outv[o + 1u] = 0.0; outv[o + 2u] = 0.0; return; }
+    float c = inst[6u * bs + 1u], s = inst[6u * bs + 2u];
+    float x = inst[6u * bs + 3u], y = inst[6u * bs + 4u], z = inst[6u * bs + 5u];
+    uint src = (uint(pid) * pc.nv + v) * 3u;
+    float a0 = pose[src], a1 = pose[src + 1u], a2 = pose[src + 2u];
+    precise float p0 = a2 * s;
+    precise float p1 = a0 * c;
+    precise float r0 = p0 + p1;
+    precise float q0 = a2 * c;
+    precise float q1 = a0 * s;
+    precise float r2 = q0 - q1;
+    if (pc.mode == 0u) {
+        precise float t0 = r0 + y;
+        precise float t1 = a1 + z;
+        precise float t2 = r2 + x;
+        precise float o0 = t0 * pc.S;
+        precise float o1 = t1 * pc.S;
+        precise float o2 = t2 * pc.S;
+        outv[o] = o0; outv[o + 1u] = o1; outv[o + 2u] = o2;
+    } else {
+        outv[o] = r0; outv[o + 1u] = a1; outv[o + 2u] = r2;
+    }
+}

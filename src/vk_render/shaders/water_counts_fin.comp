@@ -17,7 +17,9 @@ layout(local_size_x = 1) in;
 layout(std430, set = 0, binding = 0) buffer Red { uint red[]; };
 layout(std430, set = 0, binding = 1) buffer Frame { float frame[]; };
 
-layout(push_constant) uniform PC { uint B; } pc;
+// per_frame = 1: layer b's counts (red[8*b + 2..4]) -> frame[B*7 + 3*b + 0..2],
+// rain flag -> red[8*b + 5]; otherwise the single chunk set at frame[B*7 + 0..2].
+layout(push_constant) uniform PC { uint B; uint per_frame; } pc;
 
 float dec(uint u) {
     uint b = (u & 0x80000000u) != 0u ? (u & 0x7FFFFFFFu) : ~u;
@@ -25,11 +27,15 @@ float dec(uint u) {
 }
 
 void main() {
-    int n_iter = max(1, min(int(max(dec(red[2]), 1.0)), 16));
-    int ssr_n = max(1, min(int(max(dec(red[3]), 1.0)), 64));
-    uint t = pc.B * 7u;
-    frame[t] = intBitsToFloat(n_iter);
-    frame[t + 1u] = intBitsToFloat(ssr_n);
-    frame[t + 2u] = div_rn(1.0, float(ssr_n));
-    red[5] = dec(red[4]) > 0.0 ? 1u : 0u;
+    uint nl = pc.per_frame != 0u ? pc.B : 1u;
+    for (uint b = 0u; b < nl; b++) {
+        uint r = 8u * b;
+        int n_iter = max(1, min(int(max(dec(red[r + 2u]), 1.0)), 16));
+        int ssr_n = max(1, min(int(max(dec(red[r + 3u]), 1.0)), 64));
+        uint t = pc.B * 7u + 3u * b;
+        frame[t] = intBitsToFloat(n_iter);
+        frame[t + 1u] = intBitsToFloat(ssr_n);
+        frame[t + 2u] = div_rn(1.0, float(ssr_n));
+        red[r + 5u] = dec(red[r + 4u]) > 0.0 ? 1u : 0u;
+    }
 }

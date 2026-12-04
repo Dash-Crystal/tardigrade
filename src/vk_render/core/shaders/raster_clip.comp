@@ -19,8 +19,12 @@ layout(std430, binding = 0) readonly buffer Pos { vec4 pos[]; };
 layout(std430, binding = 1) readonly buffer Tri { int tri[]; };
 layout(std430, binding = 2) buffer Args { uint args[]; };   // vertexCount, instanceCount, first, first, overflow
 layout(std430, binding = 3) writeonly buffer Sub { uint sub[]; };
+// ranged mode (pc.ranged = 1): one triangle list concatenated over layers,
+// layer b owning triangles [lb[b], lb[b+1]); gid runs over all T triangles
+layout(std430, binding = 4) readonly buffer LB { uint lb[]; };
 layout(push_constant) uniform PC {
     uint B, V, T, W, H, cap;
+    uint ranged;
 } pc;
 
 float bary[18];
@@ -68,9 +72,18 @@ vec4 lerp_vtx(vec4 ov0, vec4 od1, vec4 od2, int i) {
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
-    if (gid >= pc.B * pc.T) return;
-    uint b = gid / pc.T;
-    uint t = gid - b * pc.T;
+    uint b, t;
+    if (pc.ranged != 0u) {
+        if (gid >= pc.T) return;
+        t = gid;
+        uint lo = 0u, hi = pc.B;           // last b with lb[b] <= t
+        while (hi - lo > 1u) { uint m = (lo + hi) >> 1; if (lb[m] <= t) lo = m; else hi = m; }
+        b = lo;
+    } else {
+        if (gid >= pc.B * pc.T) return;
+        b = gid / pc.T;
+        t = gid - b * pc.T;
+    }
     int i0 = tri[t * 3u + 0u], i1 = tri[t * 3u + 1u], i2 = tri[t * 3u + 2u];
     if (uint(i0) >= pc.V || uint(i1) >= pc.V || uint(i2) >= pc.V) return;
     uint base = b * pc.V;

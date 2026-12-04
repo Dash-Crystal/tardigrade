@@ -849,7 +849,8 @@ uint64_t Context::raster_overflow() {
 // one kept alive by `ts` (it may still be referenced by commands recorded earlier).
 void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri,
                                uint32_t B, uint32_t V, uint32_t T, uint32_t H, uint32_t W,
-                               Buffer& out, const std::string& label) {
+                               Buffer& out, const std::string& label,
+                               const std::vector<uint32_t>* layers) {
     // nvdiffrast splits viewports above CR_MAXVIEWPORT_SIZE into tiles with their own
     // viewport adjust; only the single-tile case (xs = 1, xo = 0) is reproduced.
     if (W > 8192 || H > 8192)
@@ -865,7 +866,8 @@ void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buff
         cr_keys_px_ = npix;
     }
     // Sub-triangle capacity (<= 7 per clipped triangle); sized for the call, bounded.
-    uint64_t want = std::min<uint64_t>(std::max<uint64_t>(uint64_t(B) * T, 65536), 4u << 20);
+    uint64_t work = layers ? uint64_t(T) : uint64_t(B) * T;    // triangle-layer pairs
+    uint64_t want = std::min<uint64_t>(std::max<uint64_t>(work, 65536), 4u << 20);
     if (!cr_sub_ || cr_sub_cap_ < want) {
         if (cr_sub_) ts.keep(cr_sub_);
         cr_sub_ = create_buffer(size_t(want) * 48);
@@ -873,6 +875,16 @@ void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buff
     }
     auto keys = cr_keys_, args = cr_args_, sub = cr_sub_;
     ts.keep(keys); ts.keep(args); ts.keep(sub);
+    // layer table (ranged mode); the args buffer stands in for it otherwise
+    std::shared_ptr<Buffer> lbuf = args;
+    if (layers) {
+        if (layers->size() != size_t(B) + 1 || layers->back() != T)
+            throw std::runtime_error("vkr: rasterize_ranged: layers must be B+1 offsets ending at T");
+        lbuf = create_buffer(layers->size() * 4);
+        ts.keep(lbuf);
+        barrier_all(c);
+        vkCmdUpdateBuffer(c, lbuf->buf, 0, layers->size() * 4, layers->data());
+    }
 
     barrier_all(c);
     uint32_t q = ts.ts_begin(c);
@@ -898,12 +910,12 @@ void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buff
     };
 
     // clip pass: frustum-crossing triangles -> snapped sub-triangles with their own planes
-    auto [cpl, cpipe] = compute_pipeline(*clip_, 4);
-    uint64_t BT = uint64_t(B) * T;
+    auto [cpl, cpipe] = compute_pipeline(*clip_, 5);
+    uint64_t BT = work;
     if (BT > 0) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
-        push_set(VK_PIPELINE_BIND_POINT_COMPUTE, cpl, {&pos, &tri, args.get(), sub.get()});
-        struct { uint32_t B, V, T, W, H, cap; } pcc{B, V, T, W, H, cr_sub_cap_};
+        push_set(VK_PIPELINE_BIND_POINT_COMPUTE, cpl, {&pos, &tri, args.get(), sub.get(), lbuf.get()});
+        struct { uint32_t B, V, T, W, H, cap, ranged; } pcc{B, V, T, W, H, cr_sub_cap_, layers ? 1u : 0u};
         uint8_t pcb[kPushBytes] = {};
         std::memcpy(pcb, &pcc, sizeof pcc);
         vkCmdPushConstants(c, cpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcc, pcb);
@@ -925,7 +937,16 @@ void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buff
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, cr_pipe_);
         push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {&pos, &tri, keys.get(), sub.get()});
         vkCmdPushConstants(c, cr_layout_, st_vf, 0, sizeof pc, &pc);
-        vkCmdDraw(c, T * 3, B, 0, 0);
+        if (layers) {
+            // one draw per layer: gl_VertexIndex = 3*(global triangle) (firstVertex),
+            // gl_InstanceIndex = layer (firstInstance)
+            for (uint32_t b = 0; b < B; b++) {
+                uint32_t t0 = (*layers)[b], n = (*layers)[b + 1] - t0;
+                if (n) vkCmdDraw(c, n * 3, 1, t0 * 3, b);
+            }
+        } else {
+            vkCmdDraw(c, T * 3, B, 0, 0);
+        }
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, cr_sub_pipe_);
         push_set(VK_PIPELINE_BIND_POINT_GRAPHICS, cr_layout_, {&pos, &tri, keys.get(), sub.get()});
         vkCmdPushConstants(c, cr_layout_, st_vf, 0, sizeof pc, &pc);
@@ -935,6 +956,19 @@ void Context::record_raster_cr(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buff
     ts.ts_end(c, q, label.empty() ? std::string("raster") : label);
 
     record_resolve(c, ts, *keys, pos, tri, out, B, V, T, H, W, 1u);
+}
+
+void Context::record_raster_ranged(VkCommandBuffer& c, TsSink& ts, Buffer& pos, Buffer& tri,
+                                   const std::vector<uint32_t>& layers, uint32_t V, uint32_t H,
+                                   uint32_t W, Buffer& out, const std::string& label) {
+    if (layers.size() < 2) throw std::runtime_error("vkr: rasterize_ranged needs >= 1 layer");
+    uint32_t B = uint32_t(layers.size() - 1), T = layers.back();
+    if (pos.nbytes < size_t(B) * V * 16) throw std::runtime_error("vkr: pos buffer too small");
+    if (tri.nbytes < size_t(T) * 12) throw std::runtime_error("vkr: tri buffer too small");
+    if (out.nbytes < size_t(B) * H * W * 16) throw std::runtime_error("vkr: raster out buffer too small");
+    for (uint32_t b = 0; b < B; b++)
+        if (layers[b + 1] < layers[b]) throw std::runtime_error("vkr: rasterize_ranged: layers not sorted");
+    record_raster_cr(c, ts, pos, tri, B, V, T, H, W, out, label, &layers);
 }
 
 void Context::destroy_targets() {
@@ -1180,6 +1214,13 @@ void CmdList::rasterize(Buffer& pos, Buffer& tri, uint32_t B, uint32_t V, uint32
     if (!recording_) throw std::runtime_error("vkr: CmdList::rasterize outside begin/submit");
     ctx_.prepare_raster(snap);
     ctx_.record_raster(cb_, *this, pos, tri, B, V, T, H, W, out, snap, "raster");
+}
+
+void CmdList::rasterize_ranged(Buffer& pos, Buffer& tri, const std::vector<uint32_t>& layers,
+                               uint32_t V, uint32_t H, uint32_t W, Buffer& out) {
+    if (!recording_) throw std::runtime_error("vkr: CmdList::rasterize_ranged outside begin/submit");
+    ctx_.prepare_raster(1);
+    ctx_.record_raster_ranged(cb_, *this, pos, tri, layers, V, H, W, out, "raster");
 }
 
 void CmdList::copy(Buffer& src, size_t so, Buffer& dst, size_t dof, size_t n) {
