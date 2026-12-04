@@ -26,7 +26,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 import passes_frame as pf  # noqa: E402
 
 _DEF = ",".join(os.path.expanduser(f"~/tardigrade-render/bundles/{b}") for b in (
-    "inferno_p0_ego_prodw4", "surf_fam", "dust2_tower", "geom_check",
+    "inferno_p0_ego_prodw5", "surf_fam", "dust2_tower", "geom_check",
     "p0_ego_full"))
 BUNDLES = [b for b in os.environ.get("VKR_CULL_BUNDLES", _DEF).split(",")
            if os.path.isdir(b)]

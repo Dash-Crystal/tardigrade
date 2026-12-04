@@ -14,7 +14,13 @@ def tone_mode(ns):
     powf). 2: the engine post chain through an exact per-channel table over
     every float16 the HDR store can hold. The table is exact only because
     every step of that chain is per element; bloom, auto-exposure and the
-    colour-correction LUT are not, and are refused."""
+    colour-correction LUT are not, and are refused.
+
+    ns is None when a pass is driven standalone (the validation tests feed
+    dumped torch inputs without a renderer namespace): no post flags exist
+    then, which is the production default, the legacy path."""
+    if ns is None:
+        return 0
     a = ns["args"]
     if (a.tonemap == "off" and not a.bloom and ns.get("CC_LUT") is None
             and a.srgb_encode != "true"):

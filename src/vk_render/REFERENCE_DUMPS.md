@@ -311,3 +311,28 @@ lod/culling EQUAL in 4/4 batches each.
 Deleted 2026-12-03 (superseded by `_prodw4`, ~118 GB): `aov/inferno_p0_{ac,ego,gow,sm64}_prodw2/`
 (15/14/15/15 GB), `aov/inferno_p0_{ac,ego,gow,sm64}_prodw3/` (15/14/15/15 GB),
 `aov/inferno_p0_ego_prod3/` (4.1 MB), and the link dirs `aov/players2_*`, `aov/players3_*`.
+
+## After FIXES.md #9 (engine-derived material colour deployed): `_prodw5`
+
+`ws-2:content/worlds/de_inferno.pt` is now the colour-content pack (217 materials graded,
+176 tint-mask pages; was `de_inferno.ecc.pt`); the previous pack is kept as
+`de_inferno.pre_ecc.pt`. ws-1 holds no Inferno content, so nothing changed there.
+
+| dump | what | made by |
+|---|---|---|
+| `aov/inferno_p0_<v>_prodw5/` (v = ego, gow, sm64, ac) | 8 frames (ticks 530–546), full `--content-root`, weapons; 14–15 GB each; `post_blur_u8` == PNGs 8/8 | `src/vk_render/tools/prodw_dump.sh <v> prodw5` |
+| `aov/players5_<v>/` | links to `chunk0003` + `globals.npz` of `_prodw5` for `test_val_players.py` | — |
+| `aov/inferno_p0_ego_prod5/png/` | 8 torch PNGs for `test_e2e.py` (argv in its `argv.txt`, = `tools/e2e_run.sh` argv without `--backend vulkan`) | — |
+| `bundles/inferno_p0_ego_prodw5/` | scene bundle (4.5 GB) for `test_native.py` / `test_native_video.py` / `test_native_batch.py` | prodw argv + `--export-bundle` |
+
+Parity on `_prodw5` (`--vk-check`, full `--content-root`): ego/gow/sm64/ac 8/8 each, min PSNR
+102.3 / 98.3 / 99.3 / 97.5 dB; surf_fam 4/4 (PSNR ∞); lod/culling EQUAL in every batch.
+vkr_render vs Python Vulkan (1 batch each of ego and surf_fam, colour-content bundles
+`wt-ccontent/out/nat2`): final frames (`post_encode_u8`, `pre_blur_u8`, `post_blur_u8`)
+byte-identical; 73/83 AOVs identical — the 10 others (albedo through `encoded`, ~0.1 % of
+pixels, ≤ 1.5e-4) are torch-setup nondeterminism (`MAT_UVSCALE` float atomics): two runs of
+the same Python path differ the same way (albedo on 3,746 px, max 1.35e-4; torch's own frame
+on 6 px by 1).
+
+Deleted 2026-12-03 with user approval (superseded): `aov/inferno_p0_{ac,ego,gow,sm64}_prodw4/`
+(15/14/15/15 GB), `aov/inferno_p0_ego_prod4/` (4 MB), link dirs `aov/players4_*`.
