@@ -303,3 +303,79 @@ The gain is small (+7%): the per-frame GPU work is per-face/per-pixel work
 (face_gather ~0.4 ms, world_clip ~0.19 ms, raster ~0.3 ms, probe ~0.2 ms per
 frame) that batching does not shrink; one command buffer per call already kept
 launch overhead low. VRAM grows ~0.8 GB per layer. N = 2..5 is the sweet spot.
+
+## Vulkan Video encode (`--encoder vk-h264`, core/video_encode.*)
+
+No raw-frame GPU->host copy: the batch's final frames get a per-slot device copy
+(scratch buffers are shared between slots), then at harvest one compute submission
+paints the session HUD (`hud_paint.comp`) and converts RGB -> NV12 (`rgb_to_nv12.comp`:
+BT.601 limited range like ffmpeg's rgb24->yuv420p, 2x2 box chroma, rows past 540
+replicate, SPS crops 544->540) straight into NV12 encode-source images (storage plane
+views), and a binary semaphore chains it to `vkCmdEncodeVideoKHR` on the VIDEO_ENCODE
+queue. Only the compressed bitstream returns to the host (feedback query: offset,
+bytes), piped to `ffmpeg -f h264 -c copy`. H.264 High, CABAC + 8x8, IP-only, 2-image DPB
+ping-pong, IDR every 250 (SPS/PPS before each IDR), VUI BT.601/TV range, timing. One
+encode session per output (agent); a stream is closed right after its agent's last
+frame. `vkr_video probe|bench` exercises it standalone; `tools/video_quality.py`
+scores encoders; `tests/test_native_video.py`.
+
+```bash
+build/bin/vkr_render BUNDLE --device 1 --encoder vk-h264 [--vk-qp 12,14] [--vk-ql 4] \
+    [--vk-rc cqp|vbr|default] [--vk-bitrate BPS] --out out.mp4   # or --out-dir for sessions
+build/bin/vkr_video probe --device 1
+build/bin/vkr_video bench --device 1 --png-dir PNGS --sessions 40 --max-open 12 --batch 8
+```
+
+**Driver (ws-2, RTX 5090, NVIDIA 610.57; probe):** queue family 4 = 2 x
+TRANSFER|VIDEO_ENCODE (enc-h264, enc-h265, enc-av1); H.264 High/Main: coded 160x64..
+4096x4096, granularity 16x16, 17 DPB slots / 16 refs, bitstream align 256/256, rate
+control DISABLED(CQP)/CBR/VBR (1 layer, max 120 Mb/s), 5 quality levels (all prefer VBR,
+gop/idr 250, B 0/0/1/3/3), QP 0..51, NV12 src/dpb (create MUTABLE|EXTENDED_USAGE; usage
+0xd407, no STORAGE bit -- storage works through R8/R8G8 plane views). H.265 Main: coded
+up to 8192x8192, granularity 32x32, 7 quality levels. **12 concurrent encode sessions
+per GPU** (the 13th `vkCreateVideoSessionKHR` returns VK_ERROR_TOO_MANY_OBJECTS).
+
+Driver quirks found: encode-feedback query results come back as 32-bit values even with
+VK_QUERY_RESULT_64_BIT (the "64-bit offset" read as `bytes << 32`), and they may lag the
+fence by a moment, so the reader uses 32-bit + WAIT. Muxer pipes must be O_CLOEXEC or a
+later muxer child keeps an earlier pipe open and `close()` never sees EOF.
+
+**Quality** (ws-2 GPU 1; 444-frame render of p0_ego ticks 0..888 = the exact raw frames
+via `--png-dir`; RGB PSNR/SSIM of the decoded mp4 vs those frames, ffmpeg filters):
+
+| encoder | RGB PSNR | SSIM | kb/s |
+|---|---|---|---|
+| conversion ceiling: libx264 qp0 (swscale 4:2:0) / vk qp0 (rgb_to_nv12) | 42.18 / 42.22 | | |
+| libx264 preset fast crf18 (production) | 41.01 | 0.9855 | 613 |
+| ffmpeg h264_nvenc p5 vbr cq19 | 41.09 | 0.9849 | 1100 |
+| ffmpeg h264_nvenc p7 tune hq cq19 | 41.48 | 0.9870 | 1104 |
+| vk-h264 CQP 18/20, ql 4 | 39.92 | 0.9774 | 674 |
+| vk-h264 CQP 14/16, ql 4 | 41.13 | 0.9839 | 1249 |
+| **vk-h264 CQP 12/14, ql 4 (default)** | **41.33** | **0.9858** | **1508** |
+| vk-h264 CQP 12/14, ql 2 / ql 0 | 41.29 / 41.24 | 0.9854 / 0.9850 | 1500 / 1517 |
+| vk-h264 CQP 12/12, ql 4 | 41.62 | 0.9874 | 1817 |
+| vk-h264 VBR 3 Mb/s | 41.54 | 0.9871 | 1882 |
+
+The default is the cheapest point that is >= libx264 crf18 on BOTH metrics; it costs
+~2.5x the bitrate (NVENC vs x264 efficiency), 1.5 Mb/s. HUD (3-agent session, GPU-painted
+1-px lines): mean |d| on HUD pixels 21 vs 26-29 for libx264 crf18 of the identical
+host-painted frames (4:2:0 chroma on thin lines in both).
+
+**Throughput** (ws-2 GPU 1, real frames resident on the GPU, batch 8, ql 4, CQP 12/14;
+GPU 1 shared with other agents during these runs):
+
+| | total fps | CPU |
+|---|---|---|
+| vk-h264, 1 session | 1232 | 0.14 core |
+| vk-h264, 4 / 10 / 12 sessions | 2456 / 2459 / 2469 | 0.25 core |
+| vk-h264, 40 streams in waves of 10 / of 12 + mp4 mux | 2469 / 2245 (40 valid mp4s) | 0.25 core |
+| vk-h264 ql 0 / ql 2, 1 session | 2742 / 2258 | |
+| ffmpeg libx264 fast crf18 from raw rgb24, 1 / 4 / 10 processes | 1203 / 1972 / 1952 | 9 / 21 / 24 cores |
+| ffmpeg h264_nvenc p5 from raw rgb24, 1 / 4 processes | 250 / 787 | 1 / 4 cores |
+
+Both NVENC engines (2 encode queues) saturate at ~2460 fps of 960x540 at the highest
+quality level; streams round-robin over the queues.
+
+**End to end** (`vkr_render`, 444-frame bundle, batch-2 schedule, video only, `--repeat 3`
+interleaved): vk-h264 125-128 fps, libx264 117-121 fps (one stream is render-bound;
+round 1 of libx264 measured 10.5 fps while another agent held GPU 1 at 28 GB/100%).
