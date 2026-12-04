@@ -3,7 +3,7 @@
     python src/vk_render/tools/native_vs_pyvk.py NATIVE_AOV_DIR VKCHECK_DIR [--torch]
 
 NATIVE_AOV_DIR: `vkr_render BUNDLE --aov-dump DIR` (chunkNNNN.npz per call).
-VKCHECK_DIR: `VKR_CHECK_SAVE=DIR` of a `--backend vulkan --vk-check` run of the
+VKCHECK_DIR: `VKR_CHECK_SAVE=DIR VKR_CHECK_SAVE_ALWAYS=1` of a `--backend vulkan --vk-check` run of the
 same window (vkcheckNNNN.npz holding `got:NAME` = Python-vkr AOVs and
 `ref:NAME` = torch AOVs). Per AOV name present on both sides: number of
 elements that differ and max |d|. `--torch` compares against `ref:` instead.

@@ -38,7 +38,7 @@ build/bin/vkr_render ~/tardigrade-render/bundles/inferno_p0_ego_prod --device 1 
     --out out/prod.mp4 [--png-dir DIR] [--aov-dump DIR] [--repeat K --no-video]
 VKR_DEVICE=1 .venv/bin/python -m pytest -q -s src/vk_render/tests/test_native.py
 # C++ vs the Python-driven Vulkan passes, AOV by AOV (0 differences expected):
-VKR_CHECK_SAVE=$PWD/out/pyvk GPU=1 src/vk_render/tools/e2e_run.sh ego 530 546 out/run --vk-check
+VKR_CHECK_SAVE=$PWD/out/pyvk VKR_CHECK_SAVE_ALWAYS=1 GPU=1 src/vk_render/tools/e2e_run.sh ego 530 546 out/run --vk-check
 build/bin/vkr_render BUNDLE --device 1 --no-video --aov-dump out/native
 .venv/bin/python src/vk_render/tools/native_vs_pyvk.py out/native out/pyvk
 ```
@@ -67,7 +67,7 @@ CONTRACT.md).
 
 Parity (vk-phase6, POST renderer fixes 7899ea9; bundles re-exported by the fixed
 exporter: AOPROXY_SET as torch has it, `sfam` in the pass list; no manifest patching):
-- vs the Python-driven Vulkan passes (fresh `--vk-check` runs with `VKR_CHECK_SAVE`,
+- vs the Python-driven Vulkan passes (fresh `--vk-check` runs with `VKR_CHECK_SAVE` + `VKR_CHECK_SAVE_ALWAYS=1`,
   `tools/native_vs_pyvk.py`): **83/83 AOVs bit-identical** on `inferno_p0_ego_prod`
   (8 frames, players) and on `surf_fam` (4 frames: water, vertexlit, black_unlit, lmg).
 - vs torch, same runs: rast_o, alb, dirocc_occ_rt, dirocc, composed, post_encode_u8

@@ -8,7 +8,7 @@ Runs `build/bin/vkr_render BUNDLE --frames 0:2 --aov-dump TMP` and checks:
     AOVs that do not depend on raster ties / float64 (sky, csm, env_spec,
     wet_f0, wet_scatter, baked_probe_w);
   * against the Python-driven Vulkan passes (VKR_PYVK_CHECK = a
-    VKR_CHECK_SAVE dir of a `--backend vulkan --vk-check` run of the same
+    VKR_CHECK_SAVE dir (with VKR_CHECK_SAVE_ALWAYS=1) of a `--backend vulkan --vk-check` run of the same
     window, optional): EVERY shared AOV bit-identical
     (tools/native_vs_pyvk.py).
 

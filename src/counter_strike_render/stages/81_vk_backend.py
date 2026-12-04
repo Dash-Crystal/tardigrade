@@ -621,15 +621,6 @@ if args.backend == "vulkan":
         if WARMING_UP[0]:
             return got
         got_aov = VK_STATE["last_aov"] or {}
-        _sd = os.environ.get("VKR_CHECK_SAVE")      # debug: keep both sides
-        if _sd:
-            os.makedirs(_sd, exist_ok=True)
-            _keep = [k for k in got_aov if k in ref_aov]
-            np.savez(os.path.join(_sd, f"vkcheck{VK_STATE['batches']:04d}.npz"),
-                     **{f"ref:{k}": ref_aov[k] for k in _keep},
-                     **{f"got:{k}": got_aov[k] for k in _keep},
-                     **{"ref:frame": ref.cpu().numpy(),
-                        "got:frame": got.cpu().numpy()})
         rows, first = [], None
         for k in got_aov:
             if k not in ref_aov:
@@ -672,6 +663,25 @@ if args.backend == "vulkan":
         gate = _vkp.frame_gate(r8, g8)
         print(f"VKCHECK gate: {'PASS' if gate['pass'] else 'FAIL'} {gate}",
               flush=True)
+        # VKR_CHECK_SAVE=DIR keeps both sides of the batch for offline diffing,
+        # but ONLY when this batch failed (frame gate or lod/culling equality):
+        # a full save is ~3 GB per batch and saving every batch filled a disk.
+        # Tools that compare passing runs (native_vs_pyvk.py, test_native.py)
+        # set VKR_CHECK_SAVE_ALWAYS=1. The save is written after the
+        # comparison, so a run that dies mid-batch leaves nothing behind.
+        _sd = os.environ.get("VKR_CHECK_SAVE")
+        _always = os.environ.get("VKR_CHECK_SAVE_ALWAYS") == "1"
+        if _sd and (_always or not gate["pass"] or not geo_ok):
+            os.makedirs(_sd, exist_ok=True)
+            _keep = [k for k in got_aov if k in ref_aov]
+            _f = os.path.join(_sd, f"vkcheck{VK_STATE['batches']:04d}.npz")
+            np.savez(_f + ".tmp.npz",
+                     **{f"ref:{k}": ref_aov[k] for k in _keep},
+                     **{f"got:{k}": got_aov[k] for k in _keep},
+                     **{"ref:frame": r8, "got:frame": g8})
+            os.replace(_f + ".tmp.npz", _f)
+            print(f"VKCHECK saved {_f} "
+                  f"({'always' if _always else 'gate failed'})", flush=True)
         if VK_STATE["first_div"] is None and first is not None:
             VK_STATE["first_div"] = (VK_STATE["batches"], first)
         VK_STATE["batches"] += 1
