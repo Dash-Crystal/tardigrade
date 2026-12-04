@@ -679,3 +679,47 @@ the LUT variant should be part of the display chain once the post variant that r
 
 **Changed.** Nothing in the renderer (production, references and parity unaffected); the
 analysis tools are added under `src/vk_render/tools/gt_units/`.
+
+## 12. Where the ~0.446 scene scale is not: GT capture settings, and how far the binary trace got
+
+**Question.** #10/#11 leave an effective pre-tonemap scene multiplier of ~0.446 that the derived
+exposure band (0.8-1.1), Inferno's vpost and the master post_processing_volume do not produce.
+Either the per-view `g_flToneMapScalarLinear` carries another factor, or the GT capture ran with a
+non-default setting. Read, not fitted:
+
+**The GT capture used default settings (ws-1, read-only).**
+- Launch (`~/gtq/launch.sh`, manifest `cs2_launch_argv`): `-insecure -novid -netconport 29000
+  -condebug -conclearlog -w 1280 -h 720 -windowed -vulkan +sv_cheats 1 +sv_lan 1 +map de_inferno`,
+  headless Xorg `:50`, frames grabbed with ffmpeg x11grab.
+- Convar files actually read by the client (`~/.local/share/GSE Saves/730/local/cfg/`):
+  `cs2_machine_convars.vcfg` has `r_fullscreen_gamma 2.2` (the default) and no exposure, tonemap,
+  brightness or mat_* override; `cs2_user_convars_0_slot0.vcfg` has none either. `cs2_video.txt` is
+  written by `~/gtq/mkcfg.py` with only the eleven shipped video keys (levels from
+  `cfg/video_defaults_N.txt`).
+- `autoexec.cfg` (`~/gtq/cfgbak/autoexec.cfg.orig`) and the capture prelude (manifest) set HUD,
+  viewmodel, bot and round convars only. `gameinfo.gi` has no Tonemapping block, so
+  `Tonemapping_DefaultAutoExposureMin/Max` take the engine defaults (#10).
+- So no capture setting explains 0.446.
+
+**A RenderDoc capture that would have answered it no longer exists.** `w4main/harness/renderdoc/
+out/wallA2_run.json` records `/home/user/rdcap/caps/wallA2_rdc/cs2_2026.08.08_15.59_frame34253.rdc`
+(5,486,104,257 bytes, sha256 266c0391...); `~/rdcap` is gone and no `.rdc` exists on ws-1. Its
+analysis outputs (`out/wallA2_*`) record per-view texture slots, not the post-process constants.
+
+**Binary trace (libscenesystem.so, build 2000880; Ghidra address = objdump address + 0x100000).**
+- The view's constant block is printed by a debug HTML table whose field names are in .rodata
+  (`m_viewConstantBufferData.g_vClipPlane0` at view +0x9c8, `.g_flToneMapScalarLinear` at view
+  +0x9d8, read at objdump 0x2693f5); +0x9d8 is the shader's per-view offset 288, so the block
+  starts at view +0x8b8.
+- The block is filled by a straight copy from view +0x2b8.. to +0x8d8.. (objdump 0x427bb1-0x427d5d,
+  delta 0x620): `g_flToneMapScalarLinear` = view **+0x3b8**.
+- The writer of view +0x3b8 was not identified. The float stores to +0x3b8 found by scanning
+  (0x21cf22, 0x222725) are bounding-box min/max updates in other structs, 0x204b9d is a
+  constructor, and the 0x71c914 family writes a viewport rect at +0x9d8 of a different struct.
+  It is most likely set through the view's virtual interface from libclient (the CTonemapSystem
+  luminance setter is vtable slot 8, #10), which needs the libclient caller found.
+
+**Status.** Nothing in the renderer changed; production, references and parity are unaffected.
+Settling it needs either the remaining libclient trace (find who calls the view setter that writes
++0x3b8 and what it multiplies in) or a fresh RenderDoc capture at one GT pose (RenderDoc 1.40,
+`launch_rdoc.sh`, `drive_capture.py` and `read_capture.py` are still on ws-1; it needs CS2 to run).
