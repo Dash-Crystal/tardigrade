@@ -422,6 +422,152 @@ No data deleted (two scratch AOV files of my own were reduced before the
 no-delete rule; noted). The graft writes new files only; deploying a grafted
 pack replaces `content/worlds/de_inferno.pt` and needs user approval.
 
+## 9. Engine material colour from the game files (colour matrices, tint masks, model tint)
+
+**Task.** Replace #8b's flag-gated approximations with the colour chain the
+transcribed CS2 shaders actually run, built from game data only (build 2000880,
+ws-1 `~/cs2/game`). Nothing below is fitted to the GT.
+
+### 9a. What was missing, and where it lives in the files
+| data | where in the game files | pack before |
+|---|---|---|
+| per-layer colour matrices `g_mTextureColorAdjustN` (tint . CC) and `g_mTextureAdjustN` (CC only) | NOT in the .vmat_c: they are `m_sourceType 6` *expressions* in `csgo_environment(_blend)_vulkan_50_ps.vcs` (`shaders_vulkan_dir.vpk`), `m_variableDescriptionArray[*].m_pCompiledExpression`, evaluated by `libmaterialsystem2.so` | `face_params` all-ones (#8b) |
+| the expression inputs: `g_vTextureColorTintN`, `g_flTextureColorContrast/Saturation/BrightnessN` | .vmat_c `m_vectorParams` / `m_floatParams` | partly (#8b graft, tint only) |
+| `TextureAverageColor(g_tColorN)` (CC pivot) | the compiled colour .vtex_c DATA header `reflectivity` xyz (linear) | absent |
+| tint-mask gate `g_bAdjustBaseColorN = (g_nColorCorrectionModeN == 1)` ("Mask only Tint"), `g_bModelTintN`, mask contrast/brightness | .vmat_c int/float params + vcs expressions | absent |
+| tint MASK | G channel of the compiled `g_tHeightN` (vcs texture processor: TextureTintMask -> dst channel 1; R = height) | placeholder white pages (327/327 AUX_WHITE) |
+| model-tint colour | per-instance `m_vTintColor` (RGBA8 sRGB) -> pack `vcolor` (`ash_to_world.py:844-859`), amount `g_flModelTintAmount` | carried, never applied |
+| material occlusion | colour texel ALPHA (vcs texture processor TextureAmbientOcclusion -> channel 3; glsl :566 `_14713`) | renderer reads `mat_ao_pages` instead |
+| vertex-colour tint `g_vColorTint x mix(1, COLOR_0.rgb, COLOR_0.a)`, gated by `g_nVertexColorModeN` (0 Masked / 1 Unmasked / 2 Disabled) | COLOR_0 vertex stream of the world meshes | **NOT in the pack -- not implemented** (needs a geometry re-extraction) |
+
+Expression bytecode decoded from the vcs (0x1D GETVAR + MurmurHash2(lower name,
+0x31415926), 0x07 FLOAT, 0x06 FUNC id, 0x0D ==, 0x0E !=, 0x00 END); the function
+table (24-byte entries) recovered from libmaterialsystem2.so relocations: 0x19
+float3, 0x28 TextureAverageColor, 0x2e MatrixMultiply, 0x30 MatrixColorCorrect2,
+0x36 MatrixColorTint2. **The matrices are produced by calling CS2's own
+`MatrixColorCorrect2` / `MatrixColorTint2` / `MatrixMultiply` out of
+`libmaterialsystem2.so`** (ctypes, prologue bytes pinned, sha256 recorded in the
+pack as `ecc_src`), so the operator order of brightness/contrast/saturation that
+#8b could not establish is the engine's own. Measured convention: column-vector,
+translation in m[3]/m[7]/m[11]; a grey tint is the identity (luminance-preserving).
+
+Tool: `packtools/fam_analysis/colour_graft.py --game G --map M --pack IN --out OUT
+--libdir DIR [--list-chunks]` -- writes a COPY of the pack with `ecc_*` tables
+(fam, amount, mfull/madj (M,2,16), gate, tm, mtgate, tmask) and the real tint-mask
+pages. REFUSES (never placeholders) on an undecodable texture, a missing chunk,
+an unknown shader expression or a library whose prologue bytes differ.
+de_inferno: 148 env + 69 blend materials, 41 "Mask only Tint" layers, 286 masks
+-> 176 tint-mask pages.
+
+### 9b. Order and colour space (from the shader code, not from scores)
+`csgo_environment_blend_ps.glsl:589-604` (layer 2 :878-885), in LINEAR light
+(the colour texture is sampled as sRGB):
+```
+c1 = gate ? M_adj . c : c                       // g_bAdjustBaseColorN
+m  = clamp((tmC (h.g - 0.5) + 0.5) tmB, 0, 1)   // tint mask, height .g
+c2 = mix(c1, M_full . c, m)                     // M_full on the ORIGINAL c
+c3 = clamp(mix(c2, n min(L/Ln, 3 L max(t)), vColor.w m g_bModelTintN), 0, 1)
+```
+`t` = sRGB->linear (piecewise, `blend_vs_base.glsl:124-198`) of the instance tint,
+`vColor.w = g_flModelTintAmount (1 - min(t))`, `n = normalize(max(t, .001))`,
+L / Ln = Rec.709 luminance (0.2125, 0.7154, 0.0721). csgo_environment
+(`_ps_shaderquality1.glsl:486-577`, S_MATERIAL_REFERENCE 0): `c2 = mix(c, M_cc . c,
+m)` (CC only, no tm contrast/brightness), model tint ungated. Renderer:
+`stages/57_simple3lp.py ecc_layer`; it linearises the sRGB-space texel (x^2.2, the
+renderer's existing decode), applies the above, and re-encodes (x^(1/2.2)) so the
+rest of the pipeline is unchanged. `--material-colour engine` (default) is active
+only when the pack carries the tables; `legacy` = the old path.
+
+### 9c. Measured (48-pose GT preset 3, ODD/EVEN split; colour metrics poses 1-47)
+Grafted pack `ws-2:wt-ccontent/out/de_inferno.ecc.pt`. EVEN = held out.
+
+| run | EVEN PSNR | MAEb | bias | NCCb | dE | dE76 | dEab | dChroma | chroma (GT 13.25) |
+|---|---|---|---|---|---|---|---|---|---|
+| production chain, legacy colour | 16.19 | 34.6 | +33.5 | 0.875 | 15.80 | 15.06 | 5.65 | -3.24 | 10.01 |
+| production chain, **engine colour** | 17.17 | 30.3 | +29.3 | 0.905 | 12.72 | 12.58 | **3.54** | -1.64 | 11.61 |
+| + colour-alpha material AO | 17.35 | 29.5 | +28.4 | 0.905 | 12.42 | 12.29 | 3.58 | -1.68 | 11.57 |
+| real chain E=1.0, legacy | 14.70 | 43.0 | +42.3 | 0.867 | 18.76 | 18.01 | 5.37 | -4.19 | 9.06 |
+| real chain E=0.8, engine | 17.76 | 28.3 | +27.3 | 0.899 | 12.10 | 11.88 | 3.64 | -3.12 | 10.14 |
+| real chain E=1.0, engine | 15.50 | 39.2 | +38.4 | 0.898 | 15.96 | 15.77 | 3.50 | -2.91 | 10.34 |
+| real chain E=1.1, engine | 14.64 | 43.9 | +43.3 | 0.896 | 17.70 | 17.52 | 3.48 | -2.86 | 10.39 |
+| real chain E=0.8, engine + AO | 17.94 | 27.6 | +26.5 | 0.899 | 11.83 | 11.62 | 3.67 | -3.15 | 10.11 |
+| real chain E=1.0, engine + AO | 15.66 | 38.4 | +37.6 | 0.898 | 15.66 | 15.48 | 3.52 | -2.94 | 10.31 |
+| real chain E=1.1, engine + AO | 14.79 | 43.1 | +42.4 | 0.897 | 17.39 | 17.21 | 3.49 | -2.89 | 10.37 |
+
+Real chain = `--tonemap filmic --post-order engine --tm-prescale 2.8 --srgb-encode
+true --post-decode --pre-exposure E` (#10). Hue error (dEab) drops 5.65 -> 3.5 on
+both chains and NCC rises 0.87 -> 0.90; the chroma deficit halves on the
+production chain. Images (ws-2 `wt-ccontent/out/f9/{prod,chain}_sbs.png`, poses 4
+12 22 36): the red facade, orange plaster, green paint and BLUE door (legacy:
+brown wood) now match the GT.
+
+**Brightness (coordinator's ask): NOT closed, and not on the material side.** On
+the real chain the image is still +27 (E 0.8) to +43 (E 1.1) levels too bright on
+held-out poses. Checked, from the files:
+- colour-correction / model-tint factors: now applied exactly; they lower the bias
+  by ~4 levels (42.3 -> 38.4 at E 1.0), not by 2x;
+- material AO: CS2 reads the colour ALPHA (mean 0.81 over Inferno faces) where we
+  read `mat_ao_pages` (mean 0.98, mostly the white sentinel); switching
+  (`--material-ao colour-alpha`, torch-only measurement flag) moves the bias by
+  < 1 level -- AO multiplies only the indirect term;
+- albedo decode x^2.2 vs the sRGB EOTF: differs by < 0.01 linear in the mid-tones,
+  cannot be 2x;
+- sun colour: sRGB EOTF of the light entity colour x brightness 3.0, from the
+  sidecar (`stages/07_part.py:118-145`) -- consistent with the entity;
+- composition (`env :1587-1609`): `(direct + irradiance (1 - E) AO) albedo (1 -
+  metal) + spec`, no 1/pi, lightmap used raw; directional lightmap only
+  redistributes by normal (= L when N = dominant direction), so it is not a
+  uniform factor either.
+The ~1.8-2.5x therefore sits in the lighting magnitudes (lightmap/irradiance
+decode scale or the direct-light units), not in material colour; that is the
+next investigation, and nothing here was fitted to hide it.
+
+### 9d. Vulkan / native port and parity
+`shaders/shade_albedo.comp` carries the same chain behind push `ecc_on`
+(bindings b10 f_mid, b11 instance tint, b12 packed per-material table ECC_TAB
+(76 floats: fam, amount, then per layer mfull[16] madj[16] gate tmC tmB mtgate
+tmask), b13 tint-mask pages), op-for-op with torch (`precise`, `powf_cuda`,
+`div_rn`, `sqrt_rn`, the (x0 + x2) + x1 3-wide sum). The table is packed once in
+`stages/04_part.py` and exported as statics (ECC_TAB / ECC_PAGES / ECC_TM / ECC_K,
+`81_vk_backend.py`), so `passes_geom.py` and `native/passes_geom.cpp` bind the same
+bytes. Packs without the tables: `ecc_on = 0`, output unchanged.
+Parity (ws-2 GPU 0, grafted pack, saves only on gate failure -- none saved):
+- torch vs Python Vulkan, `--vk-check`, ticks 530-546 on ego / gow / sm64 / ac plus
+  surf_fam: **8/8, 8/8, 8/8, 8/8 and 4/4 frames pass the gate**, lod/culling equal in
+  every batch; `alb_shade` (this kernel's output) and `alb_b` are **bit-identical**
+  (0 differences) with the engine path live. The first non-identical AOV is `alb`
+  (max 7.4e-6, mean 3e-11, downstream of shade_albedo in the surface pass); the
+  SAME numbers frame for frame on the ungrafted pack (ego baseline run), so it
+  predates this change.
+- native `vkr_render` vs Python Vulkan (prodw argv with `--content-root` pointing at
+  the grafted pack, bundle exported, PNGs byte-compared): ego 8 frames and surf_fam
+  4 frames, **0 differing values**. (Exporting with the bare `--world` argv of
+  `e2e_run.sh` gives a bundle without `_WATER_NOISE` -- it is created lazily in the
+  warm-up only when water is drawn -- and vkr_render refuses it: pre-existing, export
+  with the prodw argv.)
+
+### 9e. Other maps
+de_dust2 and de_mirage are built on `csgo_lightmappedgeneric` /
+`csgo_vertexlitgeneric` (dust2 172 + 78 of 276 materials, mirage 164 + 153 of
+339), not csgo_environment: the graft grades 1 material on each (identity) and
+changes nothing, correctly -- this chain is not theirs. Their colour data is
+mostly neutral (only roughness brightness/contrast; dust2 8 non-neutral
+`g_vLayer1Tint`, 47 `g_vLayerBorderTint`), but `g_flModelTintAmount` is 1.0 on
+228/229 dust2 materials, so instance model tint is live there. Deriving those two
+shaders' chains from their own .vcs (same tooling) is the follow-up; no GT exists
+for either map, so it could only be checked visually.
+
+### 9f. Deployment / references
+Not deployed. The grafted pack is staged BESIDE production on ws-2 as
+`content/worlds/de_inferno.ecc.pt` (sha256 49e97af8...; `de_inferno.pt` untouched).
+Deploying = `mv de_inferno.pt de_inferno.pre_ecc.pt && mv de_inferno.ecc.pt
+de_inferno.pt` (nothing deleted). Held back because the paired `_prodw5`
+reference dumps cannot be written: 4 x 14-15 GB against 45 GB free would cross the
+30 GB floor, and swapping the pack without them makes every torch-vs-`_prodw4`
+reference check fail. Needs a user decision (free space, e.g. approve retiring
+`_prodw4`, or deploy without references). The production default flag is already
+`--material-colour engine`, so deployment is the pack swap alone.
+
 ## 10. Scene exposure derived from the game files (not fitted)
 
 **Question.** FIXES #8 matched the 48-pose GT with the engine post chain only at a
