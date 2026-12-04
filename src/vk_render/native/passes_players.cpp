@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 
+#include "anim_core.hpp"
 #include "renderer.hpp"
 #include "skip.hpp"
 
@@ -205,6 +206,264 @@ static void place_dev(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn
     }
 }
 
+// ---------------------------------------------------------------------------
+// GPU skinning (players.mode == "gpu-skin"): the bundle carries, per unique
+// (clip, t), the local bones torch sampled; this pass composes them, builds the
+// bone palette / socket transforms (anim_core.hpp, float64, numpy's op order)
+// and poses every vertex on the device (shaders/pm_skin.comp, float64) into a
+// per-draw pose stack whose slot 0 is the bundle's base pose. pm_place.comp
+// then places exactly as it places the CPU pose stacks.
+// ---------------------------------------------------------------------------
+static bool gpu_skin(const Bundle& B) {
+    auto it = B.m["players"].find("mode");
+    return it != B.m["players"].end() && *it == "gpu-skin";
+}
+
+struct SkinDev {
+    bool ready = false, team = true;
+    int nv = 0, K = 1, npal = 0, nparts = 0;
+    Tensor loc, nrm, tan, bone, wgt, dead, base[3];
+    const NpyArray *bind_t = nullptr, *bind_q = nullptr, *maps = nullptr, *root_bind = nullptr;
+    std::vector<int> part_sock;          // index into players.anims.sockets
+    std::vector<double> rmax;            // per palette bone (team) / part (weapon); -1 = unused
+    double maxw = 1.0, dead_r = 0.0;
+};
+
+static std::map<int, SkinDev>& skins() {
+    static std::map<int, SkinDev> m;
+    return m;
+}
+
+static SkinDev& skin_for(Renderer& R, int bi) {
+    SkinDev& d = skins()[bi];
+    if (d.ready) return d;
+    auto& B = R.B;
+    json meta = B.m["players"]["bundles"][bi];
+    json A = meta.at("anim");
+    std::string key = "pm.skin." + std::to_string(bi) + ".";
+    auto up = [&](const std::string& rel, const std::string& k, DType dt) {
+        const NpyArray& a = B.array(rel);
+        return R.stat_host(key + k, a.shape, dt, a.data, a.nbytes);
+    };
+    d.team = meta.at("kind") == "team";
+    d.nv = meta.at("nv");
+    d.loc = up(A["loc"], "loc", DType::F32);
+    d.nrm = up(A["nrm_src"], "nrm", DType::F32);
+    d.tan = up(A["tan_src"], "tan", DType::F32);
+    const char* what[3] = {"pos", "nrm", "tan"};
+    for (int w = 0; w < 3; w++) {
+        const NpyArray& a = B.array(meta["poses"][what[w]]);
+        d.base[w] = R.stat_host(key + "base_" + what[w], {(int64_t)a.numel()}, DType::F32, a.data, a.nbytes);
+    }
+    const NpyArray& L = B.array(A["loc"]);
+    auto vlen = [&](int v) {
+        const float* p = L.as<float>() + size_t(v) * 3;
+        return std::sqrt(double(p[0]) * p[0] + double(p[1]) * p[1] + double(p[2]) * p[2]);
+    };
+    if (d.team) {
+        d.K = A.at("K");
+        d.npal = A.at("npal");
+        d.bone = up(A["index"], "bone", DType::I32);
+        d.wgt = up(A["weight"], "wgt", DType::F32);
+        d.dead = up(A["dead"], "dead", DType::I32);
+        d.bind_t = &B.array(A["bind_t"]);
+        d.bind_q = &B.array(A["bind_q"]);
+        d.maps = &B.array(A["maps"]);
+        // conservative pose bound (the off-frustum cull): a posed vertex is
+        // sum_k w_k (R_k loc + t_k), so |p| <= sum_k |w_k| * max_k (|loc| + |t_k|)
+        const NpyArray& I = B.array(A["index"]);
+        const NpyArray& Wt = B.array(A["weight"]);
+        const NpyArray& Dd = B.array(A["dead"]);
+        d.rmax.assign(d.npal, -1.0);
+        for (int v = 0; v < d.nv; v++) {
+            double r = vlen(v);
+            if (Dd.as<int32_t>()[v]) { d.dead_r = std::max(d.dead_r, r); continue; }
+            double sw = 0;
+            for (int k = 0; k < d.K; k++) {
+                int b = I.as<int32_t>()[size_t(v) * d.K + k];
+                float w = Wt.as<float>()[size_t(v) * d.K + k];
+                sw += std::fabs(double(w));
+                if (b >= 0 && b < d.npal) d.rmax[b] = std::max(d.rmax[b], r);
+            }
+            d.maxw = std::max(d.maxw, sw);
+        }
+    } else {
+        d.bone = up(A["part"], "part", DType::I32);
+        std::vector<float> z(1, 0.f);
+        d.wgt = R.stat_host(key + "wgt0", {1}, DType::F32, z.data(), 4);
+        d.dead = R.stat_host(key + "dead0", {1}, DType::I32, z.data(), 4);
+        d.root_bind = &B.array(A["root_bind"]);
+        d.nparts = (int)d.root_bind->dim(0);
+        d.npal = d.nparts;
+        auto socks = B.m["players"]["anims"]["sockets"];
+        for (auto& sn : A["sockets"]) {
+            int ix = -1;
+            for (size_t j = 0; j < socks.size(); j++) if (socks[j] == sn) ix = (int)j;
+            if (ix < 0) throw std::runtime_error("REFUSED: gpu-skin: weapon socket not in players.anims.sockets");
+            d.part_sock.push_back(ix);
+        }
+        const NpyArray& P = B.array(A["part"]);
+        d.rmax.assign(d.nparts, -1.0);
+        for (int v = 0; v < d.nv; v++) {
+            int p = P.as<int32_t>()[v];
+            if (p >= 0 && p < d.nparts) d.rmax[p] = std::max(d.rmax[p], vlen(v));
+        }
+    }
+    d.ready = true;
+    return d;
+}
+
+struct AnimTabs {
+    const NpyArray *par, *poff, *csock, *aclip, *aoff, *at, *aq;
+};
+static AnimTabs anim_tabs(Bundle& B) {
+    json A = B.m["players"]["anims"];
+    return {&B.array(A["clip_parents"]), &B.array(A["clip_poff"]), &B.array(A["clip_sock"]),
+            &B.array(A["anim_clip"]), &B.array(A["anim_off"]), &B.array(A["anim_t"]), &B.array(A["anim_q"])};
+}
+
+// model-space bones of one anim (compose of the sampled local bones), cached per call
+struct Posed { std::vector<double> mt, mq; int clip = 0; };
+static Posed& posed(Bundle& B, std::map<int, Posed>& cache, int aid) {
+    auto it = cache.find(aid);
+    if (it != cache.end()) return it->second;
+    AnimTabs T = anim_tabs(B);
+    int ci = T.aclip->as<int32_t>()[aid];
+    int p0 = T.poff->as<int32_t>()[ci], p1 = T.poff->as<int32_t>()[ci + 1];
+    std::vector<int32_t> parents(T.par->as<int32_t>() + p0, T.par->as<int32_t>() + p1);
+    int o = T.aoff->as<int32_t>()[aid];
+    Posed& P = cache[aid];
+    P.clip = ci;
+    anim::compose(parents, T.at->as<float>() + size_t(o) * 3, T.aq->as<float>() + size_t(o) * 4, P.mt, P.mq);
+    return P;
+}
+
+// the per-draw pose stack: slot 0 = base, slot u + 1 = anim aids[u]
+static void place_skin(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn, const std::string& k,
+                       std::map<int, Posed>& cache, Tensor out[3]) {
+    auto& B = R.B;
+    SkinDev& sk = skin_for(R, bi);
+    json meta = B.m["players"]["bundles"][bi];
+    float S = (float)B.m["players"]["S"].get<double>();
+    const NpyArray& ii = B.sched("pm_inst_i");
+    const NpyArray& iff = B.sched("pm_inst_f");
+    AnimTabs T = anim_tabs(B);
+    // palette + bound of an anim (host, float64)
+    std::map<int, std::pair<std::vector<double>, float>> prep;
+    auto prepare = [&](int aid) -> std::pair<std::vector<double>, float>& {
+        auto it = prep.find(aid);
+        if (it != prep.end()) return it->second;
+        Posed& P = posed(B, cache, aid);
+        std::vector<double> dst(size_t(sk.npal) * 8, 0.0);
+        double r = 0;
+        if (sk.team) {
+            std::vector<int32_t> map(sk.maps->as<int32_t>() + size_t(P.clip) * sk.npal,
+                                     sk.maps->as<int32_t>() + size_t(P.clip + 1) * sk.npal);
+            std::vector<double> xq(size_t(sk.npal) * 4), xt(size_t(sk.npal) * 3);
+            anim::palette(map, sk.bind_t->as<float>(), sk.bind_q->as<float>(), P.mt, P.mq, xq.data(), xt.data());
+            for (int b = 0; b < sk.npal; b++) {
+                for (int j = 0; j < 4; j++) dst[b * 8 + j] = xq[b * 4 + j];
+                for (int j = 0; j < 3; j++) dst[b * 8 + 4 + j] = xt[b * 3 + j];
+                if (sk.rmax[b] >= 0) {
+                    double tl = std::sqrt(xt[b * 3] * xt[b * 3] + xt[b * 3 + 1] * xt[b * 3 + 1] +
+                                          xt[b * 3 + 2] * xt[b * 3 + 2]);
+                    r = std::max(r, sk.rmax[b] + tl);
+                }
+            }
+            r = std::max(r * sk.maxw, sk.dead_r);
+        } else {
+            for (int p = 0; p < sk.nparts; p++) {
+                int tr = T.csock->as<int32_t>()[size_t(P.clip) * 3 + sk.part_sock[p]];
+                if (tr < 0) throw std::runtime_error("REFUSED: gpu-skin: weapon anim without its socket track");
+                const float* rb = sk.root_bind->as<float>() + size_t(p) * 7;
+                double xq[4], xt[3];
+                anim::socket_xform(&P.mq[size_t(tr) * 4], &P.mt[size_t(tr) * 3], rb, rb + 3, xq, xt);
+                for (int j = 0; j < 4; j++) dst[p * 8 + j] = xq[j];
+                for (int j = 0; j < 3; j++) dst[p * 8 + 4 + j] = xt[j];
+                if (sk.rmax[p] >= 0)
+                    r = std::max(r, sk.rmax[p] + std::sqrt(xt[0] * xt[0] + xt[1] * xt[1] + xt[2] * xt[2]));
+            }
+        }
+        // rounded outward, so the cull stays conservative
+        float rf = (float)(r * (1.0 + 1e-6) + 1e-3);
+        return prep[aid] = {std::move(dst), rf};
+    };
+    std::map<int, int> local;                      // anim id -> stack slot (>= 1)
+    std::vector<int> aids;
+    std::vector<double> pal;                       // (U, npal, 8)
+    std::vector<float> inst(size_t(Bn) * ns * 6, 0.f);
+    const int32_t none = -1;
+    for (size_t q = 0; q < size_t(Bn) * ns; q++) memcpy(&inst[q * 6], &none, 4);
+    for (int b = 0; b < Bn; b++) {
+        int ib = B.frame_val<int32_t>("pm_inst_begin", f0 + b), ic = B.frame_val<int32_t>("pm_inst_count", f0 + b);
+        for (int r = ib; r < ib + ic; r++) {
+            const int32_t* ri = ii.as<int32_t>() + size_t(r) * 6;
+            if (ri[1] != d) continue;
+            size_t q = size_t(b) * ns + size_t(ri[2]);
+            const float* rf = iff.as<float>() + size_t(r) * 5;
+            int32_t sl = 0;
+            if (ri[3] == 0) {
+                // base pose: the team's bind (its posed bound); a weapon's zeros never draw
+                if (sk.team && pm_instance_culled(R, B.array(meta["poses"]["pos"]), 0, nv, S, f0 + b,
+                                                  rf[2], rf[3], rf[4]))
+                    continue;
+            } else {
+                int aid = ri[3] - 1;
+                auto& pr = prepare(aid);
+                if (g_skip_pm_cull && nv > 0) {
+                    float mvp[16], pb[3] = {pr.second, -pr.second, pr.second};
+                    memcpy(mvp, B.frame_row("mvp", f0 + b), 64);
+                    if (instance_outside(mvp, S, rf[2], rf[3], rf[4], pb)) { g_pm_culled++; continue; }
+                }
+                auto it = local.find(aid);
+                if (it == local.end()) {
+                    // an anim whose every instance is culled is never skinned
+                    sl = (int)aids.size() + 1;
+                    local[aid] = sl;
+                    aids.push_back(aid);
+                    pal.insert(pal.end(), pr.first.begin(), pr.first.end());
+                } else {
+                    sl = it->second;
+                }
+            }
+            memcpy(&inst[q * 6], &sl, 4);
+            memcpy(&inst[q * 6 + 1], rf, 20);
+        }
+    }
+    int U = (int)aids.size();
+    const char* key[3] = {".stackP", ".stackN", ".stackT"};
+    Tensor stack[3];
+    for (int w = 0; w < 3; w++) {
+        stack[w] = R.scratch(k + key[w], {(int64_t)(U + 1) * nv * 3});
+        R.cl->hold(sk.base[w].buf);
+        R.cl->hold(stack[w].buf);
+        R.cl->copy(*sk.base[w].buf, 0, *stack[w].buf, 0, size_t(nv) * 3 * 4);
+    }
+    if (U > 0) {
+        Tensor tpal = R.upload_vec(k + ".pal", {(int64_t)pal.size() * 2}, DType::U32, pal);
+        R.run("pm_skin", groups(uint64_t(U) * nv),
+              {sk.loc, sk.nrm, sk.tan, sk.bone, sk.wgt, sk.dead, tpal, stack[0], stack[1], stack[2]},
+              Push().u(nv).u(sk.K).u(sk.npal).u(U).u(sk.team ? 0 : 1));
+    }
+    Tensor ib = R.upload_vec(k + ".inst", {(int64_t)Bn * ns, 6}, DType::F32, inst);
+    uint64_t n = uint64_t(Bn) * ns * nv;
+    const char* ok[3] = {".posw", ".nrmw", ".tanw"};
+    for (int w = 0; w < 3; w++) {
+        out[w] = R.scratch(k + ok[w], {Bn, (int64_t)ns * nv, 3});
+        R.run("pm_place", groups(n), {stack[w], ib, out[w]}, Push().u(n).u(nv).u(ns).u(w == 0 ? 0 : 1).f(S));
+    }
+    if (std::getenv("VKR_SKIN_DUMP") && R.checking()) {
+        // verification (tools/skin_check.py): the per-draw stack and the anim id of each slot
+        std::vector<int32_t> ids{-1};
+        ids.insert(ids.end(), aids.begin(), aids.end());
+        std::string tag = "c" + std::to_string(R.chunk_index) + "_d" + std::to_string(d);
+        R.rec("pm_skin_aids_" + tag, R.upload_vec(k + ".aids", {(int64_t)ids.size()}, DType::I32, ids), true);
+        R.rec("pm_skin_P_" + tag, stack[0], true);
+        R.rec("pm_skin_N_" + tag, stack[1], true);
+        R.rec("pm_skin_T_" + tag, stack[2], true);
+    }
+}
+
 static void pass_playermodels(Renderer& R, St& st) {
     auto& a = R.B;
     if (a.truthy("viewmodel"))
@@ -252,6 +511,7 @@ static void pass_playermodels(Renderer& R, St& st) {
     std::vector<Tensor> counts;
     Tensor zcur = zin;
     const CallInfo& call = a.calls.at(st.call);
+    std::map<int, Posed> anim_cache;
     for (int d = call.draw_begin; d < call.draw_begin + call.draw_count; d++) {
         const DrawRec& dr = a.draws.at(d);
         int ns = dr.nslots;
@@ -260,7 +520,14 @@ static void pass_playermodels(Renderer& R, St& st) {
         uint32_t V = uint32_t(ns) * m.nv;
         std::string k = "pm.d" + std::to_string(d - call.draw_begin);
         Tensor pos, nrm, tan;
-        if (host_place()) {
+        if (gpu_skin(a)) {
+            if (host_place())
+                throw std::runtime_error("REFUSED: VKR_PM_HOST_PLACE needs a bundle with CPU pose stacks "
+                                         "(export with --export-pose-stacks)");
+            Tensor o[3];
+            place_skin(R, d, dr.bundle, ns, m.nv, st.c0, Bn, k, anim_cache, o);
+            pos = o[0]; nrm = o[1]; tan = o[2];
+        } else if (host_place()) {
             std::vector<float> pv[3];
             place(R, d, dr.bundle, ns, m.nv, st.c0, Bn, pv);
             pos = R.upload_vec(k + ".posw", {Bn, (int64_t)V, 3}, DType::F32, pv[0]);

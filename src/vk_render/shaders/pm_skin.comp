@@ -1,0 +1,136 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : require
+// pm_skin.comp -- player / weapon vertex posing on the device (vkr_render GPU
+// skinning; replaces the bundle's CPU pose stacks). float64 throughout, every
+// operation `precise` (no contraction), in numpy's evaluation order:
+//
+// mode 0, skin_anim.lbs + pm_pose_arrays (71_muzzle_flash.py:1387):
+//   out = sum_k w_k * (qrot(xq[b_k], loc) + xt[b_k])         k = 0..K-1, from 0
+//   dn  = sum_k w_k * qrot(xq[b_k], nrm);  dt likewise (tan)
+//   dn /= max(|dn|, 1e-12);  dt likewise
+//   dead vertex (sum w <= 1e-6, exporter's mask) keeps loc / nrm / tan
+// mode 1, pm_weapon_geom (29_part.py:155), rigid per part:
+//   P = qrot(xq[part], loc) + xt[part];  N = qrot(xq[part], nrm);  T likewise
+// qrot (skin_anim.qrot): v*(w*w - sum(u*u)) + 2*u*sum(v*u) + 2*w*cross(u, v),
+// sums over 3 elements left to right, cross as numpy (u1*v2 - u2*v1, ...).
+// Output: source axes -> world axes (y, z, x), rounded to float32, written to
+// pose slot u + 1 of the stack (slot 0 = the bundle's base pose, copied by the
+// host), the layout pm_place.comp reads.
+//
+// Buffers (set 0, std430):
+//   b0 loc   float32 (nv, 3)   source axes        b1 nrm  float32 (nv, 3) source axes
+//   b2 tan   float32 (nv, 3)                      b3 bone int32 (nv, K) | part int32 (nv)
+//   b4 wgt   float32 (nv, K)  (mode 0)            b5 dead int32 (nv)    (mode 0)
+//   b6 pal   float64 (U, npal, 8): xq[4], xt[3], pad
+//   b7 outP / b8 outN / b9 outT  float32 (U + 1, nv, 3)
+// Push: nv, K, npal, U, mode.
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer Loc { float loc[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Nrm { float nrm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tan { float tan_[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Bone { int bone[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Wgt { float wgt[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Dead { int dead[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Pal { double pal[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer OutP { float outP[]; };
+layout(std430, set = 0, binding = 8) writeonly buffer OutN { float outN[]; };
+layout(std430, set = 0, binding = 9) writeonly buffer OutT { float outT[]; };
+layout(push_constant) uniform PC { uint nv; uint K; uint npal; uint U; uint mode; } pc;
+
+dvec3 qrot(dvec4 q, dvec3 v) {
+    precise double s0 = q.x * q.x;
+    precise double s1 = q.y * q.y;
+    precise double s2 = q.z * q.z;
+    precise double suu = (s0 + s1) + s2;
+    precise double t0 = v.x * q.x;
+    precise double t1 = v.y * q.y;
+    precise double t2 = v.z * q.z;
+    precise double svu = (t0 + t1) + t2;
+    precise double ww = q.w * q.w;
+    precise double k = ww - suu;
+    precise double a0 = q.y * v.z;
+    precise double b0 = q.z * v.y;
+    precise double c0 = a0 - b0;
+    precise double a1 = q.z * v.x;
+    precise double b1 = q.x * v.z;
+    precise double c1 = a1 - b1;
+    precise double a2 = q.x * v.y;
+    precise double b2 = q.y * v.x;
+    precise double c2 = a2 - b2;
+    precise double w2 = 2.0lf * q.w;
+    precise double ux = 2.0lf * q.x;
+    precise double uy = 2.0lf * q.y;
+    precise double uz = 2.0lf * q.z;
+    precise double A0 = v.x * k;
+    precise double B0 = ux * svu;
+    precise double C0 = w2 * c0;
+    precise double A1 = v.y * k;
+    precise double B1 = uy * svu;
+    precise double C1 = w2 * c1;
+    precise double A2 = v.z * k;
+    precise double B2 = uz * svu;
+    precise double C2 = w2 * c2;
+    precise double o0 = (A0 + B0) + C0;
+    precise double o1 = (A1 + B1) + C1;
+    precise double o2 = (A2 + B2) + C2;
+    return dvec3(o0, o1, o2);
+}
+
+void put(uint o, dvec3 p, dvec3 n, dvec3 t) {
+    // world axes = (src y, src z, src x); float32 round-to-nearest
+    outP[o] = float(p.y); outP[o + 1u] = float(p.z); outP[o + 2u] = float(p.x);
+    outN[o] = float(n.y); outN[o + 1u] = float(n.z); outN[o + 2u] = float(n.x);
+    outT[o] = float(t.y); outT[o + 1u] = float(t.z); outT[o + 2u] = float(t.x);
+}
+
+dvec3 nrmz(dvec3 d) {
+    precise double e0 = d.x * d.x;
+    precise double e1 = d.y * d.y;
+    precise double e2 = d.z * d.z;
+    precise double ss = (e0 + e1) + e2;
+    precise double n = sqrt(ss);
+    precise double m = max(n, 1e-12lf);
+    precise double r0 = d.x / m;
+    precise double r1 = d.y / m;
+    precise double r2 = d.z / m;
+    return dvec3(r0, r1, r2);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.nv * pc.U) return;
+    uint v = i % pc.nv, u = i / pc.nv;
+    uint o = 3u * ((u + 1u) * pc.nv + v);
+    dvec3 L = dvec3(double(loc[3u * v]), double(loc[3u * v + 1u]), double(loc[3u * v + 2u]));
+    dvec3 Nn = dvec3(double(nrm[3u * v]), double(nrm[3u * v + 1u]), double(nrm[3u * v + 2u]));
+    dvec3 Tt = dvec3(double(tan_[3u * v]), double(tan_[3u * v + 1u]), double(tan_[3u * v + 2u]));
+    if (pc.mode == 1u) {
+        uint b = uint(bone[v]);
+        uint pb = (u * pc.npal + b) * 8u;
+        dvec4 q = dvec4(pal[pb], pal[pb + 1u], pal[pb + 2u], pal[pb + 3u]);
+        dvec3 t = dvec3(pal[pb + 4u], pal[pb + 5u], pal[pb + 6u]);
+        dvec3 r = qrot(q, L);
+        precise dvec3 P = r + t;
+        put(o, P, qrot(q, Nn), qrot(q, Tt));
+        return;
+    }
+    if (dead[v] != 0) { put(o, L, Nn, Tt); return; }
+    precise dvec3 out_ = dvec3(0.0lf);
+    precise dvec3 dn = dvec3(0.0lf);
+    precise dvec3 dt = dvec3(0.0lf);
+    for (uint k = 0u; k < pc.K; k++) {
+        uint b = uint(bone[v * pc.K + k]);
+        double w = double(wgt[v * pc.K + k]);
+        uint pb = (u * pc.npal + b) * 8u;
+        dvec4 q = dvec4(pal[pb], pal[pb + 1u], pal[pb + 2u], pal[pb + 3u]);
+        dvec3 t = dvec3(pal[pb + 4u], pal[pb + 5u], pal[pb + 6u]);
+        precise dvec3 r = qrot(q, L) + t;
+        precise dvec3 wr = w * r;
+        out_ = out_ + wr;
+        precise dvec3 wn = w * qrot(q, Nn);
+        dn = dn + wn;
+        precise dvec3 wt = w * qrot(q, Tt);
+        dt = dt + wt;
+    }
+    put(o, out_, nrmz(dn), nrmz(dt));
+}
