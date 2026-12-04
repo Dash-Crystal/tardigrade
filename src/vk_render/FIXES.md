@@ -421,3 +421,60 @@ Vulkan / vkr_render REFUSE --vc-tint / --tint-space (not ported).
 No data deleted (two scratch AOV files of my own were reduced before the
 no-delete rule; noted). The graft writes new files only; deploying a grafted
 pack replaces `content/worlds/de_inferno.pt` and needs user approval.
+
+## 10. Scene exposure derived from the game files (not fitted)
+
+**Question.** FIXES #8 matched the 48-pose GT with the engine post chain only at a
+fitted pre-exposure of 0.4425 (or "no x2.8 at 1.1"). Is that the engine's exposure?
+
+**Read out of CS2 build 2000880 (ws-1 `~/cs2/game`, the GT build):**
+
+- `post_process_vulkan_50_ps` (decompiled, all 936 variants): colour =
+  `pow(sRGB(Hable(min(scene * (_4459._m0 * _4349._m0) * 2.8, _4349._m7)) * _4349._m8),
+  _5618._m3 * 0.4545)`. Every variant has the x2.8; 792 have the exposure multiply +
+  Hable. `_4459` is the per-view constant buffer (set 1, binding 1), `_m0` at byte
+  offset 288 (`g_flToneMapScalarLinear`); the world shaders do not read offset 288
+  (no pre-exposure in the lighting pass; their per-view float at 300 is time).
+- `_4349` is `PostProcessingTonemapParameters_t` (libmaterialsystem2): `_m0` is the
+  exposure-bias term, 2^ExposureBias = 1 for de_inferno_prefab.vpost.
+- `_5618._m3` is `r_fullscreen_gamma`, registered in librendersystem*.so with default
+  `0x400ccccd` = 2.2, so the final pow is the identity at default brightness; the GT
+  manifest records no gamma change.
+- `histogram_cs_vulkan_50_cs`: 256 bins of
+  `clamp((log2(max(dot(rgb, (0.2125, 0.7154, 0.0721)), 0.005)) - m1) * m2, 0, 1)`,
+  16x16 groups, atomics into a buffer. No GPU pass turns it into an exposure.
+- `libscenesystem.so` `CTonemapSystem` (Ghidra, base 0x100000):
+  - update `FUN_004958e0`: `target = 0.18 / L` (DAT_00293510 = 0.18);
+    10-sample ring averaged with weights 1.0 .8 .6 .4 .2 0 .2 .4 .6 .8 (normalised);
+    clamp to [min, max]; times a scale (default 1.0); adapted in log2 space at
+    separate up/down rates; faded; written to the per-view `_m0`.
+  - band resolution `FUN_004955b0`: `mat_tonemap_force_min/max` if >= 0, else the
+    post_processing_volume's min/max if >= 0, else engine defaults 0.25 / 8.0
+    (constructor `FUN_004957d0`; gameinfo.gi may override via
+    Engine2/RenderingPipeline Tonemapping_DefaultAutoExposureMin/Max — CS2's doesn't).
+    `mat_tonemap_uncap_exposure` widens it to (0, 100).
+  - the `mat_tonemap_force_percent_target / percent_bright_pixels / average_lum_min /
+    rate / log_lum_min / log_lum_max / accelerate_exposure_down` convars are
+    registered but have no readers: the Source-1 percentile algorithm is gone.
+  - L is set through vtable slot 8 (`0x00495330`, `xchg %eax, 0x4c(%rdi)`), called
+    from libclient.so via a virtual call. **How L is reduced from the histogram is not
+    recovered** (needs a full libclient analysis).
+- de_inferno's `post_processing_volume` sets only enableexposure, min 0.8, max 1.1,
+  speeds 1.0/1.0, fade 1.5 (full entity dump); every other field takes the defaults.
+
+**Conclusion.** For any scene, the engine's exposure on de_inferno is in **[0.8, 1.1]**
+(the band clamp is unconditional unless `mat_tonemap_uncap_exposure` is set), and the
+post chain after it is fully determined (x2.8, Hable W=4, sRGB, gamma identity). So the
+0.4425 of #8 cannot be an exposure: with E in [0.8, 1.1] the GT still needs our scene
+radiance divided by ~1.8-2.5. **The brightness gap is upstream of the post chain**
+(lighting / material units, e.g. the colour-correction and model-tint factors #8 found,
+which are mostly < 1), and should be closed there, not with an exposure constant.
+
+**What changed.** `post/tonemap.py` records the derived controller (AE_KEY 0.18, the
+history weights, default band 0.25/8.0, band resolution, display gamma 2.2) with
+binary citations; `--pre-exposure` help says the factor is not an exposure. No
+production default or kernel changed (references and parity unaffected).
+
+**Not done.** The per-frame controller (needs the unrecovered L reduction), its
+Vulkan/C++ port, and new GT numbers — there is nothing new to score until the
+radiance gap is found.
