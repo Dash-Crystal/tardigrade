@@ -636,6 +636,30 @@ if data.get("ecc_fam") is not None and args.material_colour == "engine":
     print(f"engine material colour: {int((ECC['ecc_fam'] > 0).sum())} materials "
           f"graded, {ECC['pages'].shape[0]} tint-mask pages "
           f"({data.get('ecc_src', '?')[:160]})", flush=True)
+    # The Vulkan kernel's packed form (shaders/shade_albedo.comp b12/b13),
+    # built ONCE here so the Python passes, the bundle exporter and
+    # vkr_render all bind the same bytes: per material [fam, amount] then per
+    # layer L at 2 + 37 L: mfull[16], madj[16], gate, tmC, tmB, mtgate,
+    # tmask_idx; pages as uint8 padded to a multiple of 4 bytes.
+    _M = ECC["ecc_fam"].shape[0]
+    _tab = torch.zeros(_M, 76)
+    _tab[:, 0] = ECC["ecc_fam"].float().cpu()
+    _tab[:, 1] = ECC["ecc_amount"].float().cpu()
+    for _L in range(2):
+        _b = 2 + 37 * _L
+        _tab[:, _b:_b + 16] = ECC["ecc_mfull"][:, _L].float().cpu()
+        _tab[:, _b + 16:_b + 32] = ECC["ecc_madj"][:, _L].float().cpu()
+        _tab[:, _b + 32] = ECC["ecc_gate"][:, _L].float().cpu()
+        _tab[:, _b + 33] = ECC["ecc_tm"][:, _L, 0].float().cpu()
+        _tab[:, _b + 34] = ECC["ecc_tm"][:, _L, 1].float().cpu()
+        _tab[:, _b + 35] = ECC["ecc_mtgate"][:, _L].float().cpu()
+        _tab[:, _b + 36] = ECC["ecc_tmask"][:, _L].float().cpu()
+    ECC_TAB = _tab
+    ECC_K = int(ECC["pages"].shape[0])
+    ECC_TM = int(ECC["pages"].shape[1]) if ECC_K else 1
+    _pg = ECC["pages"].reshape(-1).cpu()
+    _pad = (-_pg.numel()) % 4 or (4 if _pg.numel() == 0 else 0)
+    ECC_PAGES = torch.cat([_pg, torch.zeros(_pad, dtype=torch.uint8)])
 elif data.get("ecc_fam") is None and args.material_colour == "engine":
     print("engine material colour: pack carries no ecc_* tables "
           "(colour_graft.py); legacy colour path", flush=True)

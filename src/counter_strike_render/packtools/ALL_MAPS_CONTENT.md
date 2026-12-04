@@ -102,3 +102,20 @@ Both need a torch implementation and a Vulkan port before those surfaces are fai
   extra-data block 4 its cubemap texture lacks). Production does not read cube probes.
 - The `de_ancient_night` variant is indistinguishable from `de_ancient` (identical place
   names and overview calibration); replays are assigned to `de_ancient`.
+
+## Engine material colour (`fam_analysis/colour_graft.py`, `src/vk_render/FIXES.md` #9)
+- The world packs built above carry NO per-layer colour matrices, tint masks or model-tint
+  gates. `colour_graft.py --game ~/cs2/game --map M --pack content/worlds/M.pt --out COPY
+  --libdir DIR` (DIR: build 2000880's `libmaterialsystem2.so` + `libtier0.so`) writes a
+  copy with the `ecc_*` tables and the real tint-mask pages (height `.g`). It needs the
+  pak01 chunks holding each material's .vmat_c and its colour/height textures:
+  `--list-chunks` prints them (run it twice: the first pass lists missing vmat chunks, the
+  second the texture chunks); copy only those from ws-1.
+- **Only `csgo_environment` / `csgo_environment_blend` materials are graded** (the chain
+  is derived from those two shaders). de_inferno: 217 graded. de_dust2 and de_mirage:
+  1 each (they use `csgo_lightmappedgeneric` / `csgo_vertexlitgeneric`, whose chains are
+  NOT derived yet; their `g_flModelTintAmount` is 1.0 on 228/229 dust2 materials, so
+  instance model tint matters there). Other maps: run `--list-chunks` + the graft and
+  read the `{'env': .., 'blend': ..}` count it prints.
+- Not in any pack: the world meshes' COLOR_0 vertex stream (csgo_environment's
+  `g_vColorTint x mix(1, COLOR_0.rgb, COLOR_0.a)` term); needs a geometry re-extraction.

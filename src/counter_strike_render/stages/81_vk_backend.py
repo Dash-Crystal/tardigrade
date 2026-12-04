@@ -136,7 +136,9 @@ def _aov_globals():
              "T_SF_VLDETMASK", "T_DETAIL", "T_WWAVES", "T_WFOAM",
              "T_WDEBRIS", "T_WDEBRISN", "T_WEFFECT", "WEFFECT",
              "_WATER_NOISE", "FOG_COLOR", "SKY_TOP", "FAM_SIMPLE",
-             "FAM_SIMPLE_3LP", "SIMPLE_ON", "S3LP_ON", "proj")
+             "FAM_SIMPLE_3LP", "SIMPLE_ON", "S3LP_ON", "proj",
+             # engine material colour (FIXES.md #9; stages/04_part.py)
+             "ECC_TAB", "ECC_PAGES", "ECC_TM", "ECC_K")
     G = globals()
     for n in names:
         v = G.get(n)

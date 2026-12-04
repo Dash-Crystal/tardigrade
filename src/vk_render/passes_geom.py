@@ -301,6 +301,35 @@ def pass_raster(st):
             uv_rast_o=st["uv_o"], uv_k=st["uv_k"], uv_b=st["uv_b"])
 
 
+def _ecc_buffers(st):
+    """(table, pages, TM, npages) device buffers for shade_albedo's engine
+    colour path (FIXES.md #9), from the renderer's packed ECC_TAB /
+    ECC_PAGES (stages/04_part.py; layout in shaders/shade_albedo.comp
+    b12/b13), or None when the pack carries no colour_graft tables."""
+    if "ecc" in _STATE:
+        return _STATE["ecc"]
+    tab = _g(st, "ECC_TAB", None)
+    if tab is None:
+        _STATE["ecc"] = None
+        return None
+    ctx = st["ctx"]
+    pages = _np(_g(st, "ECC_PAGES"), np.uint8)
+    _STATE["ecc"] = (_buf(ctx, tab, np.float32), ctx.buffer(pages.view(np.uint32)),
+                     int(_g(st, "ECC_TM")), int(_g(st, "ECC_K")))
+    return _STATE["ecc"]
+
+
+def _albedo_ecc_args(st, mids, vc, fallback):
+    """Extra shade_albedo bindings + push tail (ecc_on, TM, npages)."""
+    e = _ecc_buffers(st)
+    ctx = st["ctx"]
+    if e is None or vc is None:
+        return [fallback, fallback, fallback, fallback], struct.pack("<Iii", 0, 1, 0)
+    tab, pg, TM, K = e
+    return ([_buf(ctx, mids, np.int32), vc, tab, pg],
+            struct.pack("<Iii", 1, TM, K))
+
+
 def pass_albedo(st):
     """Opaque class: per-pixel attributes, shade_albedo, opaque state."""
     ctx = st["ctx"]
@@ -334,13 +363,14 @@ def pass_albedo(st):
     alb = ctx.empty(dims + (4,), "float32")
     weff = ctx.empty(dims, "float32")
     remap = 1 if _flag(st, "vpaint_remap", 1) else 0
+    ex, ep = _albedo_ecc_args(st, _g(st, "tri_mid_o"), st["vc_o"], rast)
     ctx.kernel("shade_albedo")(groups=_groups(npix), buffers=[
         rast, st["uv_o"], vp,
         _buf(ctx, _g(st, "tri_mat_o"), np.int32),
         _buf(ctx, _g(st, "tri_mat2_o"), np.int32),
         _buf(ctx, _g(st, "tri_has2_o"), np.float32),
-        _buf(ctx, _g(st, "tri_params_o"), np.float32), texb, alb, weff],
-        push=struct.pack("<IiI", npix, T, remap))
+        _buf(ctx, _g(st, "tri_params_o"), np.float32), texb, alb, weff] + ex,
+        push=struct.pack("<IiI", npix, T, remap) + ep)
     st["alb"], st["w_eff"] = alb, weff
     _record(st, uv_o=st["uv_o"], uv2_o=st["uv2_o"], vc_o=st["vc_o"],
             vp_o=st["vp_o"], w_eff=weff, alb_shade=alb)
@@ -416,13 +446,17 @@ def pass_blend_class(st):
     alb_b = ctx.empty(dims + (4,), "float32")
     wb = ctx.empty(dims, "float32")
     remap = 1 if _flag(st, "vpaint_remap", 1) else 0
+    # vcb before shade_albedo: the engine colour path reads the instance
+    # tint (torch interpolates vcb before its shade_albedo call too).
+    st["blend_vcb"] = _interp(ctx, rast, _g(st, "vc_attr"), tri, npix, dims)
+    ex, ep = _albedo_ecc_args(st, mids, st["blend_vcb"], rast)
     ctx.kernel("shade_albedo")(groups=_groups(npix), buffers=[
         rast, st["uv_b"], vp,
         _buf(ctx, _g(st, "tri_mat_b"), np.int32),
         _buf(ctx, _g(st, "tri_mat2_b"), np.int32),
         _buf(ctx, _g(st, "tri_has2_b"), np.float32),
-        _buf(ctx, _g(st, "tri_params_b"), np.float32), texb, alb_b, wb],
-        push=struct.pack("<IiI", npix, T, remap))
+        _buf(ctx, _g(st, "tri_params_b"), np.float32), texb, alb_b, wb] + ex,
+        push=struct.pack("<IiI", npix, T, remap) + ep)
     st["alb_b"] = alb_b
     _record(st, vp_b=vp.view(dims), alb_b=alb_b)
     # 80:1629-1770: effects then water on alb_b, between the blend class's
@@ -437,7 +471,6 @@ def pass_blend_class(st):
     st["f_mid_b"] = mids
     st["f_norm_b"] = _buf(ctx, _g(st, "tri_norm_b"), np.float32)
     st["blend_wpos"] = _interp(ctx, rast, _g(st, "vpos_attr"), tri, npix, dims)
-    st["blend_vcb"] = _interp(ctx, rast, _g(st, "vc_attr"), tri, npix, dims)
     # water's scene = alb / depth / fg after the MASK class, i.e. the
     # current state (shade_blend below is the first to change it again)
     st["alb_mask"], st["depth_mask"], st["fg_mask"] = \

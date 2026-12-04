@@ -854,6 +854,14 @@ parser.add_argument("--material-colour", choices=("engine", "legacy"),
                          "csgo_environment_blend_ps.glsl:589-604), used only "
                          "when the pack carries colour_graft.py's ecc_* "
                          "tables. legacy: the previous path. FIXES.md #9.")
+parser.add_argument("--material-ao", choices=("page", "colour-alpha"),
+                    default="page",
+                    help="material occlusion source for engine-graded "
+                         "materials. page: mat_ao_pages (default; mostly the "
+                         "AUX_WHITE sentinel on de_inferno). colour-alpha: the "
+                         "colour texel's alpha, which is what csgo_environment "
+                         "reads (glsl:566). MEASUREMENT flag, torch only "
+                         "(FIXES.md #9).")
 parser.add_argument("--blend-channel", type=int, default=0,
                     help="SUPERSEDED: which COLOR_0 channel to read when "
                          "--blend-weight is color0. COLOR_0 is NOT the "

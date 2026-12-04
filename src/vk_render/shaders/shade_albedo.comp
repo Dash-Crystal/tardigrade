@@ -65,12 +65,111 @@ layout(std430, set = 0, binding = 6) readonly buffer FParams { float f_params[];
 layout(std430, set = 0, binding = 7) readonly buffer Tex { uint tex[]; };
 layout(std430, set = 0, binding = 8) writeonly buffer Alb { vec4 alb[]; };
 layout(std430, set = 0, binding = 9) writeonly buffer WEff { float w_eff[]; };
+// --- engine material colour (FIXES.md #9; stages/57_simple3lp.py ecc_layer)
+//   b10 f_mid   int32   (F,)        sub_mid[m_cls]
+//   b11 vc      float32 (B,H,W,4)   interpolated instance tint (vc_attr)
+//   b12 ecc     float32 (M, ECC_STRIDE) per material:
+//                [0] fam (0/1/2), [1] amount, then per layer L at 2 + L*37:
+//                mfull[16], madj[16], gate, tmC, tmB, mtgate, tmask_idx
+//   b13 pages   uint8   (K, TM, TM) as uint words (G of g_tHeightN)
+// When pc.ecc == 0 these are dummy bindings and are never read.
+layout(std430, set = 0, binding = 10) readonly buffer FMid { int f_mid[]; };
+layout(std430, set = 0, binding = 11) readonly buffer VC { vec4 vcol[]; };
+layout(std430, set = 0, binding = 12) readonly buffer Ecc { float ecc[]; };
+layout(std430, set = 0, binding = 13) readonly buffer Pages { uint pages[]; };
 
 layout(push_constant) uniform PC {
     uint npix;
     int T;
     uint vpaint_remap;
+    uint ecc_on;
+    int TM;
+    int npages;
 } pc;
+
+const uint ECC_STRIDE = 76u;
+
+float ecc_page_byte(int page, int y, int x) {
+    uint idx = (uint(page) * uint(pc.TM) + uint(y)) * uint(pc.TM) + uint(x);
+    return float((pages[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xffu);
+}
+
+// _ecc_mask: bilinear WRAP, same addressing as sample_textures; idx < 0 ->
+// white (1.0).
+float ecc_mask(int pidx, vec2 uvp) {
+    if (pidx < 0 || pc.npages == 0) return 1.0;
+    BilinWrap b = bilin_wrap_setup(uvp, pc.TM);
+    float c00 = ecc_page_byte(pidx, b.v0, b.u0);
+    float c01 = ecc_page_byte(pidx, b.v0, b.u1);
+    float c10 = ecc_page_byte(pidx, b.v1, b.u0);
+    float c11 = ecc_page_byte(pidx, b.v1, b.u1);
+    precise float top = c00 * (1.0 - b.fu) + c01 * b.fu;
+    precise float bot = c10 * (1.0 - b.fu) + c11 * b.fu;
+    precise float r = (top * (1.0 - b.fv) + bot * b.fv) * INV255;
+    return r;
+}
+
+// _ecc_apply: out_i = ((m[4i]*c0 + m[4i+1]*c1) + m[4i+2]*c2) + m[4i+3]
+vec3 ecc_apply(uint base, vec3 c) {
+    precise vec3 o;
+    for (uint i = 0u; i < 3u; i++) {
+        uint r = base + 4u * i;
+        precise float s = ecc[r] * c.x + ecc[r + 1u] * c.y;
+        s = s + ecc[r + 2u] * c.z;
+        o[i] = s + ecc[r + 3u];
+    }
+    return o;
+}
+
+// The vertex shader's piecewise sRGB decode (vs_base.glsl:126-154).
+float ecc_srgb_lin(float c) {
+    if (c <= 0.040449999272823333740234375) {
+        precise float lo = c * 0.077399380505084991455078125;
+        return lo;
+    }
+    precise float h = c * 0.947867333889007568359375 + 0.052132703363895416259765625;
+    return powf_cuda(max(h, 0.0), 2.400000095367431640625);
+}
+
+// ecc_layer (stages/57_simple3lp.py), linear light; returns sRGB-space.
+vec3 ecc_layer(vec3 srgb, int mid, uint L, vec2 uvp, vec4 vc) {
+    uint mb = uint(mid) * ECC_STRIDE;
+    uint lb = mb + 2u + L * 37u;
+    vec3 lin = vec3(powf_cuda(clamp(srgb.x, 0.0, 1.0), 2.2),
+                    powf_cuda(clamp(srgb.y, 0.0, 1.0), 2.2),
+                    powf_cuda(clamp(srgb.z, 0.0, 1.0), 2.2));
+    float gate = ecc[lb + 32u], tmC = ecc[lb + 33u], tmB = ecc[lb + 34u];
+    float mtgate = ecc[lb + 35u];
+    int pidx = int(ecc[lb + 36u]);
+    float raw = ecc_mask(pidx, uvp);
+    precise float mm = (tmC * (raw - 0.5) + 0.5) * tmB;
+    float m = clamp(mm, 0.0, 1.0);
+    vec3 c1 = gate > 0.0 ? ecc_apply(lb + 16u, lin) : lin;
+    vec3 cf = ecc_apply(lb, lin);
+    precise vec3 c2 = c1 + (cf - c1) * m;
+    vec3 t = vec3(ecc_srgb_lin(clamp(vc.x, 0.0, 1.0)), ecc_srgb_lin(clamp(vc.y, 0.0, 1.0)),
+                  ecc_srgb_lin(clamp(vc.z, 0.0, 1.0)));
+    precise float w = ecc[mb + 1u] * (1.0 - min(min(t.x, t.y), t.z));
+    // (c2 * Y).sum(-1): 3-wide sum adds (x0 + x2) + x1 (KERNELS.md).
+    precise float Lc = (c2.x * 0.2125000059604644775390625 + c2.z * 0.07209999859333038330078125)
+                       + c2.y * 0.7153999805450439453125;
+    vec3 tc = max(t, vec3(0.001000000047497451305389404296875));
+    precise float nn = (tc.x * tc.x + tc.z * tc.z) + tc.y * tc.y;
+    float den = max(sqrt_rn(nn), 1e-12);
+    vec3 n = vec3(div_rn(tc.x, den), div_rn(tc.y, den), div_rn(tc.z, den));
+    precise float Ln = (n.x * 0.2125000059604644775390625 + n.z * 0.07209999859333038330078125)
+                       + n.y * 0.7153999805450439453125;
+    float mx = max(max(t.x, t.y), t.z);
+    precise float k3 = (3.0 * Lc) * mx;
+    float k = min(div_rn(Lc, Ln), k3);
+    precise vec3 tint = n * k;
+    precise float a = (w * m) * mtgate;
+    precise vec3 c3 = c2 + (tint - c2) * a;
+    vec3 cl = clamp(c3, 0.0, 1.0);
+    return vec3(powf_cuda(cl.x, 0.4545454680919647216796875),
+                powf_cuda(cl.y, 0.4545454680919647216796875),
+                powf_cuda(cl.z, 0.4545454680919647216796875));
+}
 
 vec4 sample_textures(vec2 uvp, int layer) {
     BilinWrap b = bilin_wrap_setup(uvp, pc.T);
@@ -112,6 +211,15 @@ void main() {
     vec4 a2 = sample_textures(uvp, l2);
     precise vec3 c2 = a2.rgb * factor;
     vec3 col2 = clamp(c2 * t2, 0.0, 1.0);
+    if (pc.ecc_on != 0u) {
+        int mid = f_mid[i];
+        float fam = ecc[uint(mid) * ECC_STRIDE];
+        if (fam > 0.0) {
+            vec4 vc = vcol[p];
+            col1 = ecc_layer(a1.rgb, mid, 0u, uvp, vc);
+            if (fam == 2.0) col2 = ecc_layer(a2.rgb, mid, 1u, uvp, vc);
+        }
+    }
     float w = clamp(w_raw * has2, 0.0, 1.0);
     precise vec3 rgb = col1 * (1.0 - w) + col2 * w;
     alb[p] = vec4(rgb, a1.a);

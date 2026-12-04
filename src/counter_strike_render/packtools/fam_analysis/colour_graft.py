@@ -151,6 +151,13 @@ def main(argv=None):
         pk = torch.load(a.pack, map_location="cpu", weights_only=False)
         need = set()
         for p in pk["mat_paths"]:
+            vc = g.chunk(p + "_c")
+            if vc is not None and not os.path.exists(os.path.join(
+                    a.game, "csgo", f"pak01_{vc:03d}.vpk")):
+                # the vmat's own chunk is missing: list it; its textures'
+                # chunks show up on the next --list-chunks pass
+                need.add(vc)
+                continue
             raw = g.read(p + "_c")
             if raw is None:
                 continue
