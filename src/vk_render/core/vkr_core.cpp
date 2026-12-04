@@ -246,19 +246,57 @@ Context::Context(int device_index, std::string spv_dir) : spv_dir_(std::move(spv
     }
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    std::vector<float> enc_prio;
+    std::vector<VkDeviceQueueCreateInfo> qcis(1);
+    VkDeviceQueueCreateInfo& qci = qcis[0];
+    qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = D.queue_family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    // Vulkan Video encode (opt-in, Device::request_video): every queue of the
+    // first family that advertises VIDEO_ENCODE (NVIDIA: one per NVENC engine
+    // exposed), plus the video extensions.
+    uint32_t enc_count = 0;
+    if (Device::request_video && has_ext(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) &&
+        has_ext(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME) &&
+        has_ext(VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME)) {
+        for (uint32_t i = 0; i < nq; i++)
+            if (qf[i].queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) {
+                D.encode_family = i;
+                enc_count = qf[i].queueCount;
+                break;
+            }
+        if (enc_count) {
+            dev_exts.push_back(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME);
+            dev_exts.push_back(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME);
+            dev_exts.push_back(VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME);
+            if (has_ext(VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME)) {
+                dev_exts.push_back(VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME);
+                D.video_h265 = true;
+            }
+            enc_prio.assign(enc_count, 1.0f);
+            VkDeviceQueueCreateInfo eq{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+            eq.queueFamilyIndex = D.encode_family;
+            eq.queueCount = enc_count;
+            eq.pQueuePriorities = enc_prio.data();
+            qcis.push_back(eq);
+            D.video = true;
+        }
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &e2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = (uint32_t)qcis.size();
+    dci.pQueueCreateInfos = qcis.data();
     dci.enabledExtensionCount = (uint32_t)dev_exts.size();
     dci.ppEnabledExtensionNames = dev_exts.data();
     VK_CHECK(vkCreateDevice(D.phys, &dci, nullptr, &D.device));
     volkLoadDevice(D.device);
     vkGetDeviceQueue(D.device, D.queue_family, 0, &D.queue);
+    for (uint32_t i = 0; i < enc_count; i++) {
+        VkQueue q;
+        vkGetDeviceQueue(D.device, D.encode_family, i, &q);
+        D.encode_queues.push_back(q);
+    }
 
     VmaVulkanFunctions vf{};
     vf.vkGetInstanceProcAddr = vkGetInstanceProcAddr;

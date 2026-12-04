@@ -1,0 +1,29 @@
+#version 460
+// Session HUD pixels painted on the GPU (core/video_encode.*), replacing the
+// host-side paint in native/main.cpp harvest() when frames never leave the GPU:
+// for frame `frame_off`, every (y,x) in yx[begin, begin+count) inside the frame
+// becomes `rgb` -- the same rule as the host loop (bounds-checked memcpy of 3 bytes).
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) buffer Frame { uint8_t px[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Yx { int yx[]; };
+
+layout(push_constant) uniform P {
+    uint frame_off;   // byte offset of the frame
+    uint begin, count;
+    uint W, H;
+    uint rgb;         // r | g << 8 | b << 16
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    int y = yx[2u * (p.begin + i)], x = yx[2u * (p.begin + i) + 1u];
+    if (y < 0 || x < 0 || uint(y) >= p.H || uint(x) >= p.W) return;
+    uint o = p.frame_off + (uint(y) * p.W + uint(x)) * 3u;
+    px[o] = uint8_t(p.rgb & 255u);
+    px[o + 1u] = uint8_t((p.rgb >> 8u) & 255u);
+    px[o + 2u] = uint8_t((p.rgb >> 16u) & 255u);
+}

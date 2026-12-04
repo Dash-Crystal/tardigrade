@@ -98,6 +98,7 @@ endif()
 # two front ends: the nanobind module `_vkr` and the native driver `vkr_render`.
 add_library(vkr_core STATIC
   core/vkr_core.cpp
+  core/video_encode.cpp
   core/third_party_impl.cpp)
 target_include_directories(vkr_core PUBLIC
   ${volk_SOURCE_DIR} ${vma_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/core)
@@ -139,6 +140,13 @@ target_compile_definitions(vkr_render PRIVATE
   VKR_SHADER_SRC_DIR="${VKR_SHADER_SRC_DIR}")
 set_target_properties(vkr_render PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 find_package(Threads REQUIRED)
+
+# Vulkan Video encode probe/benchmark (core/video_encode.*)
+add_executable(vkr_video native/video_tool.cpp)
+target_include_directories(vkr_video PRIVATE ${stb_SOURCE_DIR})
+target_link_libraries(vkr_video PRIVATE vkr_core)
+target_compile_definitions(vkr_video PRIVATE VKR_DEFAULT_SPV_DIR="${VKR_SPV_DIR}")
+set_target_properties(vkr_video PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Python package: vkr/*.py copied next to the extension so build/python is importable.
 file(GLOB VKR_PY CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vkr/*.py)

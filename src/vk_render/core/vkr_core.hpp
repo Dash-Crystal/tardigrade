@@ -40,6 +40,14 @@ struct Device {
     VmaAllocator allocator = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
     std::string uuid_hex;
+    // Vulkan Video encode (core/video_encode.*). Off unless requested before the
+    // Context is built: the encode queue family and VK_KHR_video_* extensions are
+    // only enabled then, so the default device is unchanged.
+    static inline bool request_video = false;
+    bool video = false;
+    bool video_h265 = false;
+    uint32_t encode_family = ~0u;
+    std::vector<VkQueue> encode_queues;
     ~Device();
 };
 

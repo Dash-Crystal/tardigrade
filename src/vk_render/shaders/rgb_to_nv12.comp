@@ -1,0 +1,53 @@
+#version 460
+// RGB24 frame (top row first, the renderer's final uint8 output) -> NV12 encode
+// source image, for core/video_encode.* (Vulkan Video, no raw-frame readback).
+//
+// Matches ffmpeg's default rgb24 -> yuv420p conversion used by the libx264 path
+// (swscale ITU-R BT.601 coefficients, limited/"TV" range): Y = 16 + 219*Y',
+// Cb/Cr = 128 + 224*(B'-Y')/1.772 resp. (R'-Y')/1.402, Y' = .299R+.587G+.114B.
+// Chroma is the 2x2 box average of the four RGB pixels (MPEG-2 style 4:2:0),
+// converted after averaging (the conversion is linear). Rows/columns beyond the
+// frame (coded size is 16-aligned; the SPS crops them) replicate the last
+// row/column. imageStore to an UNORM view rounds to nearest.
+//
+// One invocation = one 2x2 block. Binding 0: frame bytes (B,H,W,3);
+// binding 1: plane 0 (R8, Y); binding 2: plane 1 (R8G8, CbCr).
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rgb { uint8_t rgb[]; };
+layout(set = 0, binding = 1, r8) uniform writeonly image2D img_y;
+layout(set = 0, binding = 2, rg8) uniform writeonly image2D img_uv;
+
+layout(push_constant) uniform P {
+    uint src_off;    // byte offset of this frame in `rgb`
+    uint W, H;       // frame size
+    uint CW, CH;     // coded (image) size, 16-aligned
+} p;
+
+vec3 px(uint x, uint y) {
+    x = min(x, p.W - 1u);
+    y = min(y, p.H - 1u);
+    uint o = p.src_off + (y * p.W + x) * 3u;
+    return vec3(float(uint(rgb[o])), float(uint(rgb[o + 1u])), float(uint(rgb[o + 2u])));
+}
+
+float luma(vec3 c) {   // 0..255 in, 16..235 out
+    return 16.0 + (65.481 * c.r + 128.553 * c.g + 24.966 * c.b) / 255.0;
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x, by = gl_GlobalInvocationID.y;
+    if (bx * 2u >= p.CW || by * 2u >= p.CH) return;
+    uint x0 = bx * 2u, y0 = by * 2u;
+    vec3 a = px(x0, y0), b = px(x0 + 1u, y0), c = px(x0, y0 + 1u), d = px(x0 + 1u, y0 + 1u);
+    imageStore(img_y, ivec2(x0, y0), vec4(luma(a) / 255.0));
+    imageStore(img_y, ivec2(x0 + 1u, y0), vec4(luma(b) / 255.0));
+    imageStore(img_y, ivec2(x0, y0 + 1u), vec4(luma(c) / 255.0));
+    imageStore(img_y, ivec2(x0 + 1u, y0 + 1u), vec4(luma(d) / 255.0));
+    vec3 m = (a + b + c + d) * 0.25;
+    float cb = 128.0 + (-37.797 * m.r - 74.203 * m.g + 112.0 * m.b) / 255.0;
+    float cr = 128.0 + (112.0 * m.r - 93.786 * m.g - 18.214 * m.b) / 255.0;
+    imageStore(img_uv, ivec2(bx, by), vec4(cb / 255.0, cr / 255.0, 0.0, 0.0));
+}

@@ -20,6 +20,7 @@
 
 #include "bundle.hpp"
 #include "output.hpp"
+#include "video_encode.hpp"
 #include "renderer.hpp"
 
 #ifndef VKR_DEFAULT_SPV_DIR
@@ -52,6 +53,7 @@ struct BatchRec {
     std::vector<Capture> caps;
     std::vector<std::pair<int, int>> rows;     // world_rows (batch-relative)
     std::shared_ptr<vkr::Buffer> frame_rb;
+    std::shared_ptr<vkr::Buffer> vframe;       // --encoder vk-h264: device copy of the frames
     std::vector<vkr::CmdList::Timing> seg;
     double sync_ms = 0;
 };
@@ -74,7 +76,9 @@ static void usage() {
     fprintf(stderr,
             "usage: vkr_render BUNDLE_DIR [--device N] [--frames A:B] [--aov-dump DIR]\n"
             "                  [--png-dir DIR] [--out PATH] [--slots N] [--no-video]\n"
-            "                  [--stats-json PATH] [--repeat K]\n");
+            "                  [--stats-json PATH] [--repeat K]\n"
+            "                  [--encoder libx264|vk-h264] [--vk-rc cqp|vbr|default] [--vk-qp I[,P]]\n"
+            "                  [--vk-bitrate BPS] [--vk-ql LEVEL]\n");
 }
 
 static void write_aov(const std::string& dir, BatchRec& br, Bundle&) {
@@ -146,6 +150,10 @@ int main(int argc, char** argv) {
     std::string bdir = argv[1], aov_dir, png_dir, out_override, out_dir, stats_path;
     int device = 0, fa = -1, fb = -1, slots = 2, repeat = 1;
     bool no_video = false;
+    // --encoder vk-h264: Vulkan Video encode on the GPU (core/video_encode.*), no
+    // raw-frame readback; libx264 (default): manifest ffmpeg argv fed rgb24 frames
+    std::string encoder = "libx264";
+    vkr::VideoConfig vcfg;
     if (const char* e = getenv("VKR_DEVICE")) device = atoi(e);
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -168,11 +176,21 @@ int main(int argc, char** argv) {
         else if (a == "--no-video") no_video = true;
         else if (a == "--stats-json") stats_path = next();
         else if (a == "--repeat") repeat = std::max(1, std::stoi(next()));
+        else if (a == "--encoder") encoder = next();
+        else if (a == "--vk-rc") vcfg.rc = next();
+        else if (a == "--vk-qp") { std::string s = next(); auto c = s.find(',');
+            vcfg.qp_i = std::stoi(s.substr(0, c)); vcfg.qp_p = c == std::string::npos ? vcfg.qp_i : std::stoi(s.substr(c + 1)); }
+        else if (a == "--vk-bitrate") vcfg.bitrate = std::stoul(next());
+        else if (a == "--vk-ql") vcfg.quality_level = std::stoi(next());
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
     try {
         Bundle bundle(bdir);
         std::string spv = getenv("VKR_SPV_DIR") ? getenv("VKR_SPV_DIR") : VKR_DEFAULT_SPV_DIR;
+        const bool vk_enc = encoder == "vk-h264";
+        if (!vk_enc && encoder != "libx264")
+            throw std::runtime_error("--encoder must be libx264 or vk-h264");
+        if (vk_enc) vkr::Device::request_video = true;
         vkr::Context ctx(device, spv);
         fprintf(stderr, "vkr_render: device %d %s uuid %s; bundle %s: %d frames %dx%d (render %dx%d), "
                         "%zu calls (batch %d), %zu inner chunks, %s output\n",
@@ -240,7 +258,32 @@ int main(int argc, char** argv) {
                 sinks.push_back(s);
             }
         }
-        FrameWriter writer(bundle.Wo, bundle.Ho, bundle.fps, {}, sinks, png_dir);
+        // vk-h264: the writer only does PNGs; each sink becomes a Vulkan Video stream
+        std::unique_ptr<vkr::VideoEncoder> venc;
+        std::vector<vkr::VideoStream*> vstreams(sinks.size(), nullptr);
+        std::vector<std::shared_ptr<vkr::Buffer>> vbuf(slots);
+        // last bundle row of each sink: its stream is closed (drained, muxer done)
+        // right after that frame is encoded. The driver allows 12 concurrent
+        // encode sessions per GPU; a session bundle can have more agents, and
+        // agents render one after another, so few streams are ever open.
+        std::vector<int> vlast(sinks.size(), -1);
+        for (int f = 0; vk_enc && f < bundle.F; f++) {
+            if (bundle.frame_val<uint8_t>("pad", f)) continue;
+            int agent = bundle.frame_val<int32_t>("agent", f);
+            for (size_t i = 0; i < bundle.sinks.size() && i < sinks.size(); i++)
+                if (bundle.sinks[i].agent == agent) vlast[i] = f;
+        }
+        if (vk_enc && !sinks.empty()) {
+            vcfg.width = bundle.Wo;
+            vcfg.height = bundle.Ho;
+            vcfg.fps = bundle.fps;
+            int mb = 1;
+            for (auto& c : bundle.calls) mb = std::max(mb, c.n);
+            vcfg.max_batch = mb;
+            venc = std::make_unique<vkr::VideoEncoder>(ctx, vcfg);
+            fprintf(stderr, "vkr_render: encoder %s\n", venc->describe().c_str());
+        }
+        FrameWriter writer(bundle.Wo, bundle.Ho, bundle.fps, {}, venc ? std::vector<Sink>{} : sinks, png_dir);
         bool hud = bundle.m.contains("hud") && bundle.m["hud"].value("drawn", false);
 
         // ---- calls (batches) -------------------------------------------------
@@ -262,8 +305,49 @@ int main(int argc, char** argv) {
             stats.add(cls[s]->timings());
             stats.sync_ms += br.sync_ms;
             size_t fbytes = size_t(bundle.Ho) * bundle.Wo * 3;
-            br.frame_rb->invalidate_host(0, fbytes * (br.f1 - br.f0));
+            if (venc && br.vframe) {
+                // runs of consecutive frames of one sink -> one encode job each
+                int cur_sink = -1;
+                std::vector<uint32_t> idx;
+                vkr::HudPixels hp;
+                auto flush = [&]() {
+                    if (cur_sink >= 0 && !idx.empty()) {
+                        if (!vstreams[cur_sink]) vstreams[cur_sink] = venc->open(sinks[cur_sink].path);
+                        venc->encode(vstreams[cur_sink], br.vframe, idx, hud ? &hp : nullptr);
+                        if (repeat == 1 && int(idx.back()) + br.f0 == vlast[cur_sink]) {
+                            venc->close(vstreams[cur_sink]);
+                            vstreams[cur_sink] = nullptr;
+                        }
+                    }
+                    idx.clear();
+                    hp = vkr::HudPixels{};
+                };
+                for (int f = br.f0; f < br.f1; f++) {
+                    if (f < A || f >= Bend) continue;
+                    if (bundle.frame_val<uint8_t>("pad", f)) continue;
+                    int agent = bundle.frame_val<int32_t>("agent", f);
+                    int sink = -1;
+                    for (size_t i = 0; i < bundle.sinks.size() && i < sinks.size(); i++)
+                        if (bundle.sinks[i].agent == agent) sink = (int)i;
+                    if (sink < 0) continue;
+                    if (sink != cur_sink) { flush(); cur_sink = sink; }
+                    idx.push_back(uint32_t(f - br.f0));
+                    if (hud) {
+                        int hb = bundle.frame_val<int32_t>("hud_px_begin", f), hc = bundle.frame_val<int32_t>("hud_px_count", f);
+                        const int32_t* px = bundle.sched("hud_px").as<int32_t>();
+                        const uint8_t* col = bundle.frame_row("hud_color", f);
+                        hp.begin.push_back(uint32_t(hp.yx.size() / 2));
+                        hp.count.push_back(uint32_t(hc));
+                        hp.yx.insert(hp.yx.end(), px + 2 * hb, px + 2 * (hb + hc));
+                        hp.rgb.insert(hp.rgb.end(), col, col + 3);
+                    }
+                }
+                flush();
+                venc->poll(false);
+            }
+            if (br.frame_rb) br.frame_rb->invalidate_host(0, fbytes * (br.f1 - br.f0));
             for (int f = br.f0; f < br.f1; f++) {
+                if (!br.frame_rb) { if (f >= A && f < Bend) frames_done++; continue; }
                 if (f < A || f >= Bend) continue;
                 const uint8_t* p = (const uint8_t*)br.frame_rb->mapped + fbytes * (f - br.f0);
                 std::vector<uint8_t> rgb(p, p + fbytes);
@@ -395,8 +479,18 @@ int main(int argc, char** argv) {
                   stats.host_ms[p] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count(); }
             }
             Tensor frame = bst.has("frame") ? bst.t["frame"] : (bst.has("pre_blur_u8") ? bst.t["pre_blur_u8"] : enc_all);
-            br.frame_rb = R.readback("frame", frame.nbytes());
-            cl.copy(*frame.buf, 0, *br.frame_rb, 0, frame.nbytes());
+            if (venc) {
+                // device copy per slot: scratch buffers are shared between slots,
+                // and the encode reads this batch's frames after its fence (harvest)
+                if (!vbuf[s] || vbuf[s]->nbytes < frame.nbytes()) vbuf[s] = ctx.create_buffer(frame.nbytes());
+                cl.copy(*frame.buf, 0, *vbuf[s], 0, frame.nbytes());
+                cl.hold(vbuf[s]);
+                br.vframe = vbuf[s];
+            }
+            if (!venc || !png_dir.empty()) {
+                br.frame_rb = R.readback("frame", frame.nbytes());
+                cl.copy(*frame.buf, 0, *br.frame_rb, 0, frame.nbytes());
+            }
             br.seg = R.seg_timings;
             br.sync_ms = R.sync_wait_ms;
             cl.submit();
@@ -405,8 +499,14 @@ int main(int argc, char** argv) {
         }
         }
         for (int i = 0; i < slots; i++) harvest((k + i) % slots);
+        if (venc) venc->poll(true);       // all bitstreams written (encode is part of the loop)
         auto t_gpu_done = std::chrono::steady_clock::now();
         writer.close();
+        if (venc) {
+            fprintf(stderr, "vkr_render: vk-h264 %llu frames, %.1f MB, host wait on encode %.1f ms\n",
+                    (unsigned long long)venc->frames_encoded, venc->bytes_out / 1e6, venc->gpu_wait_ms);
+            venc->close_all();           // closes the ffmpeg -c copy muxers
+        }
         auto t_end = std::chrono::steady_clock::now();
         double wall = std::chrono::duration<double, std::milli>(t_gpu_done - t_start).count();
         double wall_all = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -433,6 +533,13 @@ int main(int argc, char** argv) {
             j["fence_wait_ms_per_frame"] = t_wait / n;
             j["sync_ms_per_frame"] = stats.sync_ms / n;
             j["slots"] = slots;
+            j["encoder"] = encoder;
+            if (venc) {
+                j["vk_encoder"] = venc->describe();
+                j["vk_frames_encoded"] = venc->frames_encoded;
+                j["vk_bytes"] = venc->bytes_out;
+                j["vk_host_wait_ms"] = venc->gpu_wait_ms;
+            }
             for (auto& [p, ms] : stats.pass_ms) j["pass_ms_per_frame"][p] = ms / n;
             for (auto& [p, ms] : stats.host_ms) j["host_record_ms_per_frame"][p] = ms / n;
             for (auto& [kk, ms] : stats.kernel_ms) {
