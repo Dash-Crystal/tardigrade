@@ -872,6 +872,16 @@ parser.add_argument("--sky-cube-zrot", type=float, default=115.0,
                          "~1e-6. No translation is the tell: the sky does "
                          "not move with the camera.")
 parser.add_argument("--sun-scale", type=float, default=1.0)
+parser.add_argument("--sky-params", default=None, metavar="JSON",
+                    help="FIXES #16: <map>.sky_params.json (packtools/"
+                         "sky_params_extract.py) -- the sky radiance scale "
+                         "DERIVED from the map's enabled env_sky and its sky "
+                         "material: 2^g_flBrightnessExposureBias * "
+                         "2^g_flRenderOnlyExposureBias * sRGB_EOTF(tint) * "
+                         "brightnessscale (libclient C_EnvSky 0xdfdd35.., "
+                         "libscenesystem sky draw 0x335ae0). de_inferno: 1.0. "
+                         "Replaces the capture-read 1.6 when given; "
+                         "--sky-level still wins.")
 parser.add_argument("--sky-level", type=float, default=None,
                     help="override the sky pass's cube-to-framebuffer "
                          "level. DEFAULT is per-map: de_inferno gets 1.6, "

@@ -270,6 +270,21 @@ elif _sky_map == "de_inferno":
 else:
     SKY_LEVEL_SRC = ("STAND-IN: de_inferno's read 1.6 applied to %s, which "
                      "has no capture" % (_sky_map or "this map"))
+if args.sky_params is not None and args.sky_level is None:
+    # FIXES #16: DERIVED from the map files, not read from a capture's
+    # constants. Against the 48-pose GT under the derived post chain the
+    # capture's 1.6 leaves the sky 1.57-1.69x too bright on every pose.
+    _sp = json.load(open(args.sky_params))
+    _rgb = [float(x) for x in _sp["scale_rgb"]]
+    if max(_rgb) - min(_rgb) > 1e-6:
+        raise SystemExit("REFUSED: --sky-params %s is chromatic %s; the sky "
+                         "pass takes one achromatic level" % (args.sky_params, _rgb))
+    SKY_LEVEL = _rgb[1]
+    SKY_LEVEL_SRC = ("DERIVED %s: %s (env_sky brightnessscale %g, tint %s, "
+                     "material biases %g/%g)"
+                     % (args.sky_params, _sp.get("derivation"), _sp["brightnessscale"],
+                        _sp["tint_color"], _sp["g_flBrightnessExposureBias"],
+                        _sp["g_flRenderOnlyExposureBias"]))
 print("sky level (executed module 78427, set1/bind0 +72/+76/+80): %g -- %s"
       % (SKY_LEVEL, SKY_LEVEL_SRC), flush=True)
 if _sky_map != "de_inferno" and args.sky_level is None:

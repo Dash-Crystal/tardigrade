@@ -455,7 +455,9 @@ def _post_chain(albedo, normal, fg, shadow=None, irradiance=None,
             _aov_scope("pc" if AOV_STATE["scope"] == "world" else None)
         b_irr, b_occ = gt_baked(_mode, gt["wpos"], normal,
                                 gt.get("lm_u"), gt.get("lm_v"), lm_ok,
-                                gt.get("vlit"), q)
+                                gt.get("vlit"), q,
+                                tan4=(fam or {}).get("tan4"),
+                                n_geo=(fam or {}).get("n_geo"))
         if AOV_ON:
             _aov("baked", b_irr)
             _aov("baked_occ", b_occ)
