@@ -159,9 +159,14 @@ if args.export_bundle:
             want = ref[w].detach().float().cpu().numpy().reshape(B, nslots, -1, 3)
             nv = want.shape[2]
             got = np.zeros_like(want)
-            for ii, ff in zip(_XB["inst_i"], _XB["inst_f"]):
-                if ii[1] != d:
-                    continue
+            # draw d's instances are the TAIL of the lists (_xb_record_draw
+            # appends them right before this check): walk back from the end
+            # instead of rescanning every instance of the match per draw,
+            # which was quadratic over a full-length session.
+            k = len(_XB["inst_i"])
+            while k > 0 and _XB["inst_i"][k - 1][1] == d:
+                k -= 1
+            for ii, ff in zip(_XB["inst_i"][k:], _XB["inst_f"][k:]):
                 i = ii[0] - _XB["row2f"][b0]
                 src = poses[ii[3]][w]
                 c, s, x, y, z = ff
