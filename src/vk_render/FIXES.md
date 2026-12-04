@@ -924,3 +924,60 @@ the 3D colour-correction LUT, which the Vulkan tone path never supported (its ta
 method is per-channel), so an exact port needs a GLSL engine post chain (Hable /
 sRGB via the powf port / trilinear LUT) plus a histogram kernel whose log2 matches
 CUDA's log2f, and the controller (CPU, per agent, frame order) in the C++ driver.
+
+## 16. Scene radiance from the files: sky level derived (1.0), q1 direction page in the mesh TBN; world gap localised
+
+All derived from files (ws-1 build 2000880, read/copy only); nothing fitted. Renders: ws-2, 48-pose
+preset3 GT, the derived chain of #15 (`--tonemap filmic --post-order engine --tm-prescale 2.8
+--srgb-encode true --post-decode --post-cc <cc_lut> --engine-exposure on --engine-exposure-settle on`).
+
+**Sky level (new `--sky-params`, `packtools/sky_params_extract.py`).** The sky radiance scale is
+`2^g_flBrightnessExposureBias * 2^g_flRenderOnlyExposureBias * sRGB_EOTF(tint/255) * brightnessscale`:
+- libclient `C_EnvSky` schema (`m_vTintColor +0xf49`, `m_flBrightnessScale +0xf54`, relocation table
+  at 0x450fa40): `0xdfdd35` converts the 0-255 tint with the sRGB EOTF (`0x230d380`), `0xdfdf70-
+  0xdfdf9b` multiplies by brightnessscale when > 0, `0xdfe1e3-0xdfe1fa` stores the vec3 on the sky
+  scene object `+0xd8`; libscenesystem `CSceneSkyBoxObject` draw (vtable 0xa0b0f0, `0x335ae0-0x335b76`)
+  writes it to the draw's render attributes (token `0x99e6002a`, w = 0).
+- the sky material `materials/skybox/test/s2_de_inferno_sky01.vmat_c` (sky.vfx): only
+  `g_flBrightnessExposureBias 1.0`, `g_flRenderOnlyExposureBias 0.0` (2^x each, libclient 0xda2efe).
+- de_inferno: enabled env_sky `[PR#]13276_MAT_sky` brightnessscale 0.5, tint white (the other,
+  `_LIGHT_sky`, is StartDisabled) -> **1.0**, achromatic. The capture-read 1.6 (2.0*1.0*0.8; the 0.8
+  member is evidently not this attribute) left the sky 1.57-1.69x too bright on every pose.
+- Sky region ours/GT after: **0.983 (pose 18), 1.053 (pose 4)**, IQRs within ~5% (before 1.573 / 1.685).
+
+**q1 directional lightmap (`--gt-lm-direction`), corrected.** csgo_environment_ps_shaderquality1
+`:817-831` redistributes the lightmap by a direction page in the **mesh tangent frame**: T = vertex
+tangent (location 8, w = sign), B = cross(vertex normal, T)*sign (`:297-299`), N = geometric normal
+(`:275`, `:798`); n_tangent = (n.T, n.B, n.N). The renderer passed the WORLD normal, which darkens
+every surface that doesn't face the baked direction (bias +34 -> +12 on GT — an artifact). Now the TBN
+is built from `fam["tan4"]`/`fam["n_geo"]` (identity if they don't reach the call); measured mean gain
+0.996, 74% of luxels exactly identity; GT effect nil (it only responds to normal-map tilt). Also
+guarded: zero-length shading normals (uncovered pixels) now keep the flat value instead of NaN
+(which crashed the colour-correction LUT gather). Page: `packtools/lightmap_extract.py --entry
+lightmaps/directional_irradiance.vtex_c` (de_inferno: 4096^2 BC1). Production never binds it (off).
+
+**GT (48 poses, odd / held-out even, absolute):**
+
+| run | PSNR | bias | dEab | chroma (GT 13.46/13.81) |
+|---|---|---|---|---|
+| A derived chain (#15) | 16.02 / 16.02 | +34.4 / +34.3 | 3.22 / 3.37 | 13.45 / 13.43 |
+| C A + direction page (TBN) | 16.04 / 16.02 | +34.2 / +34.1 | 3.22 / 3.37 | 13.43 / 13.39 |
+| D C + derived sky level | 16.05 / 16.07 | +34.0 / +33.5 | 3.23 / 3.41 | 13.48 / 13.50 |
+
+**Where the world gap now sits** (`tools/gt_units/regions_derived.py`: inverts LUT(grey) -> sRGB ->
+Hable/F(W) -> x2.8 -> /s, sky /s^2, vs our `scene_rgb`; median ours/GT): sun-lit **1.84-1.87**,
+baked-only **1.42-1.60**, consistently across poses 4, 18, 22, 43 (s = 0.8; pose 22 s = 1.1). So it is
+NOT one factor: the direct (sun) term carries an extra ~1.2x over the baked term, and the baked term
+itself is ~1.5x. Ruled out so far (#11, #9): BC6H decode, lightmap used raw by the shader, sun colour
+= capture (3.0, 2.79, 2.49), material colour, sRGB decode, constant ambient (g_vSunAmbient 0).
+Next file-only leads: the direct BRDF normalisation in csgo_environment q1 vs our gt_direct, and
+whatever multiplies `lm.xyz` before `:1227` (occlusion page channels, AO source) on baked-only pixels.
+
+**To port (Vulkan/C++, for the PORT fork):** (1) `SKY_LEVEL` is a namespace global already read by
+`passes_geom` sky_pass and exported in bundles — no code change, just honour `--sky-params`;
+(2) `lm_directional_reconstruct` in the TBN (new inputs tan4, n_geo; identity without them; NaN ->
+flat), only when `--gt-lm-direction` is given (no Vulkan kernel exists for the q1 page yet).
+
+Images: `/tmp/claude-1000/tardigrade-re/sbs16.png` (GT | #15 | #16, poses 4/18/22/36). Renders in
+ws-2 `/dev/shm/rad/png_{A,C,D}`; Inferno sidecars `/dev/shm/rad/de_inferno.{lm_direction.npy,
+sky_params.json}` (RAM; not deployed to content/).

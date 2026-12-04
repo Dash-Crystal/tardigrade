@@ -1256,7 +1256,7 @@ def gt_select_baked(lm_ok):
     return "auto"
 
 
-def _gt_lm_directional(irr, u, v, normal, quality):
+def _gt_lm_directional(irr, u, v, normal, quality, tan4=None, n_geo=None):
     """Q1:818-831 -- make the lightmap respond to the normal map.
 
     q1 binds a THIRD lightmap array and splits the baked irradiance into
@@ -1319,6 +1319,26 @@ def _gt_lm_directional(irr, u, v, normal, quality):
                        "bound -- the row exists so the term is VISIBLE "
                        "as inert rather than missing from the table")
         return irr
+    # THE TANGENT FRAME IS THE MESH'S (FIXES #16, csgo_environment q1
+    # :297-299, :798, :831): T = the vertex tangent (location 8, w = sign),
+    # B = cross(vertex normal, T) * sign, N = the geometric normal, and the
+    # shading normal enters as vec3(dot(n,T), dot(n,B), dot(n,N)). On a flat
+    # surface with no normal map that is (0,0,1), so the term is EXACTLY the
+    # identity there -- the page only redistributes light the normal map
+    # tilts. A world-space dot (what this did before #16) darkens every
+    # surface that does not face the baked direction, which is wrong. With
+    # no tangent frame bound, stay at identity rather than guess one.
+    if tan4 is None or n_geo is None:
+        _gt_note("lightmap q1 directional: page bound but no mesh tangent "
+                 "frame reached this call -- Q1:831 needs the shading "
+                 "normal in the vertex TBN; identity used (flat lightmap)")
+        return irr
+    _t = tan4[..., 0:3]
+    _ng = n_geo / n_geo.norm(dim=-1, keepdim=True).clamp(min=1e-20)
+    _sgn = torch.where(tan4[..., 3:4] > 0, 1.0, -1.0)
+    _b = torch.cross(_ng, _t, dim=-1) * _sgn
+    normal = torch.stack([(normal * _t).sum(-1), (normal * _b).sum(-1),
+                          (normal * _ng).sum(-1)], -1)
     dpage = _gt_bicubic4(GT_LM_DIR, u, v)
     curv = torch.ones_like(dpage[..., 0])
     d = env_shading.lm_direction_decode(dpage[..., 0:2], curv, curv)
@@ -1343,17 +1363,21 @@ def _gt_lm_directional(irr, u, v, normal, quality):
     _bad = int((~torch.isfinite(out)).sum())
     if _bad:
         _gt_note(f"lightmap q1 directional: {_bad} non-finite outputs -- "
-                 f"Q1:831 divides by dir.z unguarded and relies on the "
-                 f"Q1:822 disc clamp to keep it away from 0; a page whose "
-                 f"xy exceeds the clamp radius breaks that")
-    _gt_note("lightmap q1 directional: the shading normal is passed in "
-             "WORLD space; Q1:831 uses the lightmap's own tangent basis, "
-             "which the pack does not carry. If the baked direction is "
-             "tangent-space this is a rotation error, not a scale error")
+                 f"the Q1:822 disc clamp keeps dir.z >= 0.087, so these come "
+                 f"from a zero-length shading normal (uncovered or "
+                 f"degenerate pixels the shader never runs on); they keep "
+                 f"the flat irradiance instead of poisoning the frame")
+        out = torch.where(torch.isfinite(out), out, irr)
+    _gt_note("lightmap q1 directional: shading normal expressed in the mesh "
+             "TBN (vertex tangent/sign, geometric normal) as Q1:831 does; "
+             "B uses the normalised geometric normal where the shader uses "
+             "the interpolated vertex normal (_5258) -- equal up to "
+             "interpolation length")
     return out
 
 
-def gt_baked(mode, wpos, normal, lm_u, lm_v, lm_ok, vlit, quality):
+def gt_baked(mode, wpos, normal, lm_u, lm_v, lm_ok, vlit, quality,
+             tan4=None, n_geo=None):
     """Evaluate the selected baked-lighting path. Returns (irr, occ4)."""
     # Cleared for EVERY mode, before any branch, so a mode that never
     # reaches gt_baked_lightmap cannot inherit the previous call's tint.
@@ -1387,7 +1411,8 @@ def gt_baked(mode, wpos, normal, lm_u, lm_v, lm_ok, vlit, quality):
         if irr is None:
             return gt_baked("none", wpos, normal, lm_u, lm_v, lm_ok, vlit,
                             quality)
-        irr = _gt_lm_directional(irr, lm_u, lm_v, normal, quality)
+        irr = _gt_lm_directional(irr, lm_u, lm_v, normal, quality,
+                                 tan4, n_geo)
         _gt_count("baked.lightmap", torch.ones_like(wpos[..., 0],
                                                     dtype=torch.bool))
         return irr, occ
@@ -1401,7 +1426,7 @@ def gt_baked(mode, wpos, normal, lm_u, lm_v, lm_ok, vlit, quality):
     # in the explicit "lightmap" mode would make the term appear and
     # disappear with a flag that is about WHICH baked source is chosen,
     # not about whether the third page is bound.
-    li = _gt_lm_directional(li, lm_u, lm_v, normal, quality)
+    li = _gt_lm_directional(li, lm_u, lm_v, normal, quality, tan4, n_geo)
     sel = (lm_ok > LM_OK_T).unsqueeze(-1)
     # The fraction the ENGINE'S OWN SPLIT routes to the probe -- which is a
     # different number from "how many pixels are inside a probe volume",
