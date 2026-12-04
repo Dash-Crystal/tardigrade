@@ -188,6 +188,9 @@ void register_surf(PassReg&);
 void register_light(PassReg&);
 void register_players(PassReg&);
 void register_frame(PassReg&);
+// GPU culling of every call of a multi-frame group (passes_frame.cpp; no-op on
+// the sched/vis_ranges path): called by the driver before the group's passes.
+void cull_calls(Renderer& R, const std::vector<int>& calls);
 
 // helpers shared by the pass files
 HostArr host_from(const NpyArray& a);
