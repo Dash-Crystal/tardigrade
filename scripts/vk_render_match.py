@@ -94,11 +94,15 @@ def q(s):
 
 # ---------------------------------------------------------------- export ----
 def export(H, view, cfg, bundle, out_dir, reuse):
-    if reuse:
-        r = H.run(f"test -f bundles/{bundle}/manifest.json && echo yes", check=False)
-        if r.stdout.strip() == "yes":
+    # NOTHING IS DELETED (standing rule): an existing bundle is reused with
+    # --reuse-bundles, otherwise the run refuses rather than overwrite it
+    r = H.run(f"test -e bundles/{bundle} && echo yes", check=False)
+    if r.stdout.strip() == "yes":
+        if reuse:
             log(f"export {view}: reusing bundles/{bundle}")
             return 0.0
+        raise RuntimeError(f"bundles/{bundle} exists on {H.name}: pass --reuse-bundles or a new "
+                           f"bundle_prefix (this script never deletes data)")
     argv = list(cfg["export_argv"]) + [
         "--session", f"inputs/session_{view}.json",
         "--session-out", f"{out_dir}/{view}",
@@ -107,7 +111,7 @@ def export(H, view, cfg, bundle, out_dir, reuse):
         "--out", f"{out_dir}/{view}/_unused.mp4",
         "--export-bundle", f"bundles/{bundle}"]
     gpu = cfg.get("export_gpu", H.gpus[0])
-    cmd = (f"rm -rf bundles/{bundle} && mkdir -p bundles && "
+    cmd = (f"mkdir -p bundles && "
            f"CUDA_VISIBLE_DEVICES={gpu} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
            f"{H.python} {H.repo}/src/counter_strike_render/gpu_render.py "
            + " ".join(q(a) for a in argv) + f" > bundles/{bundle}.export.log 2>&1")
@@ -119,10 +123,15 @@ def export(H, view, cfg, bundle, out_dir, reuse):
 # --------------------------------------------------------------- runtime ----
 def ensure_runtime(src, dst, cipher):
     """Copy <root>/vkr from src (built: <repo>/build) to dst over the peer link."""
+    # runtime packs are only ever ADDED (standing rule: never delete): a host
+    # whose pack differs from the source refuses instead of being overwritten
     rt = src.rt
     if dst is src:
-        src.run(f"mkdir -p {rt}/shaders && cp -f {src.repo}/build/bin/vkr_render {rt}/ && "
-                f"rm -rf {rt}/spv && cp -r {src.repo}/build/python/vkr/spv {rt}/spv && "
+        r = src.run(f"test -e {rt} && echo yes", check=False)
+        if r.stdout.strip() == "yes":
+            return 0.0, 0
+        src.run(f"mkdir -p {rt}/shaders && cp {src.repo}/build/bin/vkr_render {rt}/ && "
+                f"cp -r {src.repo}/build/python/vkr/spv {rt}/spv && "
                 f"cp -f {src.repo}/src/vk_render/shaders/water_fancy_shade.comp {rt}/shaders/ && "
                 # the manifest names the export host's static ffmpeg; ship that
                 # exact binary so every host encodes byte-identically
@@ -135,9 +144,12 @@ def ensure_runtime(src, dst, cipher):
         sums.append(r.stdout.strip())
     if sums[0] and sums[0] == sums[1]:
         return 0.0, 0
+    if sums[1]:
+        raise RuntimeError(f"{dst.name}:{dst.root}/{dst.rt} exists and differs from {src.name}'s pack; "
+                           f"set a new runtime_dir (this script never deletes data)")
     t0 = time.time()
     src.run(f"tar -C {rt} -cf - . | ssh -o BatchMode=yes -c {cipher} {peer} "
-            f"{q(f'mkdir -p {dst.root} && cd {dst.root} && rm -rf {dst.rt} && mkdir -p {dst.rt} && tar -C {dst.rt} -xf -')}")
+            f"{q(f'mkdir -p {dst.root}/{dst.rt} && tar -C {dst.root}/{dst.rt} -xf -')}")
     return time.time() - t0, 0
 
 
@@ -152,10 +164,13 @@ def distribute(src, dst, bundle, cipher):
     have = rr.stdout.split()
     if len(have) == 2 and int(have[0]) == nbytes and have[1] == ss.stdout.strip():
         return 0.0, 0
+    if have:
+        raise RuntimeError(f"{dst.name}:bundles/{bundle} exists but differs from {src.name}'s; "
+                           f"use a new bundle_prefix (this script never deletes data)")
     peer = src.peer[dst.name]
     t0 = time.time()
     src.run(f"tar -C bundles -cf - {bundle} | ssh -o BatchMode=yes -c {cipher} {peer} "
-            f"{q(f'mkdir -p {dst.root}/bundles && cd {dst.root}/bundles && rm -rf {bundle} && tar -xf -')}")
+            f"{q(f'mkdir -p {dst.root}/bundles && tar -C {dst.root}/bundles -xf -')}")
     return time.time() - t0, nbytes
 
 
