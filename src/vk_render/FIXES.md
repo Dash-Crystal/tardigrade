@@ -783,3 +783,66 @@ histogram into `L` for slot 8 — irrelevant to this question because any `L` en
 So the remaining ≈2.2× must sit before the post-process scalar (scene radiance, or a pass between
 the scene and `cs2_post_process_ps`), or in how the GT frames were captured/encoded.
 Nothing in the renderer changed (no fitted value introduced); references and parity are unaffected.
+
+## 14. Upstream of post-process: capture, vpost, LUT, sky, MSAA, BC6H (evidence; no change)
+
+Question: with #10-#13 proving the post-process scalar is the adapted exposure
+s in [0.8, 1.1], where does the flat ~2.2x (ours/GT, sky + baked + sun-lit)
+come from? Each candidate below was checked from files only (ws-1 build 2000880,
+read/copy only; nothing run there).
+
+1. **GT capture pipeline: no effect.** `~/gtq/capture.py:147` grabs with
+   `ffmpeg -f x11grab -video_size 1920x1080 -i :50 -frames:v 1 out.png` (no
+   pix_fmt/colour-range/-vf), and `:361` re-saves the RGB array losslessly with
+   PIL. No YUV round trip, no filter, no compositor (`capture.py:18-21`); CS2 runs
+   `-vulkan -windowed -w 1280 -h 720` under the sniper runtime (`launch.sh:52-56`).
+   Brightness effect: 0.
+2. **The vpost actually bound** is the one the master `post_processing_volume`
+   names: `lighting/postprocessing/de_inferno_prefab/de_inferno_prefab.vpost`
+   (map entity lump), read from pak01_394 @ 60137392: `m_flExposureBias 0.0`
+   (so `_4349._m0 = 2^0 = 1`), Hable .15/.5/.1/.2/.02/.3 W 4.0, shadow/highlight
+   bias 0, vignette and local contrast OFF, bloom `BLOOM_BLEND_ADD` strength 0.12
+   (can only brighten), `m_bHasColorCorrection True` with a 32^3 RGBA8 LUT.
+3. **The colour-correction LUT is a shadow-crushing S-curve, not a scale.**
+   Grey axis (display in -> out): 0.097 -> 0.020, 0.194 -> 0.125,
+   0.290 -> 0.235, 0.484 -> 0.463, 0.581 -> 0.580, 0.774 -> 0.804,
+   0.968 -> 1.000. Linear-light out/in over display 0.2-0.8: min 0.555,
+   median 0.933, max 1.088. It cannot make a flat 0.45; it does explain part of
+   the "washed-out shadows" look, and we do not apply it (gap: apply it after the
+   sRGB encode, from the post-process LUT combos).
+4. **Fade overlay ruled out.** The post shader's
+   `mix(c, mix(m1.rgb, m1.rgb*c, m2), m1.w)` after sRGB could only cap display
+   values at (1-w)*255; GT per-pose maxima reach 255 (preset3: min 191, median
+   254, max 255; up to 2.3% of pixels >= 250), so no fade was active.
+5. **MSAA resolve: no scale.** Per `post/msaa_resolve.py` (RenderDoc XML of the
+   wallA2 capture) the HDR target resolves by `vkCmdResolveImage` (average); the
+   shipped `msaa_resolve` shader is a flat 1/N.
+6. **BC6H decode is on the right absolute scale**: decoded probe-cube mean vs
+   the stored float radiance SH = 0.9998 (`tools/gt_units/sh_check.py`).
+7. **New engine fact: the SKY is written pre-exposed.** `sky_vulkan_50_ps`
+   (csgo_core, all 24 variants decompiled) ends
+   `out.rgb = max(cube * _5618._m0 * _5618._m1 * _5618._m2.xyz, 0) * _4459._m0`
+   with `_4459._m0` = per-view offset 288 = the same s the post shader applies;
+   the `csgo_environment` pixel shader's view block does NOT declare offset 288.
+   So in the game the sky reaches Hable as `sky * s^2` and the world as
+   `world * s`. Our sky pass omits the first s (matters only on the real chain).
+
+**Inconsistency that settles nothing statically:** with s in [0.8, 1.1], the
+game can differ from our pre-post radiance by at most 1/s^2 <= 1.56 (sky) and
+1/s <= 1.25 (world), yet both measure ~2.2. So one of the premises is false for
+the GT frames: either s at capture time was outside the band (~0.66 would fit
+the sky via s^2, not the world), or the engine binds scene inputs different from
+ours (sky material constants `_5618` 2.0*1.0*0.8 were read from a different
+capture; sun colour/brightness and the lightmap as actually bound).
+
+**One RenderDoc capture at a GT pose (e.g. pose 18, preset 3) settles it.**
+Read: (a) the post-process draw's per-view CB set 1/binding 1 offsets 288 (s)
+and 292 (1/s), its `_4349` block m0-m8 and `_5618` m1 (fade), m3 (gamma);
+(b) the resolved HDR scene `R16G16B16A16_SFLOAT` at one sky pixel, one sun-lit
+wall pixel and one shadowed (baked-only) pixel, compared with our pre-post
+radiance at the same pixels; (c) the sky draw's `_5618` m0/m1/m2;
+(d) for the wall draw, the bound lightmap texel and the scene constant block
+(sun colour/brightness, `_5538`/`_5037`); (e) the exposure/histogram readback
+buffer for that frame. The existing tooling on ws-1 (`~/rdcap/launch_rdoc.sh`,
+`drive_capture.py`, `read_capture.py`, RenderDoc 1.40) can take it; running it
+needs the user's go-ahead.
