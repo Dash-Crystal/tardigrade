@@ -272,6 +272,166 @@ def adapt_exposure(prev, target, dt: float,
     return prev + (target - prev) * clip(rate, 0.0, 1.0)
 
 
+# --------------------------------------------------------------------------
+# The engine's auto-exposure, end to end (FIXES.md #15). Every constant below
+# is READ from CS2 build 2000880; nothing is fitted.
+# --------------------------------------------------------------------------
+# Scene luminance L: two GPU passes of histogram_cs_vulkan_50_cs, driven by
+# libclient.so's CHistogramRenderer (vtable 0x4430090; pass names
+# "Resolve + Build Luminance Histogram" / "Average Luminance Histogram"):
+#   build   (variant r0_m1): per scene pixel, Y = dot(rgb, HIST_LUMA);
+#           bin = uint(clamp((log2(max(Y, 0.005)) - HIST_LOG_MIN) * HIST_LOG_SCALE,
+#                            0, 1) * 255); atomic count into 256 bins. Every pixel
+#           is counted (sample step 1; >1 only on vendor 0x8086).
+#   average (variant r0_m2): L = exp2((sum(bin * count) / max(W*H, 1)) * (1/255)
+#                                     * HIST_LOG_RANGE + HIST_LOG_MIN)
+# The constant buffer is filled at libclient 0x204c2a0..0x204c357: dims (view
+# size), then the 8 bytes at 0xafd1a8 = (-8.0, 13.0) and 0x3d9d89d9 = 1/13.
+# The single float L is read back by CHistogramReadback (vtable 0x44300c0,
+# slot 3 = 0x20363f0) and handed to CTonemapSystem slot 8 (SetLuminance).
+HIST_LUMA = (0.2125000059604644775390625, 0.7153999805450439453125,
+             0.07209999859333038330078125)
+HIST_Y_FLOOR = 0.004999999888241291046142578125
+HIST_LOG_MIN = -8.0
+HIST_LOG_RANGE = 13.0
+HIST_LOG_SCALE = 0.07692307978868484    # 0x3d9d89d9, the float the build pass reads
+HIST_INV_255 = 0.0039215688593685626983642578125
+
+# Which post_processing_volume parameters reach CTonemapSystem, and when
+# (libclient.so / libserver.so, build 2000880):
+#  - the camera services' m_PostProcessingVolumes list (schema offset 296) is
+#    filled by the SERVER: non-master volumes on StartTouch (libserver 0xe02690),
+#    MASTER volumes for every player on Activate (0xe07850), on their enable
+#    input (0xe076a0) and on the game events "player_activate" and
+#    "player_respawned" (listener 0xe07ee0). de_inferno's only volume is master,
+#    StartDisabled 0, enableexposure 1, so a connected player always has it.
+#  - the client (0x173fc10 -> 0x173fa50) makes the last valid list entry the
+#    active volume (m_hActivePostProcessingVolume, offset 508); with no
+#    env_tonemap_controller (de_inferno has none) it calls 0xe6e120, which, when
+#    m_bExposureControl is set, passes {min = m_flMinExposure if > 0 else
+#    2^m_flMinLogExposure, max likewise, 2^m_flExposureCompensation,
+#    m_flExposureFadeSpeedUp, m_flExposureFadeSpeedDown,
+#    m_flTonemapEVSmoothingRange} to CTonemapSystem SetParams (slot 4). Only
+#    with NO active volume does it fall back to SetParams(NULL) = the engine
+#    defaults (0xdf8ae0).
+# de_inferno therefore runs with min 0.8, max 1.1, scale 2^0 = 1 (the key is
+# absent; the server constructor zeroes it, libserver 0xe1ac89), rate up 1.0,
+# rate down 1.0, smoothing range 0 (absent; zeroed at 0xe1acb4).
+AE_SMOOTHING_RANGE = 0.0
+AE_INITIAL = 1.0        # constructor: target and current both 1.0 (DAT_0028ff40)
+
+
+def histogram_luminance(rgb, torch_mod=None):
+    """L of one or more frames, exactly as histogram_cs computes it.
+
+    `rgb` is (..., H, W, 3) linear scene radiance (the resolved HDR scene the
+    build pass reads, sky included). Returns one L per leading index."""
+    if torch_mod is None:
+        import torch as torch_mod
+    t = torch_mod
+    y = (rgb[..., 0] * HIST_LUMA[0] + rgb[..., 1] * HIST_LUMA[1]
+         + rgb[..., 2] * HIST_LUMA[2])
+    v = ((t.log2(t.clamp(y, min=HIST_Y_FLOOR)) - HIST_LOG_MIN) * HIST_LOG_SCALE)
+    b = (t.clamp(v, 0.0, 1.0) * 255.0).to(t.int64)          # uint(...) truncates
+    lead = b.shape[:-2]
+    npx = b.shape[-2] * b.shape[-1]
+    s = b.reshape(*lead, npx).sum(-1).to(t.float64)
+    mean = (s / max(float(npx), 1.0)).to(t.float32)
+    return t.exp2(mean * HIST_INV_255 * HIST_LOG_RANGE + HIST_LOG_MIN)
+
+
+class EngineExposure:
+    """CTonemapSystem's per-view controller, step for step (libscenesystem.so
+    FUN_004958e0 update, FUN_00495340 SetParams, FUN_004957d0 constructor;
+    Ghidra addresses, image base 0x100000). Float32 throughout, like the engine.
+
+    step(L, dt) is one engine frame: L is the luminance the readback delivered,
+    dt the frame time in seconds; returns the exposure written to the per-view
+    g_flToneMapScalarLinear for this frame."""
+
+    def __init__(self, lo=AE_MIN, hi=AE_MAX, scale=1.0, rate_up=AE_SPEED_UP,
+                 rate_down=AE_SPEED_DOWN, smoothing=AE_SMOOTHING_RANGE):
+        import numpy as np
+        f = np.float32
+        self.f = f
+        self.lo, self.hi = f(lo), f(max(lo, hi))        # max = max(min, max)
+        self.scale, self.up, self.down = f(scale), f(rate_up), f(rate_down)
+        self.smooth = f(smoothing)
+        self.target = f(AE_INITIAL)
+        self.current = f(AE_INITIAL)
+        self.ring = []
+        self.L = f(0.0)
+
+    def copy(self):
+        import copy
+        return copy.deepcopy(self)
+
+    def step(self, L, dt):
+        import math
+        import numpy as np
+        f = self.f
+        self.L = f(L)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            T = f(AE_KEY) / self.L
+        if not np.isfinite(T):
+            return float(self.current)
+        if len(self.ring) < 10:
+            self.ring.append(T)
+            if len(self.ring) < 10:
+                t = T if (self.lo <= T <= self.hi) else (self.lo if T < self.lo else self.hi)
+                self.target = f(t)
+                return self._adapt(dt)
+        else:
+            self.ring = self.ring[1:] + [T]
+        r, w = self.ring, AE_HISTORY_WEIGHTS
+        acc = (f(w[6]) * r[6] + f(w[5]) * r[5] + f(w[3]) * r[3] + f(w[2]) * r[2]
+               + f(w[1]) * r[1] + f(w[0]) * r[0] + f(0.0) + f(w[4]) * r[4]
+               + f(w[7]) * r[7] + r[8] * f(w[8]) + r[9] * f(w[9]))
+        norm = f(w[0]) / (f(w[1]) + f(w[4]) + f(w[1]) + f(w[0]) + f(w[2]) + f(w[3])
+                          + f(w[4]) + f(w[3]) + f(w[2]))
+        sm = f(acc * norm)
+        t = sm if (self.lo <= sm <= self.hi) else (self.lo if sm < self.lo else self.hi)
+        if np.isfinite(t):
+            self.target = f(t)
+        return self._adapt(dt)
+
+    def _adapt(self, dt):
+        import numpy as np
+        f = self.f
+        if self.scale > 0:
+            self.target = f(self.target * self.scale)
+        tgt = self.target
+        if self.up == 0:                      # 0x3959de: rate 0 -> jump to target
+            self.current = tgt
+            return float(self.current)
+        rate = self.down if self.current > tgt else self.up
+        lc = f(np.log2(self.current))
+        lt = f(np.log2(tgt))
+        d = f(abs(lt - lc))
+        if d < self.smooth:
+            rate = min(rate, f(d * f(0.5)))
+        if self.current > tgt:
+            rate = f(-rate)
+        new = f(np.exp2(f(f(max(f(dt), f(0.0))) * rate + lc)))
+        new = max(new, tgt) if rate < 0 else min(new, tgt)
+        if np.isfinite(new):
+            self.current = f(new)
+        return float(self.current)
+
+    def settle(self, lum_of, dt, max_seconds=30.0, tol=1e-7):
+        """Run frames at a fixed camera until the exposure stops moving.
+        `lum_of(e)` returns L for the scene rendered at exposure e (the sky is
+        pre-multiplied by e, so L depends on e). Returns (e, frames)."""
+        n = int(max_seconds / max(dt, 1e-6))
+        e = float(self.current)
+        for k in range(n):
+            e2 = self.step(lum_of(e), dt)
+            if k > 10 and abs(e2 - e) <= tol * max(e, 1e-12):
+                return e2, k + 1
+            e = e2
+        return e, n
+
+
 def exposure_report(gain, lo: float = AE_MIN, hi: float = AE_MAX) -> str:
     """Runtime print: mean and the fraction pinned at each bound.
 

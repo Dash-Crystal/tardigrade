@@ -368,8 +368,14 @@ def playermodel_pass(mvp, eye, world_rgb, world_zfc):
     # composites over is already display-encoded; compositing linear light
     # into it (the old behaviour) made players darker and more saturated
     # than the world around them.
+    _ae_e = None
+    if args.engine_exposure == "on":
+        # the SAME per-frame exposure the world of these rows was encoded with
+        _ae_e = torch.tensor([AE_ROW_E.get(b0 + i, 1.0) for i in range(B)],
+                             device=acc_rgb.device, dtype=torch.float32)
     img = _tone_encode(_hdr_store(acc_rgb),
-                       torch.ones_like(acc_a, dtype=torch.bool)).flip(1)
+                       torch.ones_like(acc_a, dtype=torch.bool),
+                       exposure=_ae_e).flip(1)
     al = acc_a.flip(1).unsqueeze(-1)
     if args.supersample > 1:
         img = torch.nn.functional.avg_pool2d(

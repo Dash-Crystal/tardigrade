@@ -846,3 +846,81 @@ radiance at the same pixels; (c) the sky draw's `_5618` m0/m1/m2;
 buffer for that frame. The existing tooling on ws-1 (`~/rdcap/launch_rdoc.sh`,
 `drive_capture.py`, `read_capture.py`, RenderDoc 1.40) can take it; running it
 needs the user's go-ahead.
+
+## 15. CS2's auto-exposure, derived end to end; the "band not applied" hypothesis fails
+
+**Which band applies at the GT poses (static, cited).** The camera services'
+`m_PostProcessingVolumes` list (schema offset 296) is filled by the SERVER:
+non-master volumes on StartTouch (libserver `0xe02690`), **master volumes for every
+player on Activate (`0xe07850`), on their enable input (`0xe076a0`) and on the game
+events `player_activate` / `player_respawned` (listener `0xe07ee0`)**. de_inferno's
+only volume is master, StartDisabled 0, enableexposure 1 (entity dump), and has no
+`env_tonemap_controller`. The client (`0x173fc10` → `0x173fa50`) makes the last list
+entry the active volume and, with exposure control set, calls `0xe6e120`, which passes
+{min, max, 2^compensation, fade speed up/down, EV smoothing range} to CTonemapSystem
+SetParams (slot 4). Only with NO active volume does it fall back to the engine
+defaults (SetParams(NULL) at `0xdf8ae0` → 0.25 / 8.0). So a GT capture (connected
+player, `noclip`, `setpos`) runs with **0.8–1.1**: the hypothesis is false.
+
+**Scene luminance L (static, cited).** Two passes of `histogram_cs_vulkan_50_cs`
+driven by libclient's `CHistogramRenderer` (vtable `0x4430090`; passes "Resolve +
+Build Luminance Histogram" / "Average Luminance Histogram"): build (variant r0_m1)
+bins every pixel of the stored HDR scene by
+`uint(clamp((log2(max(dot(rgb,(.2125,.7154,.0721)),0.005)) + 8) * (1/13), 0, 1)*255)`;
+average (r0_m2) writes `L = exp2(mean(bin)/255 * 13 - 8)` — the cbuffer is filled at
+libclient `0x204c2a0..0x204c357` from `0xafd1a8` = (-8, 13) and `0x3d9d89d9` = 1/13,
+sample step 1 (only vendor 0x8086 subsamples). `CHistogramReadback` slot 3
+(`0x20363f0`) hands the single float to SetLuminance (slot 8). L is therefore the
+geometric mean of the (13-stop-clipped, 1/255-quantised) scene luminance.
+
+**Controller (static, cited, libscenesystem `FUN_004958e0`/`FUN_00495340`/
+`FUN_004957d0`).** T = 0.18/L; first 9 frames use clamp(T), then a 10-entry ring
+weighted 1 .8 .6 .4 .2 0 .2 .4 .6 .8 (oldest→newest) / 5; clamp to [min, max];
+× scale (2^0 on Inferno); log2-space approach at rate up/down (EV/s; 1.0/1.0 on
+Inferno), slowed to ½·ΔEV inside the smoothing range (0 on Inferno: unset, zeroed by
+the server constructor), never overshooting; initial exposure 1.0. Implemented as
+`post/tonemap.py` `histogram_luminance` + `EngineExposure` (float32, step for step),
+unit-tested (`tests/test_engine_exposure.py`, 6 pass).
+
+**Renderer.** `--engine-exposure on` (off by default): per frame, in frame order, one
+state per session agent (warm-up isolated), latency one frame (the readback cannot
+reach the frame it measured; deeper latency is not recovered), the sky pre-multiplied
+by the exposure before the scene store (sky_vulkan_50_ps), L from the STORED scene,
+and the same exposure for the world and the playermodel layer.
+`--engine-exposure-settle on` runs each row's camera to convergence (stills; the GT
+capture photographs a pose only once consecutive frames stop changing).
+`packtools/vpost_extract.py` writes the vpost's 32³ colour-correction volume
+(`content/worlds/de_inferno.cc_lut.npy` on ws-2) for `--post-cc`. Flag off: output
+unchanged (base vs branch on the gow production window: 1 pixel × 1 code on 1 of 4
+frames, the known torch-setup nondeterminism).
+
+**GT result (48 poses, preset 3, nothing fitted; odd / held-out even, pose 0 excluded):**
+
+| run | PSNR | bias (levels) | dE76 | dEab | chroma (GT 13.5/13.8) |
+|---|---|---|---|---|---|
+| production display | 17.43 / 17.17 | +28.2 / +29.3 | 13.4 / 13.7 | 4.17 / 4.52 | 12.0 / 11.8 |
+| engine chain + LUT + derived AE, band 0.8–1.1 | 16.02 / 16.02 | +34.4 / +34.3 | 15.2 / 15.1 | **3.22 / 3.37** | **13.45 / 13.43** |
+| same, engine-default band 0.25–8 (the hypothesis) | 17.42 / 17.01 | +20.5 / +26.6 | 13.3 / 15.2 | 3.18 / 3.90 | 13.7 / 14.4 |
+
+Computed exposures at the GT poses (band 0.8–1.1): 0.80 on 30 poses, 1.10 on 11,
+in-band on 7 (0.81–1.00). With the default band they would range 0.26–3.83 — so if
+the band were not applied the GT frames would vary in brightness far more than
+they do, whereas the measured ours/GT gap is nearly constant (2.02–2.44, #11).
+Neither band brings the brightness in; the colour is now right (chroma matches GT),
+the remaining error is brightness/contrast (GT shadows much darker). Side-by-side:
+ws-2 `/dev/shm/ae/sbs.png` (RAM disk; GT | production | derived AE | default band,
+poses 4, 18, 22, 36).
+
+**Conclusion.** The exposure chain is now fully derived and it is NOT the cause: the
+engine's exposure at these poses is 0.8–1.1 and cannot produce the ~0.45 the frames
+imply. The remaining ~1.8× (at e = 0.8) is in the scene radiance the histogram and
+the post chain see, i.e. upstream (#11–#14). One finding from the entity dump worth
+following: `env_sky` has `brightnessscale 0.5`, while our sky level (1.6) came from a
+capture's constants — a sky-only factor of 2 if it is applied separately.
+
+**Not done.** Vulkan / C++ port: both paths now REFUSE `--engine-exposure on`
+(passes_geom `_REQUIRE`, tone_lut, native passes_geom). The derived chain also needs
+the 3D colour-correction LUT, which the Vulkan tone path never supported (its table
+method is per-channel), so an exact port needs a GLSL engine post chain (Hable /
+sRGB via the powf port / trilinear LUT) plus a histogram kernel whose log2 matches
+CUDA's log2f, and the controller (CPU, per agent, frame order) in the C++ driver.

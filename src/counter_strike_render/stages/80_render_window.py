@@ -37,6 +37,7 @@ def render_window(mvp, eye, fwd, tsec=None):
         # SKY_MVP[:B_chunk]; with the whole batch's mvp there, every inner
         # chunk under --lod-per-frame drew frame 0's sky (FIXES.md #2).
         SKY_MVP = mvp[c0:c1]
+        TM_ROW0[0] = int(VS_FRAME0[0]) + c0    # --engine-exposure frame order
         if VS_ON:
             # One evaluation per CHUNK; `--lod-per-frame` makes the chunk 1
             # and therefore makes the animation per-frame.  The time is the

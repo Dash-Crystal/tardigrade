@@ -515,6 +515,29 @@ parser.add_argument("--ae-key", type=float, default=0.5,
                     help="the K above")
 parser.add_argument("--min-exposure", type=float, default=0.8)
 parser.add_argument("--max-exposure", type=float, default=1.1)
+parser.add_argument("--engine-exposure", choices=("off", "on"), default="off",
+                    help="CS2's own auto-exposure, end to end, nothing fitted "
+                         "(post/tonemap.py EngineExposure, FIXES.md #15): the "
+                         "histogram_cs luminance L of each frame's stored HDR "
+                         "scene feeds CTonemapSystem's update (0.18/L, 10-frame "
+                         "weighted history, the volume's band, log2 adaptation) "
+                         "in FRAME ORDER, one state per session agent; the sky "
+                         "is pre-multiplied by the exposure as sky_vulkan_50_ps "
+                         "does. Replaces --pre-exposure/--auto-exposure; use with "
+                         "--tonemap filmic --post-order engine --tm-prescale 2.8 "
+                         "--srgb-encode true. Off by default until validated")
+parser.add_argument("--engine-exposure-settle", choices=("off", "on"),
+                    default="off",
+                    help="for STILL captures (one unrelated pose per row, e.g. "
+                         "the GT corpus, which photographs each pose only once "
+                         "the frame has stopped changing): run the controller "
+                         "at each row's own camera until the exposure stops "
+                         "moving, instead of carrying it across rows")
+parser.add_argument("--engine-exposure-band", type=float, nargs=2,
+                    default=(0.8, 1.1), metavar=("MIN", "MAX"),
+                    help="the active post_processing_volume's min/max exposure "
+                         "(de_inferno's master volume: 0.8 1.1; with no active "
+                         "volume the engine default is 0.25 8.0)")
 parser.add_argument("--post-order", choices=("legacy", "engine"),
                     default="legacy",
                     help="'engine' = the order decompiled from "
