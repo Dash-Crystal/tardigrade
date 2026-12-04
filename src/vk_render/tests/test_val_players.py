@@ -1,7 +1,7 @@
 """Playermodel pass (passes_players.py) against the torch AOV dumps.
 
-Fixtures (ws-2): `~/tardigrade-render/aov/players3_<view>/chunk0000.npz`
-(links to chunk0003 of the post-FIXES.md `inferno_p0_<view>_prodw3` dumps)
+Fixtures (ws-2): `~/tardigrade-render/aov/players4_<view>/chunk0000.npz`
+(links to chunk0003 of the post-FIXES.md `inferno_p0_<view>_prodw4` dumps)
 (frames 6-7 of the production window, with the `pm_*` capture sites of
 AOVS.md "Playermodel pass") and the bundles in `content/pm_bundles/`.
 Override with VKR_PM_AOV (directory holding players_<view>/) and
@@ -35,7 +35,7 @@ VIEWS = ("ego", "gow", "sm64", "ac")
 
 # ------------------------------------------------------------- fixtures --
 def _have_dump(v):
-    return os.path.exists(os.path.join(AOV, f"players3_{v}", "chunk0000.npz"))
+    return os.path.exists(os.path.join(AOV, f"players4_{v}", "chunk0000.npz"))
 
 
 _CACHE = {}
@@ -43,7 +43,7 @@ _CACHE = {}
 
 def load_view(v):
     if v not in _CACHE:
-        d = os.path.join(AOV, f"players3_{v}")
+        d = os.path.join(AOV, f"players4_{v}")
         z = np.load(os.path.join(d, "chunk0000.npz"))
         g = np.load(os.path.join(d, "globals.npz"))
         dz = {k: z[k] for k in z.files if k.startswith("pm_") or k in (

@@ -13,8 +13,8 @@ Runs `build/bin/vkr_render BUNDLE --frames 0:2 --aov-dump TMP` and checks:
     (tools/native_vs_pyvk.py).
 
 Env: VKR_NATIVE_BIN (default build/bin/vkr_render), VKR_NATIVE_BUNDLE
-(default ~/tardigrade-render/bundles/inferno_p0_ego_prodw3), VKR_NATIVE_DUMP
-(default ~/tardigrade-render/aov/inferno_p0_ego_prodw3), VKR_PYVK_CHECK,
+(default ~/tardigrade-render/bundles/inferno_p0_ego_prodw4), VKR_NATIVE_DUMP
+(default ~/tardigrade-render/aov/inferno_p0_ego_prodw4), VKR_PYVK_CHECK,
 VKR_DEVICE. Skips when the binary, a Vulkan device or the bundle is absent.
 
     VKR_DEVICE=1 PYTHONPATH=build/python python -m pytest -q -s src/vk_render/tests/test_native.py
@@ -33,9 +33,9 @@ sys.path.append(VK)
 
 BIN = os.environ.get("VKR_NATIVE_BIN", os.path.join(ROOT, "build", "bin", "vkr_render"))
 BUNDLE = os.path.expanduser(os.environ.get(
-    "VKR_NATIVE_BUNDLE", "~/tardigrade-render/bundles/inferno_p0_ego_prodw3"))
+    "VKR_NATIVE_BUNDLE", "~/tardigrade-render/bundles/inferno_p0_ego_prodw4"))
 DUMP = os.path.expanduser(os.environ.get(
-    "VKR_NATIVE_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prodw3"))
+    "VKR_NATIVE_DUMP", "~/tardigrade-render/aov/inferno_p0_ego_prodw4"))
 PYVK = os.environ.get("VKR_PYVK_CHECK")
 DEVICE = os.environ.get("VKR_DEVICE", "0")
 

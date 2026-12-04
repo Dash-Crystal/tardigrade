@@ -261,3 +261,23 @@ First non-identical AOV is now `alb` (max |d| 7.1e-6, mean ~3e-11).
 Deleted 2026-12-03 (superseded, 76.2 GB): `aov/inferno_p0_{ac,ego,gow,sm64}_prod/`
 (no weapons, 5.3 GB each) and `aov/inferno_p0_{ac,ego,gow,sm64}_prodw/`
 (pre-fix, 14/13/14/14 GB).
+
+## After FIXES.md #7 (`--cullmode-12` default `1-front`, decided against GT): `_prodw4`
+
+Same argv as `_prodw3` (the new default needs no flag); rendered from the #7 tree.
+
+| path (ws-2 `~/tardigrade-render/`) | what | argv |
+|---|---|---|
+| `aov/inferno_p0_<v>_prodw4/` (v = ego, gow, sm64, ac) | 8 frames (ticks 530–546), full `--content-root`; 14–15 GB each | `src/vk_render/tools/prodw_dump.sh <v> prodw4` |
+| `aov/players4_<v>/` | links to `chunk0003` + `globals.npz` of `_prodw4` for `test_val_players.py` | — |
+| `aov/inferno_p0_ego_prod4/png/` | 8 torch PNGs for `test_e2e.py` (argv in its `argv.txt`) | — |
+| `bundles/inferno_p0_ego_prodw4/` | scene bundle (4.5 GB) for `test_native.py` | prodw argv + `--export-bundle` |
+| `gt/` | real-CS2 GT used by #7: `poseset48.json` (sha256 `1c348b80…`), `gtq48.camera.json`, `gtq/caps/{base_fsr0,preset3}/pose000NN.png` (48 each); copied read-only from ws-1 | — |
+
+Parity on `_prodw4` (`--vk-check`, full `--content-root`): ego/gow/sm64/ac 8/8
+PASS each, PSNR 103.5 / 98.1 / 101.6 / 101.9 dB (whole run), max |d| <= 1,
+lod/culling EQUAL in 4/4 batches each.
+
+Deleted 2026-12-03 (superseded by `_prodw4`, ~118 GB): `aov/inferno_p0_{ac,ego,gow,sm64}_prodw2/`
+(15/14/15/15 GB), `aov/inferno_p0_{ac,ego,gow,sm64}_prodw3/` (15/14/15/15 GB),
+`aov/inferno_p0_ego_prod3/` (4.1 MB), and the link dirs `aov/players2_*`, `aov/players3_*`.
