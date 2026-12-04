@@ -1036,3 +1036,41 @@ not the chain (the isolated check above is exact).
 **Speed** (vkr_render, ego window ×40, no video, ws-2 GPU 0): 315 fps with the chain on vs
 414 fps on the same window with it off — the cost is the per-frame readback the controller
 needs. A GPU-side controller would remove it but must reproduce libm `log2f`/`exp2f` bit for bit.
+
+## 17. World lighting vs the q1 environment shader, term by term: every input checks out (evidence; no change)
+
+Files only (ws-1 build 2000880, read/copy; decompiled `csgo_environment` q1 PS `env_q1.glsl` and the
+matching lightmapped VS `csgo_environment_vulkan_50_vs.vcs` r0_m10). Nothing fitted; no renderer change.
+
+**Composition matches ours term for term** (`env_q1.glsl:1585-1605`, `:1121-1127`):
+`diffuse = (g_vSunAmbient + NdotL*sunColour*atten + lightmap*(1-E_spec)*ao) * albedo*(1-metal)`,
+`ao = dirocc * ssao * materialAO`, direct spec `F*DV*NdotL*(1 + F0*0.125*r^2*ndl)`, no 1/pi anywhere —
+the structure of our gt_compose/gt_direct (17_part, 50_lighting_csm).
+
+**Absolute checks of every baked input:**
+- Lightmap VALUES: our decoded `irradiance.npy` mean (0.6159, 0.5607, 0.5787) = the vtex's own stored
+  average `reflectivity` (0.6149, 0.5606, 0.5758) (8192^2 BC6H, 2 mips). Exact decode.
+- Lightmap UVs: the 1.14284 is READ from `world.vwrld_c` `m_vLightmapUvScale` (00_imports.py:384),
+  matching the shader's per-draw `_4565._m0.xy` scale.
+- Albedo: colour-page linear means vs each colour texture's stored `reflectivity` — concrete 1.005,
+  wood 1.009, metal gates 1.011, food boxes 1.009 (`tools/gt_units/albedo_reflectivity_check.py`;
+  mismatching rows were the heuristic picking a mask/foliage-placeholder texture, refl (0,1,0)/0.495).
+- SSAO: `gameinfo.gi` — "SSAO customization for CSGO (this is used on viewmodels)"; r_ssao_* apply to
+  viewmodels, not world. videocfg_ao_detail maps to settings r_aoproxy_enable / r_aoproxy_min_dist /
+  r_ssao (libclient table 0x457a3d0); its tier values are runtime KV, not in pak01 cfg/.
+- AO proxies: lists `ao_proxy_box_list`/`ao_proxy_capsule_list` (libscenesystem) — no map file carries
+  any (entities, world, worldnodes, vmdl: 0 hits); r_aoproxy_default_* (gameinfo) are character-proxy
+  defaults. So the engine's world dirocc ~1; our synthesised set can only darken (not our direction).
+- Soft terminator (`:1104`, gate `_5037._m2.w`, selector still unread): measured with
+  `--gt-soft-terminator on` on pose 18 — sky 0.983 / sun-lit 1.837 / baked 1.498, identical to off.
+  Not the sun's extra factor.
+
+**Still unimplemented, both darkening albedo (shared by sun and baked):** the masked vertex-colour
+tint `albedo *= mix(1, g_vColorTint(@236) * mix(1, COLOR_0.rgb, COLOR_0.a), tintMask)` (PS :582,
+gate `_21316` = `_5037._m29 <= 0.99`, i.e. ON by default; VS r0_m10 :172) — needs COLOR_0 re-extracted
+from the world meshes (the pack's `vcolor` is the per-instance model tint, not COLOR_0).
+
+**Where that leaves the gap** (pose 18, `tools/gt_units/region_pose.sh`): sun-lit 1.84, baked 1.50,
+sky 0.98. Every static input is now verified absolutely, so the remaining factor is runtime state
+(something bound/computed differently in the GT frame), which only a frame capture can show; or the
+COLOR_0 tint (shared by sun and baked; cannot explain sun-vs-baked difference by itself).
