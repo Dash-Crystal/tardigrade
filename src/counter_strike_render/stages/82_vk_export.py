@@ -730,6 +730,14 @@ if args.export_bundle:
         del tabs
         g["LOD_FACE0"] = W.tree("static", "LOD_FACE0",
                                 np.array(face0, np.int64))
+        # FIXES.md #8: the engine post chain as the exact per-channel table
+        # tone_encode.comp / pm_composite.comp read in mode 2 (built by
+        # torch's own _tone_encode). Absent when the legacy path is active.
+        from vk_render import tone_lut as _tl
+        if _tl.tone_mode(globals()) == 2:
+            _lf, _lu = _tl.tone_lut_engine(globals())
+            g["TONE_LUT_F"] = W.tree("static", "TONE_LUT_F", _lf)
+            g["TONE_LUT_U8"] = W.tree("static", "TONE_LUT_U8", _lu)
         for nm in ("VS_VPOS_H", "uvs", "uvs2", "vcolor", "VPAINT", "lmattr",
                    "centers", "radii", "centers_h", "lod_dist",
                    "level_begin", "level_counts", "n_levels", "CHUNK",

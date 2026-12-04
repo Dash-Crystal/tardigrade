@@ -342,3 +342,82 @@ poses 43, 18, 0), `sunocc_dust2_cull.png`.
 light 4, surf 6, players 21, weapons 16, export 6 (+2 skip), native 2 (+1 skip),
 e2e 4, repo 146 + the known `test_aov_sites_are_gated` failure (fixed on the
 phase-6 branch).
+
+## 8. Colour and brightness against real CS2 (48-pose GT, preset 3)
+
+Scoring: 47 usable poses of the `preset3` capture (pose 0 unsettled), split
+ODD = fit / EVEN = validate for anything with a free number. Metrics: luminance
+PSNR, blurred-luminance MAE / bias / NCC, and blurred CIELAB dE76 / dEab /
+chroma (GT chroma 13.25). Scripts: `wt-colour/{gtscore,colscore,split,
+matpref,units,sbs}.py` on ws-2.
+
+**Production defaults are UNCHANGED** by this entry: every change below is a
+flag (default = old behaviour) or a content tool. The measurements are what a
+deployment decision needs.
+
+### 8a. Display chain and the unit scale (the 17-31 levels-too-bright)
+- Production's display path is `clamp(rgb,0,1)^(1/2.2)`; CS2 always tonemaps.
+  The renderer already carries the shader-derived chain
+  (`--tonemap filmic --post-order engine --tm-prescale 2.8 --srgb-encode true
+  --post-decode`, post/tonemap.py).
+- With exposure 1 that chain is +40 levels too bright; auto-exposure pins at
+  the map's 1.1 maximum. Inverting the chain on GT pixels (`units.py`, 5 poses):
+  **our radiance / engine radiance = 2.18-2.43, median 2.26**, the same on
+  sun-lit and baked-only pixels -- one global scale, not the sun or the
+  lightmap (the transcribed shader reads `lm0.xyz` directly,
+  csgo_environment_ps.glsl:756-758 / :1227; sun = sRGB(255,247,235) x 3.0).
+- Calibrated: `--pre-exposure 0.4425` (= 1/2.26, fitted -> NOT a default):
+  PSNR odd/even 22.25/21.66, bias 0.0/+3.1, NCC-blur 0.898/0.866, dE76 8.74
+  (production: 16.60/16.19, +30.9/+33.5, 0.902/0.875, 15.06).
+- **Non-fitted reading that matches it:** the same chain WITHOUT the x2.8 at
+  exposure 1.1 (the map's own post_processing_volume maximum, where AE pins):
+  PSNR 22.08/**21.76**, bias -5.4/-2.1, NCC 0.898/0.866, dE76 9.08. 2.8/1.1 =
+  2.55 ~ the measured 2.26. Leading hypothesis: the per-view exposure
+  `_4459._m0` (never captured) cancels the shader's x2.8. Not proven -> recipe,
+  not default: `--tonemap filmic --post-order engine --srgb-encode true
+  --post-decode --tm-prescale 1.0 --pre-exposure 1.1`.
+- Vulkan: tone_encode.comp mode 2 / pm_composite.comp use_lut 2 read an exact
+  per-channel table over every float16 built by torch's own `_tone_encode`
+  (vk_render/tone_lut.py); the exporter ships it as static/TONE_LUT_F/U8 for
+  vkr_render. Bloom / auto-exposure / --post-cc are refused (not per-element).
+  `--vk-check`, surf_fam window, calibrated chain: encoded / post_encode_u8 /
+  post_blur_u8 max|d| 0, 4/4 frames PSNR inf.
+
+### 8b. Material colour (grey where CS2 is orange / red / green)
+Root causes, from the real .vmat_c files (ws-1 build 2000880 = GT build):
+1. `ash_to_world.py` ships `face_params` all-ones and never fills vcmode, so
+   per-layer colour correction never runs: e.g.
+   `inferno_tile_floor_04_blend` declares g_vTextureColorTint1 =
+   (0.627, 0.169, 0.118) -- the red floor drawn grey. 98 of 327 materials carry
+   non-neutral correction.
+2. CS2's MODEL TINT (layer N *= mix(1, COLOR_0, g_flModelTintAmount *
+   g_bModelTintN); csgo_glass form at stages/56_alpha_test.py:44) is never
+   applied; the painted COLOR_0 holds the colour (facade_01_basic COLOR_0
+   mean (0.87, 0.71, 0.51)); `_notint` materials are exactly the ones that set
+   both gates 0 (17 layer-1 / 28 layer-2 gates off on Inferno).
+Tools/flags: `packtools/fam_analysis/graft_mat_params.py` (writes mat_params
+(M,15) + mat_mtint + real vcmode into a COPY of the pack; 04_part.py expands
+mat_params per face), `--vc-tint model`, `--tint-space linear` (tints as
+linear-light factors on the sRGB-space albedo: the sRGB reading made tinted
+surfaces maroon / olive -- too dark).
+Measured (grafted pack `wt-colour/graft2/`, not deployed):
+- non-fitted, production display (`--vc-tint model --cc-mode tint
+  --tint-space linear`): chroma 10.0 -> 12.3, dEab 5.65 -> **4.10**, dE76
+  15.1 -> 12.2, PSNR 16.6/16.2 -> 17.6/17.4, NCC 0.902/0.875 -> 0.895/0.847.
+- on the calibrated chain: dE76 8.74 -> **7.71**, dEab 6.23 -> 4.61, PSNR
+  22.25/21.66 -> 21.83/21.25, NCC 0.898/0.866 -> 0.893/0.841.
+- per material (12 poses): facade_01_basic dE 17.9 -> 0.3 (layer-1 tint),
+  facade_01_dirty 18.5 -> 4.6, painted wood 15.7 -> 2.2.
+- `--cc-mode full` (brightness/contrast too) is worse (the 0.186 brightness on
+  tile_floor_04 makes it near-black) -- the operator order of brightness is
+  not established; tint-only is what the evidence supports.
+Remaining: the tint MASK (S_TINT_MASK from the height page green, tint
+gating at glsl:600-604) is not in the pack (mat_tm is AUX_WHITE on 327/327),
+so model tint paints whole layers (pose 23's upper wall turns green); the
+colour-correction LUT (--post-cc) is not extracted; textures are 64x64 pages.
+Vulkan / vkr_render REFUSE --vc-tint / --tint-space (not ported).
+
+### 8c. Rule compliance
+No data deleted (two scratch AOV files of my own were reduced before the
+no-delete rule; noted). The graft writes new files only; deploying a grafted
+pack replaces `content/worlds/de_inferno.pt` and needs user approval.

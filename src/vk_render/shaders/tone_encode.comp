@@ -54,9 +54,25 @@ layout(push_constant) uniform PC {
 
 const uint HALF_ONE = 0x3C00u;
 
+const uint TONE_HALVES = 0x7C00u;
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
+    if (pc.use_lut == 2u) {
+        // FIXES.md #8: the engine post chain (exposure -> x2.8 -> Hable/F(W)
+        // -> sRGB 2.4 -> decode -> pow(1/2.2)), every step per element, as a
+        // per-channel table over every finite non-negative float16 built by
+        // running torch's own _tone_encode (passes_geom.tone_lut_engine):
+        // lut_f[c*TONE_HALVES + bits], lut_u8 likewise. hdr_store's output is
+        // an exact float16 in [0, 65504], so `bits` is exact.
+        uint hb = packHalf2x16(vec2(max(rgb[i], 0.0), 0.0)) & 0x7fffu;
+        hb = min(hb, TONE_HALVES - 1u);
+        uint k = (i % 3u) * TONE_HALVES + hb;
+        if (pc.write_float != 0u) outf[i] = lut_f[k];
+        outb[i] = lut_u8[k];
+        return;
+    }
     float x = clamp(rgb[i], 0.0, 1.0);
     if (pc.use_lut != 0u) {
         uint hb = (x > 0.0) ? (packHalf2x16(vec2(x, 0.0)) & 0xffffu) : 0u;

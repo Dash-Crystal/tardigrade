@@ -31,9 +31,22 @@ static void check_flags(Renderer& R) {
         {"glass", false}, {"water", false}, {"translucent", false},
         {"additive_blend", false}, {"opaque_fade", false}, {"paint_vertex_colors", false},
         {"complex_tint", false}, {"fam_only", nullptr}, {"layer3", false},
-        {"detail_texture", false}, {"texture_animation", false}, {"tonemap", "off"},
-        {"bloom", false}, {"supersample", 1}, {"cmaa", "off"}, {"srgb_encode", "pow22"},
+        {"detail_texture", false}, {"texture_animation", false},
+        // tonemap / srgb_encode / post chain: exact via static/TONE_LUT_* (FIXES.md #8)
+        {"bloom", false}, {"supersample", 1}, {"cmaa", "off"},
+        {"auto_exposure", false},
+        {"vc_tint", "off"}, {"tint_space", "srgb"},   // FIXES.md #8, torch-only
         {"fog", false}, {"hdr_scene_format", "VK_FORMAT_R16G16B16A16_SFLOAT"}};
+    // the exporter ships TONE_LUT_F exactly when the run is on the engine chain
+    // (tone_lut.tone_mode == 2); a non-default display path without it is unported
+    {
+        auto& a0 = R.B.m["args"];
+        bool chain = (a0.contains("tonemap") && a0["tonemap"] != "off") ||
+                     (a0.contains("srgb_encode") && a0["srgb_encode"] != "pow22");
+        if (chain && !R.B.has_static("TONE_LUT_F"))
+            throw std::runtime_error("REFUSED: bundle runs a post chain but carries no "
+                                     "static/TONE_LUT_F (re-export with this tree)");
+    }
     std::string bad;
     auto& args = R.B.m["args"];
     for (auto& [k, v] : req)
@@ -289,7 +302,16 @@ static void pass_tone_encode(Renderer& R, St& st) {
     Tensor out = R.scratch("geom.post_encode_u8", hdr.shape, DType::U8);
     bool chk = R.checking();
     Tensor outf = chk ? R.scratch("geom.encoded", hdr.shape) : hdr;
-    R.run("tone_encode", groups(n), {hdr, out, outf, lf, lu}, Push().u(n).u(chk ? 1 : 0).u(0));  // float32 powf path (FIXES.md #1)
+    // FIXES.md #8: when the exporter ran the engine post chain it ships the
+    // exact per-channel table (static/TONE_LUT_F/U8, tone_lut.tone_lut_engine)
+    // and the kernel reads it in mode 2; otherwise the legacy powf path.
+    uint32_t mode = 0;
+    if (R.B.has_static("TONE_LUT_F")) {
+        lf = R.stat("TONE_LUT_F");
+        lu = R.stat("TONE_LUT_U8");
+        mode = 2;
+    }
+    R.run("tone_encode", groups(n), {hdr, out, outf, lf, lu}, Push().u(n).u(chk ? 1 : 0).u(mode));
     st.t["post_encode_u8"] = out;
     if (chk) R.rec("encoded", outf);
     R.rec("post_encode_u8", out);

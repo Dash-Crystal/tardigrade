@@ -561,11 +561,15 @@ static void pass_playermodels(Renderer& R, St& st) {
         R.rec("pm_posw_" + name, pos, true);
     }
     int resize = (H != Ho || W != Wo) ? 1 : 0;
+    // FIXES.md #8: players encode through the world's post-chain table when
+    // the bundle carries it (pm_composite.comp use_lut 2), else encode_pow22.
+    bool has_tone = R.B.has_static("TONE_LUT_F");
+    Tensor tlut = has_tone ? R.stat("TONE_LUT_F") : R.dummy();
     auto comp = [&](const std::string& key, uint32_t any_pm) {
         Tensor out = R.scratch(key, {Bn, Ho, Wo, 3}, DType::U8);
-        R.run("pm_composite", groups(uint64_t(Bn) * Ho * Wo), {world, acc_rgb, acc_a, b_flash, out},
+        R.run("pm_composite", groups(uint64_t(Bn) * Ho * Wo), {world, acc_rgb, acc_a, b_flash, out, tlut},
               Push().u(Bn).u(Ho).u(Wo).u(H).u(W).u(any_pm).u(any_flash ? 1 : 0).u(resize)
-                  .f((float)H / (float)Ho).f((float)W / (float)Wo));
+                  .f((float)H / (float)Ho).f((float)W / (float)Wo).u(has_tone ? 2u : 0u));
         return out;
     };
     Tensor out;

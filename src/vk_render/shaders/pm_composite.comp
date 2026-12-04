@@ -45,13 +45,6 @@ float pm_quantize_half(float a) {              // a in [0, 65504]
     }
     return min(o, PM_HALF_MAX);
 }
-vec3 pm_encode(vec3 v) {
-    vec3 q = vec3(pm_quantize_half(clamp(v.x, 0.0, PM_HALF_MAX)),
-                  pm_quantize_half(clamp(v.y, 0.0, PM_HALF_MAX)),
-                  pm_quantize_half(clamp(v.z, 0.0, PM_HALF_MAX)));
-    return encode_pow22(q);
-}
-
 layout(local_size_x = 256) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer World { uint8_t world[]; };
@@ -59,6 +52,10 @@ layout(std430, set = 0, binding = 1) readonly buffer AccRgb { float acc_rgb[]; }
 layout(std430, set = 0, binding = 2) readonly buffer AccA { float acc_a[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Flash { float flash[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer Out { uint8_t outb[]; };
+// b5 lut_f float32 (3, 0x7C00): the engine post chain's encoded value per
+// channel and float16 bit pattern (tone_encode.comp mode 2; FIXES.md #8).
+// Read only when push.use_lut == 2; bind any buffer otherwise.
+layout(std430, set = 0, binding = 5) readonly buffer LutF { float lut_f[]; };
 
 layout(push_constant) uniform PC {
     uint B;
@@ -71,7 +68,22 @@ layout(push_constant) uniform PC {
     uint resize;
     float rh;
     float rw;
+    uint use_lut;
 } pc;
+
+const uint PM_TONE_HALVES = 0x7C00u;
+float pm_lut(float q, uint c) {               // q: an exact float16 in [0, 65504]
+    uint hb = min(packHalf2x16(vec2(q, 0.0)) & 0x7fffu, PM_TONE_HALVES - 1u);
+    return lut_f[c * PM_TONE_HALVES + hb];
+}
+vec3 pm_encode(vec3 v) {
+    vec3 q = vec3(pm_quantize_half(clamp(v.x, 0.0, PM_HALF_MAX)),
+                  pm_quantize_half(clamp(v.y, 0.0, PM_HALF_MAX)),
+                  pm_quantize_half(clamp(v.z, 0.0, PM_HALF_MAX)));
+    if (pc.use_lut == 2u)
+        return vec3(pm_lut(q.x, 0u), pm_lut(q.y, 1u), pm_lut(q.z, 2u));
+    return encode_pow22(q);
+}
 
 // raster-orientation fetch of (rgb, a) at display row y, column x
 vec4 layer_at(uint b, uint y, uint x) {

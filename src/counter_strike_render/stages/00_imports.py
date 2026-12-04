@@ -1194,6 +1194,23 @@ parser.add_argument("--vmat-ao", action="store_true",
                          "the sparse glTF occlusionTexture")
 parser.add_argument("--tint-mask", action="store_true",
                     help="g_tTintMask / F_TINT_MASK")
+parser.add_argument("--tint-space", choices=("srgb", "linear"), default="srgb",
+                    help="how g_vTextureColorTint and the model-tint COLOR_0 "
+                         "multiply this renderer's sRGB-space albedo: "
+                         "'srgb' as-is (historical), 'linear' as linear-light "
+                         "factors (x ** (1/2.2)). FIXES.md #8")
+parser.add_argument("--vc-tint", choices=("off", "hue", "mul", "mul1", "mul2",
+                                          "model"),
+                    default="off",
+                    help="apply the per-vertex COLOR_0 tint to "
+                         "csgo_environment(_blend) albedo. The pack never "
+                         "carries g_nVertexColorMode (ash_to_world leaves "
+                         "vcmode at 0 on every material), so the painted "
+                         "colour (e.g. Inferno's orange plaster, COLOR_0 "
+                         "~(0.87,0.71,0.51)) never reaches the frame. hue: "
+                         "gt_vertex_color_tint (glsl:600-604, luminance-"
+                         "preserving hue replace) at mask 1; mul: plain "
+                         "multiply. See src/vk_render/FIXES.md #8.")
 parser.add_argument("--transmissive", action="store_true",
                     help="S_TRANSMISSIVE_BACKFACE_NDOTL: g_tTransmissiveColor "
                          "lit by max(0,-N.L) per light "

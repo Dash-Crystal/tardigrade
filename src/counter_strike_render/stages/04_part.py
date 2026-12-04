@@ -599,6 +599,16 @@ _g2 = {}
 for _k2, _mk in _D2:
     _v2 = data.get(_k2)
     _g2[_k2] = _mk() if _v2 is None else _v2
+MAT_MTINT = (data["mat_mtint"].float().to(device)
+             if data.get("mat_mtint") is not None else None)
+if data.get("face_params") is None and data.get("mat_params") is not None:
+    # graft_mat_params.py ships the per-layer colour correction as a
+    # per-MATERIAL table (M x 15) instead of 15 floats per face; expand it
+    # by face_matid here (src/vk_render/FIXES.md #8).
+    _g2["face_params"] = data["mat_params"].float()[
+        data["face_matid"].long()]
+    print(f"face_params from mat_params ({data.get('mat_params_src', '?')})",
+          flush=True)
 _miss = [k for k, _ in _D2 if data.get(k) is None]
 if _miss:
     print(f"world pack omits {', '.join(_miss)}; defaulted per key "
