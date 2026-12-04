@@ -339,7 +339,11 @@ int main(int argc, char** argv) {
                         throw std::runtime_error("REFUSED: --cams-per-pass > 1 needs one-frame inner chunks "
                                                  "(a --lod-per-frame bundle)");
                 }
-                by_agent[bundle.frame_val<int32_t>("agent", c.f0)].push_back(i);
+                // --agents: unselected agents' calls are not rendered at all (their
+                // frames would be dropped by the writer anyway)
+                int ag = bundle.frame_val<int32_t>("agent", c.f0);
+                if (!agent_on(ag)) continue;
+                by_agent[ag].push_back(i);
             }
             size_t maxr = 0;
             for (auto& [ag, v] : by_agent) maxr = std::max(maxr, v.size());
@@ -378,8 +382,10 @@ int main(int argc, char** argv) {
                 bool pad = bundle.frame_val<uint8_t>("pad", f) != 0;
                 int agent = bundle.frame_val<int32_t>("agent", f);
                 int sink = -1;
-                if (!pad) for (size_t i = 0; i < bundle.sinks.size() && i < sinks.size(); i++)
-                    if (bundle.sinks[i].agent == agent) sink = (int)i;
+                // `sinks` holds only the --agents-selected outputs, so match on the
+                // agent, not on the index into bundle.sinks
+                if (!pad) for (size_t i = 0; i < sinks.size(); i++)
+                    if (sinks[i].agent == agent) sink = (int)i;
                 if (!agent_on(agent)) continue;
                 // --png-every N: like gpu_render's, keyed by the agent's frame index
                 // (frames/fidx), so the PNGs pair 1:1 with a torch --png-every run
@@ -693,7 +699,13 @@ int main(int argc, char** argv) {
         if (cams > 1)
             fprintf(stderr, "vkr_render: %lld multi-frame passes, %.2f layers/pass\n", (long long)passes_done,
                     passes_done ? double(layers_done) / passes_done : 0.0);
-        if (skip)
+        if (skip && cams > 1)
+            // multi-frame passes render every non-empty chunk (empty ones are
+            // filled black as torch does); duplicate-chunk reuse is not applied
+            fprintf(stderr, "vkr_render: skip-work (--cams-per-pass %d): duplicate-chunk reuse not applied; "
+                            "%lld off-frustum player instances culled\n",
+                    cams, (long long)g_pm_culled);
+        else if (skip)
             fprintf(stderr, "vkr_render: skip-work: %d world chunks, %d empty (filled), %d duplicate (reused), "
                             "%lld off-frustum player instances culled\n",
                     n_chunks, n_empty_skip, n_dup, (long long)g_pm_culled);

@@ -85,6 +85,33 @@ static Tensor mesh_tri(Renderer& R, int bi, MeshDev& m, int ns) {
                                    {(int64_t)ns * m.ntri1, 3}, DType::I32, t.data(), t.size() * 4);
 }
 
+// perf #5c (skip-work): an instance whose conservative box is outside frame f's
+// frustum draws nothing, so it is treated as an absent slot (zero vertices on the
+// host path, pid -1 on the device path -- both yield the same empty slot).
+// Shared by place() and place_dev() so the cull is identical on both paths.
+static bool pm_instance_culled(Renderer& R, const NpyArray& pose_pos, int pid, int nv, float S, int f,
+                               float x, float y, float z) {
+    if (!g_skip_pm_cull || nv <= 0) return false;
+    static std::map<std::pair<const void*, int>, std::array<float, 3>> bounds;
+    auto key = std::make_pair((const void*)&pose_pos, pid);
+    auto it = bounds.find(key);
+    if (it == bounds.end()) {
+        const float* src = pose_pos.as<float>() + size_t(pid) * nv * 3;
+        float rh2 = 0, y0 = 1e30f, y1 = -1e30f;
+        for (int v = 0; v < nv; v++) {
+            float a0 = src[v * 3], a1 = src[v * 3 + 1], a2 = src[v * 3 + 2];
+            rh2 = std::max(rh2, a0 * a0 + a2 * a2);
+            y0 = std::min(y0, a1); y1 = std::max(y1, a1);
+        }
+        it = bounds.emplace(key, std::array<float, 3>{std::sqrt(rh2), y0, y1}).first;
+    }
+    float mvp[16];
+    memcpy(mvp, R.B.frame_row("mvp", f), 64);
+    if (!instance_outside(mvp, S, x, y, z, it->second.data())) return false;
+    g_pm_culled++;
+    return true;
+}
+
 // export_bundle.player_vertices for one draw, frames [f0, f0+Bn)
 static void place(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn, std::vector<float>* out) {
     auto& B = R.B;
@@ -105,26 +132,7 @@ static void place(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn, st
             int slot = ri[2], pid = ri[3];
             const float* rf = iff.as<float>() + size_t(r) * 5;
             float c = rf[0], s = rf[1], x = rf[2], y = rf[3], z = rf[4];
-            if (g_skip_pm_cull) {
-                // perf #5c: an instance whose conservative box is outside the
-                // frustum draws nothing; leave its slot zero (= an absent slot)
-                static std::map<std::pair<const void*, int>, std::array<float, 3>> bounds;
-                auto key = std::make_pair((const void*)poses[0], pid);
-                auto it = bounds.find(key);
-                if (it == bounds.end()) {
-                    const float* src = poses[0]->as<float>() + size_t(pid) * nv * 3;
-                    float rh2 = 0, y0 = 1e30f, y1 = -1e30f;
-                    for (int v = 0; v < nv; v++) {
-                        float a0 = src[v * 3], a1 = src[v * 3 + 1], a2 = src[v * 3 + 2];
-                        rh2 = std::max(rh2, a0 * a0 + a2 * a2);
-                        y0 = std::min(y0, a1); y1 = std::max(y1, a1);
-                    }
-                    it = bounds.emplace(key, std::array<float, 3>{std::sqrt(rh2), y0, y1}).first;
-                }
-                float mvp[16];
-                memcpy(mvp, B.frame_row("mvp", f0 + b), 64);
-                if (nv > 0 && instance_outside(mvp, S, x, y, z, it->second.data())) { g_pm_culled++; continue; }
-            }
+            if (pm_instance_culled(R, *poses[0], pid, nv, S, f0 + b, x, y, z)) continue;
             for (int w = 0; w < 3; w++) {
                 const float* src = poses[w]->as<float>() + size_t(pid) * nv * 3;
                 float* o = out[w].data() + b * per + size_t(slot) * nv * 3;
@@ -180,6 +188,9 @@ static void place_dev(Renderer& R, int d, int bi, int ns, int nv, int f0, int Bn
             if (ri[1] != d) continue;
             size_t q = size_t(b) * ns + size_t(ri[2]);
             int32_t pid = ri[3];
+            const float* rf = iff.as<float>() + size_t(r) * 5;
+            if (pm_instance_culled(R, B.array(meta["poses"]["pos"]), pid, nv, S, f0 + b, rf[2], rf[3], rf[4]))
+                continue;                       // stays pid -1 = absent slot, as on the host path
             memcpy(&inst[q * 6], &pid, 4);
             memcpy(&inst[q * 6 + 1], iff.as<float>() + size_t(r) * 5, 20);
         }
