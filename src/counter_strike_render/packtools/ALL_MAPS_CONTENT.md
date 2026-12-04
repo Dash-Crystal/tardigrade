@@ -57,6 +57,37 @@ reference-graph walk misses one shared-pak material each (e.g.
 All 4 then resolve every path ("a MEASURED zero" missing). Build time: ~20–30 s per map
 on 32 cores.
 
+## Verification (ws-1, production flags via `--content-root ../content --map <map>`)
+One replay per map, 9 frames where player 0 is alive (`allmaps/verify_map.sh`: pipeline
+gen code for cameras/playermodels/weapon map, torch render, then the same window with
+`--backend vulkan --vk-check`). No content-root refusals on any map; all 10 families
+resolved (incl. weapons/vm/pm_bundles). Images: scratchpad `allmaps/img/mont{1,2,3}.png`.
+
+| map | replay | ticks | near-black px | `--vk-check` |
+|---|---|---|---|---|
+| cs_italy | 212 | 7436–7453 | ≤0.01% | 9/9 pass, lod/culling equal |
+| cs_office | 100 | 15162–15179 | 0.26–2.0% (dark garage interior) | 9/9 pass, first diff None |
+| de_ancient | 109 | 24282–24299 | 0.02% | 9/9 pass (needs `--batch 1` under --vk-check: 9.2 M tris, torch+vk in one process OOMs at batch 2) |
+| de_anubis | 105 | 9316–9333 | 0.01% | 9/9 pass, first diff None |
+| de_mirage | 2 | 25418–25435 | 0.01% | 9/9 pass, first diff None |
+| de_nuke | 118 | 22336–22353 | 0.3–0.4% | 9/9 pass, first diff None |
+| de_overpass | 151 | 39066–39083 | ≤0.11% | 9/9 pass, first diff None |
+| de_train | 143 | 20244–20261 | 0.00% | 9/9 pass, first diff None |
+| de_vertigo | 128 | 33260–33277 | 0.35–0.68% | 9/9 pass, first diff pre_blur_u8 (players) |
+
+Every frame looked at shows plausibly lit, textured walls/floors/sky; no black or garbled
+surfaces. Families drawn are all ones already ported and validated on Inferno/Dust2.
+
+**Two shader families are NOT implemented** (builder or renderer): their materials are
+routed by `fast_pack_fam.py` to the engine fallback `csgo_imported/dev_placeholder.vmat`
+and shaded through the lightmappedgeneric path, an approximation:
+- `csgo_simple_2way_blend.vfx` — cs_italy 2, de_overpass 8, de_anubis 1, cs_office 1
+  materials (blended cobblestone/brick/sandstone/crate). Draws 117 k px over 9 Italy
+  frames, 44 k px over 9 Overpass frames.
+- `csgo_unlitgeneric.vfx` — de_ancient 1 (waterfall cascades), de_mirage 2 (lit window
+  backings), de_anubis 1.
+Both need a torch implementation and a Vulkan port before those surfaces are faithful.
+
 ## Gaps
 - **27 replays are UNIDENTIFIED** — their maps are not in build 2000880: 13 whose callouts
   include `CTBar`, `Foyer`, `Warehouse`, `BackEntrance`; 1 with `SeaCliff`, `PopDog`,
