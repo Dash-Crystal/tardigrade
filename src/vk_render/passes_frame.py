@@ -243,6 +243,9 @@ def _decide(st):
 def pass_lod_select(st):
     """80_render_window.py:30-181 for inner chunk [c0, c1) of the batch."""
     ns = _ns()
+    if st.get("cull") is not None:
+        _gpu_select(st)
+        return
     t0 = time.perf_counter()
     idx, lvl, gs = _decide(st)
     _tick("lod_decide", t0)
@@ -465,12 +468,306 @@ def _select_compat(st, gs):
                 _rec(st, name, st[name].numpy())
 
 
+# ------------------------------------------------ GPU decisions (cull) ----
+# VKR_CULL=gpu (default) makes the visibility / LOD / face-order DECISION on
+# the device (cull_lod.comp + cull_expand.comp, exact vs torch -- see
+# tests/test_gpu_cull.py); VKR_CULL=torch keeps the renderer's own torch
+# calls (_decide). --occlusion (off in production) always takes the torch
+# path: occlusion_refine is not ported.
+def cull_mode():
+    import os
+    m = os.environ.get("VKR_CULL", "gpu").lower()
+    if m not in ("gpu", "torch"):
+        raise SystemExit(f"REFUSED: VKR_CULL={m!r}; use gpu or torch")
+    if m == "gpu" and getattr(_ns()["args"], "occlusion", False):
+        return "torch"
+    return m
+
+
+def build_cull_tables(level_begin, level_counts, lod_mode, face0):
+    """Static tables of the GPU face ordering (numpy, exact by construction).
+
+    level_begin / level_counts (L, C) int, lod_mode (F,) int (alpha class of
+    every row of the level-concatenated LOD_* tables), face0 (L+1,) the
+    first row of each level. Slot s = lv*C + c; per class m:
+      slot_cnt[m, s]  rows of class m in cluster c's level-lv segment
+      slot_off[m, s]  exclusive prefix of slot_cnt[m] (into cls_rows[m])
+      cls_rows[m]     those rows, slots ascending, table order inside a slot
+    Returns (slot_cnt (3, S) int32, slot_off (3, S) int32,
+             cls_rows int32 (sum), rows_base [3] ints)."""
+    lb = np.asarray(level_begin, np.int64)
+    lc = np.asarray(level_counts, np.int64)
+    mode = np.asarray(lod_mode)
+    L, C = lb.shape
+    S = L * C
+    starts = (lb + np.asarray(face0[:L], np.int64)[:, None]).reshape(-1)
+    cnt = lc.reshape(-1)
+    tot = int(cnt.sum())
+    slot = np.repeat(np.arange(S, dtype=np.int64), cnt)
+    rows = (np.repeat(starts - np.concatenate([[0], np.cumsum(cnt)[:-1]]), cnt)
+            + np.arange(tot, dtype=np.int64))
+    md = mode[rows]
+    slot_cnt = np.zeros((3, S), np.int64)
+    parts, base = [], [0, 0, 0]
+    acc = 0
+    for m in range(3):
+        k = md == m
+        slot_cnt[m] = np.bincount(slot[k], minlength=S)
+        parts.append(rows[k])
+        base[m] = acc
+        acc += int(k.sum())
+    slot_off = np.zeros((3, S), np.int64)
+    slot_off[:, 1:] = np.cumsum(slot_cnt, axis=1)[:, :-1]
+    if acc and int(np.concatenate(parts).max()) >= 2 ** 31:
+        raise SystemExit("REFUSED: LOD tables exceed int32 rows")
+    return (slot_cnt.astype(np.int32), slot_off.astype(np.int32),
+            np.ascontiguousarray(np.concatenate(parts).astype(np.int32))
+            if acc else np.zeros(1, np.int32), base)
+
+
+def cull_static(ctx, centers_h, radii, lod_dist, level_begin, level_counts,
+                lod_mode, face0):
+    """Device tables of the GPU decision from plain arrays (also the test
+    entry point). face0: first row of each level + total, (L+1,)."""
+    L = int(np.asarray(level_begin).shape[0])
+    sc, so, rows, base = build_cull_tables(level_begin, level_counts,
+                                           lod_mode, face0)
+    lod_dist = np.asarray(lod_dist, np.float32).reshape(-1)
+    if len(lod_dist) != L:
+        raise SystemExit(f"REFUSED: lod_dist has {len(lod_dist)} entries for "
+                         f"{L} LOD levels")
+    bounds = lod_dist[1:] if L > 1 else np.zeros(1, np.float32)
+    C = int(np.asarray(centers_h).shape[0])
+    return {"C": C, "L": L, "S": L * C, "base": base,
+            "centers_h": ctx.buffer(np.ascontiguousarray(centers_h, np.float32)),
+            "radii": ctx.buffer(np.ascontiguousarray(radii, np.float32).reshape(-1)),
+            "bounds": ctx.buffer(np.ascontiguousarray(bounds, np.float32)),
+            "slot_cnt": ctx.buffer(sc), "slot_off": ctx.buffer(so),
+            "rows": ctx.buffer(rows), "n_rows": int(len(rows))}
+
+
+def _cull_static(ctx):
+    res = _STATE["res"].setdefault(id(ctx), {})
+    if "cull" in res:
+        return res["cull"]
+    ns = _ns()
+    lt = _level_tables(ctx)
+    face0 = lt["off"] + [lt["n"]]
+    t0 = time.perf_counter()
+    cs = cull_static(ctx, _host(ns["centers_h"], np.float32),
+                     _host(ns["radii"], np.float32),
+                     _host(ns["lod_dist"], np.float32),
+                     _host(ns["level_begin"], np.int64),
+                     _host(ns["level_counts"], np.int64),
+                     _host(lt["torch"]["mode"], np.int32), face0)
+    res["cull"] = cs
+    print(f"vk passes_frame: GPU cull tables {cs['C']} clusters x {cs['L']} "
+          f"levels, {cs['n_rows']:,} class rows "
+          f"({(time.perf_counter() - t0) * 1e3:.0f} ms)", flush=True)
+    return cs
+
+
+def cull_decide(ctx, cs, mvp, chunks, eye_mean, no_lod, want_vl=False):
+    """Run cull_lod.comp for every inner chunk of one render_window call.
+    mvp (B, 4, 4) float32 = the CALL's rows (fixes the einsum order: B <= 2
+    plain, else fma chain); chunks [(c0, c1)] call-relative; eye_mean (nch, 3)
+    = torch's eye[c0:c1].mean(0). Returns (pfx Buffer, tot (nch, 4) numpy,
+    vl numpy or None)."""
+    B = int(mvp.shape[0])
+    nch = len(chunks)
+    S = cs["S"]
+    pfx = ctx.empty((nch, 3, S), "int32")
+    tot = ctx.empty((nch, 4), "int32")
+    vl = ctx.empty((nch, cs["C"]), "int32")
+    fma = 1 if B >= 3 else 0                # the CALL's batch size
+    ct = np.array([[c0, c1, fma, 0] for c0, c1 in chunks], np.int32)
+    ctx.kernel("cull_lod")(groups=(nch, 1, 1), buffers=[
+        ctx.buffer(np.ascontiguousarray(mvp, np.float32)), cs["centers_h"],
+        cs["radii"], ctx.buffer(ct),
+        ctx.buffer(np.ascontiguousarray(eye_mean, np.float32).reshape(nch, 3)),
+        cs["bounds"], cs["slot_cnt"], pfx, tot, vl],
+        push=struct.pack("<6I", cs["C"], cs["L"], nch, 1 if no_lod else 0,
+                         1 if want_vl else 0, 0))
+    return pfx, tot.numpy(), (vl.numpy() if want_vl else None)
+
+
+def cull_expand(ctx, cs, pfx, k, m, n):
+    """Face rows (global into the LOD_* tables) of class m of chunk k."""
+    ids = ctx.empty((n,), "int32")
+    S = cs["S"]
+    ctx.kernel("cull_expand")(groups=((n + 255) // 256, 1, 1), buffers=[
+        pfx, cs["slot_off"], cs["rows"], ids],
+        push=struct.pack("<5I", n, S, (k * 3 + m) * S, m * S, cs["base"][m]))
+    return ids
+
+
+def _gpu_visibility(st):
+    ns = _ns()
+    args = ns["args"]
+    ctx = st["ctx"]
+    t0 = time.perf_counter()
+    cs = _cull_static(ctx)
+    mvp, eye = st["mvp"], st["eye"]
+    B = int(mvp.shape[0])
+    ck = 1 if args.lod_per_frame else int(ns["CHUNK"])
+    chunks = [(c0, min(c0 + ck, B)) for c0 in range(0, B, ck)]
+    # torch's own chunk eye mean (80_render_window.py:54), one value per chunk
+    em = np.stack([_host(eye[c0:c1].mean(dim=0), np.float32)
+                   for c0, c1 in chunks])
+    pfx, tot, vl = cull_decide(ctx, cs, _host(mvp, np.float32), chunks, em,
+                               bool(args.no_lod), want_vl=_checking(st))
+    # The blend class's material ids are needed on the HOST (passes_geom's
+    # MAT_FAM census). Expand every chunk's blend list now and download them
+    # together: one sync per call instead of one per inner chunk.
+    lt = _level_tables(ctx)
+    ids_b, mid_b, pend = {}, {}, []
+    for k in range(len(chunks)):
+        n = int(tot[k][2])
+        if int(tot[k][3]) == 0 or n == 0:
+            continue
+        gb = cull_expand(ctx, cs, pfx, k, 2, n)
+        ids_b[k] = gb
+        pend.append((k, _gather(ctx, lt["dev"]["matid"], gb, n)))
+    for k, md in pend:
+        mid_b[k] = (md, md.numpy())
+    st["cull"] = {"pfx": pfx, "tot": tot, "vl": vl, "ck": ck,
+                  "chunks": chunks, "ids_b": ids_b, "mid_b": mid_b}
+    _tick("gpu_cull", t0)
+
+
+def _gpu_select(st):
+    """lod_select for one inner chunk from the GPU decision."""
+    ns = _ns()
+    ctx = st["ctx"]
+    cu = st["cull"]
+    c0, c1 = int(st["c0"]), int(st["c1"])
+    k = c0 // cu["ck"]
+    if cu["chunks"][k] != (c0, c1):
+        raise RuntimeError(f"passes_frame: chunk ({c0},{c1}) is not the "
+                           f"decided chunk {cu['chunks'][k]}")
+    tot = cu["tot"][k]
+    if int(tot[3]) == 0:                    # torch: no visible cluster
+        st["empty_view"] = True
+        return
+    st["empty_view"] = False
+    if cu["vl"] is not None:
+        v = cu["vl"][k]
+        idx = np.nonzero(v >= 0)[0].astype(np.int32)
+        _rec(st, "lod_idx", idx)
+        _rec(st, "lod_lvl", v[idx].astype(np.int32))
+    t0 = time.perf_counter()
+    cs = _cull_static(ctx)
+    lt = _level_tables(ctx)
+    for m, c in enumerate("okb"):
+        n = int(tot[m])
+        if n == 0:
+            st["tri_" + c] = None
+            st[f"tri_mid_{c}"] = np.zeros(0, np.int32)
+            continue
+        if c == "b":                        # expanded + downloaded per call
+            gb = cu["ids_b"][k]
+            md, md_host = cu["mid_b"][k]
+        else:
+            gb = cull_expand(ctx, cs, cu["pfx"], k, m, n)
+            md = _gather(ctx, lt["dev"]["matid"], gb, n)
+            md_host = None
+        for kk, _, cls in _FACE_TABS:
+            if c not in cls:
+                continue
+            name = "tri_" + c if kk == "faces" else f"tri_{kk}_{c}"
+            st[name] = _gather(ctx, lt["dev"][kk], gb, n)
+        st[f"tri_mid_{c}_dev"] = md
+        if "fam" in lt["dev"]:
+            st[f"tri_fam_{c}_dev"] = _gather(ctx, lt["dev"]["fam"], gb, n)
+        # blend needs host material ids (passes_geom: MAT_FAM census);
+        # opaque / mask use the device copies (_face_fam_dev)
+        if md_host is None and _checking(st):
+            md_host = md.numpy()
+        st[f"tri_mid_{c}"] = md_host if md_host is not None else md
+        st[f"cull_ids_{c}"] = gb
+    _tick("gpu_expand", t0)
+    _world_arrays(st)
+    if _checking(st):
+        _record_gpu(st)
+
+
+def _world_arrays(st):
+    """clip over the whole world + resident per-vertex arrays (global ids)."""
+    ns = _ns()
+    ctx = st["ctx"]
+    c0, c1 = int(st["c0"]), int(st["c1"])
+    vh = _resident(ctx, "VS_VPOS_H", ns["VS_VPOS_H"])
+    N = int(vh.shape[0])
+    B = c1 - c0
+    mvp = _host(st["batch_mvp"][c0:c1], np.float32)
+    clip = ctx.empty((B, N, 4), "float32")
+    ctx.kernel("world_clip")(groups=((B * N + 255) // 256, 1, 1),
+                             buffers=[vh, ctx.buffer(mvp), clip],
+                             push=struct.pack("<II", N, B))
+    st["clip"] = clip
+    for name, g in (("uv_attr", "uvs"), ("uv2_attr", "uvs2"),
+                    ("vc_attr", "vcolor"), ("vpaint_attr", "VPAINT"),
+                    ("vpos_attr", "VS_VPOS"), ("vnrm_attr", "VS_VNRM"),
+                    ("vtan_attr", "VS_VTAN"), ("lm_attr_used", "lmattr")):
+        st[name] = _resident(ctx, g, ns.get(g))
+    if st.get("vpaint_attr") is not None:
+        st["vpaint_attr"] = st["vpaint_attr"].view((N,))
+    st["global_vertex_ids"] = True
+    _alias_surf(st)
+
+
+def _record_gpu(st):
+    """--vk-check: the GPU face lists in torch's numbering (as
+    _record_resident), so the per-class tri_* / tables compare to torch."""
+    ns = _ns()
+    torch = ns["torch"]
+    ctx = st["ctx"]
+    lt = _level_tables(ctx)
+    ids = [st[f"cull_ids_{c}"].numpy() for c in "okb"
+           if st.get(f"cull_ids_{c}") is not None]
+    G = np.concatenate(ids) if ids else np.zeros(0, np.int32)
+    allf = lt["dev"]["faces"]
+    sub_faces = _gather(ctx, allf, ctx.buffer(np.ascontiguousarray(G)),
+                        len(G)).numpy() if len(G) else np.zeros((0, 3), np.int32)
+    used = np.unique(sub_faces.reshape(-1)).astype(np.int32)
+    n = int(used.shape[0])
+    ub = ctx.buffer(used)
+    for c in "okb":
+        t = st.get("tri_" + c)
+        if t is not None:
+            tg = t.numpy()
+            loc = np.searchsorted(used, tg).astype(np.int32)
+            assert np.array_equal(used[loc], tg)
+            _rec(st, "tri_" + c, loc)
+            _rec(st, f"tri_mid_{c}", np.asarray(st[f"tri_mid_{c}"]))
+        for kk, _, cls in _FACE_TABS[1:]:
+            if c in cls and st.get(f"tri_{kk}_{c}") is not None:
+                _rec(st, f"tri_{kk}_{c}", st[f"tri_{kk}_{c}"].numpy())
+    clip = st["clip"]
+    B, N = int(clip.shape[0]), int(clip.shape[1])
+    flat = clip.view((B * N, 4))
+    cu = np.stack([_gather(ctx, flat, ctx.buffer(used + np.int32(b * N)),
+                           n).numpy() for b in range(B)])
+    _rec(st, "clip", cu)
+    for name in ("uv_attr", "uv2_attr", "vc_attr", "vpaint_attr",
+                 "vpos_attr"):
+        if st.get(name) is not None:
+            _rec(st, name, _gather(ctx, st[name], ub, n).numpy())
+
+
 # -------------------------------------------------------------- passes ----
 def pass_cluster_visibility(st):
     """45_sky.py:317 on the WHOLE batch's mvp (80_render_window.py:20): the
-    einsum's batch shape is part of its bits, so it must not be per chunk."""
+    einsum's batch shape is part of its bits, so it must not be per chunk.
+    GPU mode: the decision of every inner chunk of this call (cull_lod.comp,
+    one sync for the per-chunk class counts)."""
     ns = _ns()
     t0 = time.perf_counter()
+    if cull_mode() == "gpu" and not ns.get("VS_ON") \
+            and not ns.get("UVSTAGE_ON"):
+        _gpu_visibility(st)
+        return
+    st.pop("cull", None)
     st["per_frame_visible"] = ns["cluster_visibility"](st["mvp"])
     _tick("cluster_visibility", t0)
 
