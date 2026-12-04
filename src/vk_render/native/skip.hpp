@@ -20,6 +20,7 @@
 //      zeros (the same degenerate geometry an absent slot already has).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -38,6 +39,9 @@ public:
 private:
     Bundle& B;
     std::vector<int64_t> tprefix_;      // prefix count of time-dependent faces (global rows)
+    bool has_ranges_ = false;           // bundle carries sched/vis_ranges
+    bool cluster_test_ = false;         // GPU-culled bundle: frustum test on td clusters
+    std::vector<std::array<float, 5>> td_clusters_;   // centre_h (4) + radius
     bool rows_eq(const std::string& name, int fa, int fb, size_t bytes);
 };
 

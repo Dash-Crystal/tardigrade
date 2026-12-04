@@ -1,5 +1,7 @@
 #include "skip.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -56,11 +58,68 @@ SkipPlanner::SkipPlanner(Bundle& b) : B(b) {
         bool t = (m < 0 || m >= M) ? true : td[m];
         tprefix_[i + 1] = tprefix_[i] + (t ? 1 : 0);
     }
+    has_ranges_ = B.has_array("sched/vis_ranges.npy");
+    // GPU-culled bundles (no vis_ranges): per CLUSTER, does any level of it hold
+    // a time-dependent face? (slot s = lv*C + c covers global face rows
+    // [LOD_FACE0[lv] + level_begin[lv,c], +level_counts[lv,c]))
+    if (!has_ranges_ && B.has_static("level_begin") && B.has_static("level_counts") &&
+        B.has_static("centers_h") && B.has_static("radii") && B.m.contains("world") &&
+        B.m["world"].contains("LOD_FACE0")) {
+        const NpyArray& lb = B.stat("level_begin");
+        const NpyArray& lc = B.stat("level_counts");
+        int L = (int)lb.shape.at(0), C = (int)lb.shape.at(1);
+        auto I = [](const NpyArray& a, size_t i) -> int64_t {
+            return a.dtype == DType::I32 ? (int64_t)a.as<int32_t>()[i] : (int64_t)a.as<int64_t>()[i];
+        };
+        std::vector<int64_t> face0;
+        for (auto& v : B.m["world"]["LOD_FACE0"]) face0.push_back(v.get<int64_t>());
+        const NpyArray& ch = B.stat("centers_h");
+        const NpyArray& rd = B.stat("radii");
+        for (int c = 0; c < C; c++) {
+            bool t = false;
+            for (int lv = 0; lv < L && !t; lv++) {
+                int64_t a = face0.at(lv) + I(lb, size_t(lv) * C + c), e = a + I(lc, size_t(lv) * C + c);
+                if (a < 0 || e > (int64_t)tprefix_.size() - 1) t = true;
+                else t = tprefix_[e] - tprefix_[a] > 0;
+            }
+            if (!t) continue;
+            const float* cc = ch.as<float>() + 4 * size_t(c);
+            td_clusters_.push_back({cc[0], cc[1], cc[2], cc[3], rd.as<float>()[c]});
+        }
+        cluster_test_ = true;
+    }
 }
 
 bool SkipPlanner::chunk_timedep(int ci) {
     if (tprefix_.empty()) return true;
     const ChunkRec& c = B.chunks.at(ci);
+    if (!has_ranges_) {
+        if (!cluster_test_) return true;
+        // conservative superset of cull_lod.comp's visibility: a time-dependent
+        // cluster counts unless some plane puts its sphere outside by a margin
+        // no float32 ordering difference can close (double, 1e-4 rel + abs)
+        for (int f = c.f0; f < c.f1; f++) {
+            float mf[16];
+            memcpy(mf, B.frame_row("mvp", f), 64);
+            double pl[6][4];
+            for (int p = 0; p < 6; p++) {
+                int k = p >> 1;
+                double sg = (p & 1) ? -1.0 : 1.0;
+                for (int j = 0; j < 4; j++) pl[p][j] = double(mf[12 + j]) + sg * double(mf[4 * k + j]);
+            }
+            for (auto& q : td_clusters_) {
+                bool out = false;
+                for (int p = 0; p < 6 && !out; p++) {
+                    double n = std::sqrt(pl[p][0] * pl[p][0] + pl[p][1] * pl[p][1] + pl[p][2] * pl[p][2]);
+                    n = std::max(n, 1e-9);
+                    double d = (pl[p][0] * q[0] + pl[p][1] * q[1] + pl[p][2] * q[2] + pl[p][3] * q[3]) / n;
+                    out = d < -double(q[4]) * (1.0 + 1e-4) - 1e-4;
+                }
+                if (!out) return true;
+            }
+        }
+        return false;
+    }
     const NpyArray& vr = B.sched("vis_ranges");
     for (int r = 0; r < c.range_count; r++) {
         const int32_t* rr = vr.as<int32_t>() + 2 * size_t(c.range_begin + r);
@@ -86,11 +145,22 @@ bool SkipPlanner::world_dup(int ci, int prev) {
     if (!rows_eq("mvp", fa, fb, 64) || !rows_eq("eye", fa, fb, 12) || !rows_eq("fwd", fa, fb, 12) ||
         !rows_eq("sky_inv", fa, fb, 64))
         return false;
-    if (c.range_count != p.range_count) return false;
-    const NpyArray& vr = B.sched("vis_ranges");
-    if (memcmp(vr.as<int32_t>() + 2 * size_t(c.range_begin), vr.as<int32_t>() + 2 * size_t(p.range_begin),
-               size_t(c.range_count) * 8) != 0)
-        return false;
+    if (has_ranges_) {
+        if (c.range_count != p.range_count) return false;
+        const NpyArray& vr = B.sched("vis_ranges");
+        if (memcmp(vr.as<int32_t>() + 2 * size_t(c.range_begin), vr.as<int32_t>() + 2 * size_t(p.range_begin),
+                   size_t(c.range_count) * 8) != 0)
+            return false;
+    } else {
+        // GPU culling decides from mvp (compared above), the chunk's eye mean
+        // and the call's einsum order (B >= 3 -> fma chain, cull_lod.comp)
+        if (!B.has_array("sched/chunk_eye.npy")) return false;
+        const float* ea = B.sched("chunk_eye").as<float>() + 3 * size_t(ci);
+        const float* eb = B.sched("chunk_eye").as<float>() + 3 * size_t(prev);
+        if (memcmp(ea, eb, 12) != 0) return false;
+        if ((B.calls.at(c.call).n >= 3) != (B.calls.at(p.call).n >= 3)) return false;
+        if (c.n_vis != p.n_vis || c.n_faces != p.n_faces) return false;   // exported per chunk
+    }
     if (chunk_timedep(ci) && !rows_eq("tsec", fa, fb, 4)) return false;
     return true;
 }
